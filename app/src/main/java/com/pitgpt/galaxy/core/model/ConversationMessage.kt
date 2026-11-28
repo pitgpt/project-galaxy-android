@@ -19,3 +19,4 @@ data class ConversationMessage(
         require(identityRevision == null || role == MessageRole.CHARACTER)
         require(identityRevision == null || identityRevision.matches(Regex("^[a-f0-9]{64}$")))
     }
+}
