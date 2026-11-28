@@ -104,6 +104,12 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
         var generatedImageAssetId: String? = null
 
         try {
+            val identity = catalogStep("load-primary-identity") {
+                HttpLilaIdentityRepository(catalog).getPrimaryIdentity()
+            }
+            assertEquals("lila.primary", identity.agentId)
+            assertEquals(1, identity.schemaVersion)
+
             val created = catalogStep("create-provider") {
                 catalog.createProvider(
                     providerId = providerId,
@@ -159,6 +165,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             )
 
             assertEquals(conversationId, result.conversationId)
+            assertEquals(identity.agentId, result.agentId)
+            assertEquals(identity.identityRevision, result.identityRevision)
             assertEquals(providerId, result.providerId)
             assertEquals(modelId, result.modelId)
             assertTrue(result.text.isNotBlank())
@@ -250,6 +258,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 idempotencyKey = secondIdempotencyKey
             )
             assertEquals(conversationId, secondResult.conversationId)
+            assertEquals(identity.agentId, secondResult.agentId)
+            assertEquals(identity.identityRevision, secondResult.identityRevision)
             assertEquals(llamaCppProviderId, secondResult.providerId)
             assertEquals(llamaCppModelId, secondResult.modelId)
             assertTrue(secondResult.text.isNotBlank())
@@ -346,6 +356,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 idempotencyKey = fallbackIdempotencyKey
             )
             assertEquals(conversationId, fallbackResult.conversationId)
+            assertEquals(identity.agentId, fallbackResult.agentId)
+            assertEquals(identity.identityRevision, fallbackResult.identityRevision)
             assertEquals(llamaCppProviderId, fallbackResult.providerId)
             assertEquals(llamaCppModelId, fallbackResult.modelId)
             assertTrue(fallbackResult.fallbackUsed)
