@@ -438,9 +438,11 @@ def create_app(
     @app.get("/v1/lila/identity", response_model=IdentitySnapshot)
     async def get_lila_identity(
         request: Request,
+        response: Response,
         user_id: Annotated[str, Depends(current_user)],
     ):
         """Return the one Core-owned identity snapshot to an authenticated client."""
+        response.headers["Cache-Control"] = "no-store"
         repository: IdentityRepository | None = request.app.state.lila_identity_repository
         if repository is None:
             raise HTTPException(
