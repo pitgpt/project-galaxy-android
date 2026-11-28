@@ -195,10 +195,12 @@ def test_schema_v4_migration_preserves_history_and_adds_provider_catalog(tmp_pat
     ]
     assert memories[0].content == "memory survives"
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     assert database.execute(
         "SELECT COUNT(*) FROM lila_providers"
     ).fetchone()[0] == 1
+    columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
+    assert "identity_revision" in columns
     database.close()
 
 
@@ -717,7 +719,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
     assert providers[0]["provider_id"] == "cloud-main"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_conversation_models'"
     ).fetchone()[0] == 1
@@ -726,6 +728,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
         "fallback_from_provider_id",
         "fallback_from_model_id",
         "fallback_reason",
+        "identity_revision",
     }.issubset(columns)
     database.close()
 
@@ -2248,12 +2251,13 @@ def test_schema_v6_migration_adds_fallback_history_columns_without_data_loss(tmp
     run(migrated.initialize())
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert {
         "fallback_from_provider_id",
         "fallback_from_model_id",
         "fallback_reason",
+        "identity_revision",
     }.issubset(columns)
     row = database.execute(
         "SELECT provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason "
