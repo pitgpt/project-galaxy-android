@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [ main, feature/galaxy-lila-core-chat-client, feature/galaxy-lila-provider-settings, feature/galaxy-lila-comfyui-full-integration ]
+    branches: [ main, feature/galaxy-lila-core-chat-client, feature/galaxy-lila-provider-settings, feature/galaxy-lila-comfyui-full-integration, feature/lila-core-identity-snapshot ]
   pull_request:
     branches: [ main, feature/lila-encrypted-provider-registry, feature/galaxy-lila-provider-settings ]
 
