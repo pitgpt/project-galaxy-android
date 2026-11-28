@@ -27,15 +27,13 @@ Legacy database/key files from older branches were not copied; the PR explicitly
 
 ## State and verification snapshot
 
-PR #132 HEAD at inspection: 74f0b4ba3e1aa2eef8027dc6803f44948100e0ac.
+PR #132 HEAD: `74f0b4ba3e1aa2eef8027dc6803f44948100e0ac`; Android CI #1028 completed successfully with 7/7 jobs.
 
-Android CI run #1028:
-- backend tests completed successfully;
-- Android instrumentation job completed successfully;
-- production-authenticated ComfyUI CPU smoke with Redis and restart coverage completed successfully;
-- Live Ollama + llama.cpp + ComfyUI Android companion E2E was still in progress at the last job inspection.
+PR #145 exact-head Android CI #1040 also passed the separate production-authenticated ComfyUI v0.46.0 CPU lifecycle job: one live test passed, including Redis quota handling and encrypted image history after backend restart. The test runs a CPU lifecycle/persistence path; it does not demonstrate SDXL text-to-image inference or GPU performance.
 
-Therefore this is not yet recorded as a completed, fully tested feature. Refresh the run on the exact current PR head before using this status.
+In Android CI #1040, the separate Live model E2E job ran the Ollama production-composition test successfully. Its llama.cpp build/server, ComfyUI runtime and live Android/Core steps were skipped. No physical Android device, user Windows machine or RTX 5060 Ti execution is claimed.
+
+The ComfyUI integration remains a Draft-branch implementation. Refresh exact HEAD and keep CPU lifecycle, live Android/Core, SDXL GPU inference and physical-device verification as distinct acceptance gates.
 
 ## Reliability requirements
 
