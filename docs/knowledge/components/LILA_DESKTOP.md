@@ -42,3 +42,5 @@ A later Desktop Agent may expose local workspace execution, but only after Core 
 - Product/technical documents: open Draft PR #117.
 - Exact-head Android CI run #577 passed, but that is not a Windows runtime test.
 - No executable Desktop application, Windows overlay prototype or packaged installer is claimed in this repository snapshot.
+- A fresh repository search under owner `pitgpt` for `lila` found no separate Desktop repository as of 2026-11-28. PR #117 remains a documentation/foundation Draft in the Android repository; no Desktop product code or new repository was created.
+- Desktop remains deferred until the shared Core identity/history/provider contract is stable and a real Windows overlay proof-of-concept is available.
