@@ -23,7 +23,7 @@
 | Lila Core contracts | Отсутствуют в main baseline | Foundation PR #116; Android chat #127 | Полный authenticated turn flow |
 | Context / history / memory | В main только локальные Room memory records и чат | Core context/memory/history slices #118–#126 | Cross-owner isolation, persistence, retention/export/delete |
 | Provider registry / model routing | В main отсутствует Core provider catalog | #128/#129; Android UI #130 | Local Ollama/LM Studio/llama.cpp и cloud provider live tests |
-| Canonical Lila identity | Концептуально описана в main architecture | Server snapshot PR #145; exact CI failed | Исправить missing identity wiring и повторить backend + Android CI |
+| Canonical Lila identity | В main нет серверного snapshot | Server snapshot, authenticated endpoint и provider-neutral prompt в Draft #145 HEAD f8538ff8…; Backend CI #159 PASS (320 passed, 2 skipped), Android CI #1040 PASS (7/7) | Android remote identity repository, строгий разбор agent_id/identity_revision, parity при смене модели и физическая приёмка |
 | ComfyUI image generation | В main отсутствует end-to-end feature | Large integration PR #132 | Finish live Android/Core E2E, migrations, job recovery and device run |
 | Agentic Runtime | В main отсутствует | Approved design and staged plan in #143 / issue #144 | Не начинать execution implementation до P0-A/B/C и P1 prerequisites |
 | Lila Desktop | В main отсутствует | Product/technical foundation docs in #117 | Windows overlay proof-of-concept; separate executable repo/app |
@@ -40,9 +40,11 @@
 ### P0-B — model-powered Core chat and identity
 
 - Core contract foundation #116; chat client #127; persistence/context/memory work #118–#126; identity slice #145.
-- #145 exact HEAD e60529d565d83358fe5bfeaebffb84622834ae6c: backend run #157 and Android run #1034 failed.
-- Log evidence: ContextAssembler requires identity; several test/fixture paths construct AssembledContext without it. Additional tests report PRIMARY_IDENTITY undefined. Fix the contract integration, not the tests by weakening the identity requirement.
-- Gate: exact-head backend CI + Android CI pass, cross-owner tests pass, identity digest/provider parity tests pass, and an Android authenticated turn succeeds against the live Core.
+- Current #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313`: Backend CI #159 PASS (320 passed, 2 skipped, 1 warning); Android CI #1040 PASS (7/7 jobs).
+- The server-side provider test resolves identity before provider registry access/egress; tests assert canonical persona/revision in the system prompt, fail-closed 503/no-egress, and identity metadata in durable idempotent replay.
+- Failures on superseded HEADs e60529d/c6e33a5 were test/fixture integration issues and are resolved on current HEAD.
+- Remaining gap: Android has no remote identity repository; `HttpLilaTurnProvider` ignores `agent_id` and `identity_revision`. The Live E2E job on #1040 exercised Ollama only; llama.cpp/ComfyUI/live Android/Core substeps were skipped.
+- Gate: add Android remote identity repository, strictly parse identity metadata on normal and replayed turns, verify stable identity revision across provider switching, and run a real authenticated Android client turn against Core. Device/Windows verification remains separate.
 
 ### P0-C — providers and model routing
 
@@ -53,8 +55,9 @@
 ### P1 — image generation in active conversation
 
 - #132 adds ComfyUI APIs, runtime, workflow import, durable request/job records, Room/SQLCipher metadata, encrypted media, and conversation UI.
-- Exact-head #132 run #1028 completed with 7/7 jobs PASS, including backend tests, Android instrumentation, production-authenticated ComfyUI CPU smoke, Live Ollama + llama.cpp + ComfyUI Android companion E2E, Windows script self-tests and build.
-- Gate: refresh exact HEAD CI and finish live Android/Core E2E; validate cancel/recovery/duplicate submission and image history on a device.
+- Exact-head #132 run #1028 completed with 7/7 jobs PASS. PR #145 run #1040 also passed the separate production-authenticated ComfyUI v0.46.0 CPU lifecycle test (1 passed), including Redis quota and encrypted history after restart.
+- The #1040 Live E2E job exercised Ollama only; llama.cpp, ComfyUI and live Android/Core substeps were skipped. Neither run proves SDXL GPU inference.
+- Gate: run the existing `lila.sdxl.v1` workflow on a real ComfyUI Windows runtime/checkpoint, then validate cancel/recovery/duplicate submission and image history on physical Android.
 
 ## Agentic Runtime
 
