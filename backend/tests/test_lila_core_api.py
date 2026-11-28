@@ -1003,6 +1003,7 @@ def test_lila_identity_is_identical_for_authenticated_owners_and_excludes_user_p
 
     assert owner_a.status_code == owner_b.status_code == 200
     assert owner_a.json() == owner_b.json()
+    assert owner_a.headers["cache-control"] == "no-store"
     assert owner_a.json()["agent_id"] == "lila.primary"
     assert owner_a.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision
     assert len(owner_a.json()["identity_revision"]) == 64
