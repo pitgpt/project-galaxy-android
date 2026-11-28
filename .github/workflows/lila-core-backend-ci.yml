@@ -21,6 +21,7 @@ on:
     branches:
       - "feature/lila-core-*"
       - "feature/lila-provider-*"
+      - "feature/galaxy-lila-comfyui-full-integration"
     paths:
       - "backend/**"
 
