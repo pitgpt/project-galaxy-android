@@ -53,7 +53,7 @@
 ### P1 — image generation in active conversation
 
 - #132 adds ComfyUI APIs, runtime, workflow import, durable request/job records, Room/SQLCipher metadata, encrypted media, and conversation UI.
-- Recorded #132 run #1028: backend tests, Android instrumentation and production-authenticated ComfyUI CPU smoke passed; Live Android/Core E2E was not yet terminal at last inspection.
+- Exact-head #132 run #1028 completed with 7/7 jobs PASS, including backend tests, Android instrumentation, production-authenticated ComfyUI CPU smoke, Live Ollama + llama.cpp + ComfyUI Android companion E2E, Windows script self-tests and build.
 - Gate: refresh exact HEAD CI and finish live Android/Core E2E; validate cancel/recovery/duplicate submission and image history on a device.
 
 ## Agentic Runtime

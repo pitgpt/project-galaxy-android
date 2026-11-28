@@ -58,7 +58,7 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 | [#127](https://github.com/pitgpt/project-galaxy-android/pull/127) | Authenticated Android chat client for Lila Core | 3507a8b35d8006febffd0e72bd81812633dd1ac0 | Android CI #894 success |
 | [#129](https://github.com/pitgpt/project-galaxy-android/pull/129) | Lila Core encrypted provider registry and model routing | 0cc2276b80eb1b51589b6c1b3340db938b0b778f | Lila Core Backend CI #150 success |
 | [#130](https://github.com/pitgpt/project-galaxy-android/pull/130) | Android provider/model settings, Core chat wiring and encrypted local storage stack | 31efdeddf71a8582ac9b50c9b5ceb41168f099d9 | Android CI #715 success |
-| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | 74f0b4ba3e1aa2eef8027dc6803f44948100e0ac | Android CI run #1028: backend tests, instrumentation and production ComfyUI CPU smoke passed; Live Android/Core E2E was in progress at the last job inspection |
+| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | 74f0b4ba3e1aa2eef8027dc6803f44948100e0ac | Android CI run #1028: 7/7 jobs passed, including live Ollama + llama.cpp + ComfyUI Android companion E2E, production ComfyUI CPU smoke, instrumentation, tests and build |
 | [#143](https://github.com/pitgpt/project-galaxy-android/pull/143) | Agentic Runtime architecture and staged implementation plan | 6695505db3349a719150085fc140976188a15e84 | Android CI #1025 success; documentation/design only |
 | [#145](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core-owned versioned identity snapshot | e60529d565d83358fe5bfeaebffb84622834ae6c | Android CI #1034 and Lila Core Backend CI #157 failed |
 
@@ -70,7 +70,7 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 
 **P0-C — provider selection and local/cloud routing.** Provider registry and Android provider settings are present in open PRs #129/#130 with successful CI for their recorded heads. Real provider/physical-device validation remains separate from CI evidence.
 
-**P1 — image generation inside the same conversation.** PR #132 contains the ComfyUI integration, Core image-generation contracts, durable job/request correlation, Room/SQLCipher persistence and Android UI. Its recorded production ComfyUI CPU smoke passed; the Live Android/Core E2E run was still in progress at the last inspection. Exact-head status must be refreshed before acting on it.
+**P1 — image generation inside the same conversation.** PR #132 contains the ComfyUI integration, Core image-generation contracts, durable job/request correlation, Room/SQLCipher persistence and Android UI. Exact-head Android CI run #1028 completed successfully with 7/7 jobs passing, including production-authenticated ComfyUI CPU smoke and the Live Ollama + llama.cpp + ComfyUI Android companion E2E. Physical-device validation outside CI remains unclaimed.
 
 **Agentic Runtime.** Architecture and staged implementation plan are recorded in Draft PR #143 and tracked by issue #144. No general Agent Task Store, Tool Registry, Policy Gate, Approval Workflow or Agent Execution Engine is claimed in main. Runtime implementation is explicitly subordinate to P0-A/P0-B/P0-C and P1.
 
