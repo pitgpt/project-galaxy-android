@@ -1970,7 +1970,7 @@ def _fallback_resolver(records, selection, handler):
 
 
 def _fallback_context():
-    return AssembledContext(conversation_id="conversation-1", messages=())
+    return AssembledContext(identity=PRIMARY_IDENTITY, conversation_id="conversation-1", messages=())
 
 
 def test_explicit_fallback_runs_only_after_pre_send_connection_failure():

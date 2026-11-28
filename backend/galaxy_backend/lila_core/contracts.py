@@ -79,6 +79,8 @@ class CoreTurnResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str = Field(min_length=1, max_length=128)
+    agent_id: Literal["lila.primary"] | None = None
+    identity_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     text: str = Field(min_length=1, max_length=12_000)
     emotion: Emotion = "neutral"
     avatar_events: list[AvatarEvent] = Field(default_factory=list)
@@ -91,6 +93,12 @@ class CoreTurnResponse(BaseModel):
         "primary_connection_unavailable",
         "primary_provider_unavailable",
     ] | None = None
+
+    @model_validator(mode="after")
+    def validate_identity_metadata(self):
+        if (self.agent_id is None) != (self.identity_revision is None):
+            raise ValueError("identity agent and revision must be supplied together")
+        return self
 
     @model_validator(mode="after")
     def validate_fallback_disclosure(self):

@@ -138,6 +138,8 @@ def test_composition_root_persists_history_across_app_restart(tmp_path):
 
     second_messages = provider.calls[1]["json"]["messages"]
     assert second_messages[0]["role"] == "system"
+    assert "identity_revision=" in second_messages[0]["content"]
+    assert provider.calls[0]["json"]["messages"][0]["content"] == second_messages[0]["content"]
     assert second_messages[-3:] == [
         {"role": "user", "content": "Привет, Лила"},
         {"role": "assistant", "content": "Ответ 1"},

@@ -3,6 +3,7 @@ import asyncio
 from galaxy_backend.lila_core.context import AssembledContext
 from galaxy_backend.lila_core.fake_adapter import FakeModelAdapter
 from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.identity import PRIMARY_IDENTITY
 
 
 def test_fake_adapter_returns_deterministic_response_for_assembled_context():
@@ -11,6 +12,7 @@ def test_fake_adapter_returns_deterministic_response_for_assembled_context():
         emotion="happy",
     )
     context = AssembledContext(
+        identity=PRIMARY_IDENTITY,
         conversation_id="conversation-42",
         messages=(ConversationMessage(role="user", content="Привет, Лила!"),),
         relevant_memories=(
@@ -32,6 +34,7 @@ def test_fake_adapter_returns_deterministic_response_for_assembled_context():
 def test_fake_adapter_defaults_to_neutral_emotion():
     adapter = FakeModelAdapter()
     context = AssembledContext(
+        identity=PRIMARY_IDENTITY,
         conversation_id="conversation-7",
         messages=(ConversationMessage(role="user", content="Привет"),),
     )

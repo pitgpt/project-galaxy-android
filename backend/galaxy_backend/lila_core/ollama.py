@@ -16,6 +16,7 @@ from .adapters import (
 )
 from .context import AssembledContext
 from .contracts import CoreTurnResponse
+from .identity import render_provider_neutral_system_prompt
 from .openai_compatible import (
     MAX_DISCOVERED_MODELS,
     MAX_PROVIDER_MODEL_LIST_BYTES,
@@ -58,7 +59,13 @@ class OllamaModelAdapter:
 
     def _messages(self, context: AssembledContext) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": self._config.system_prompt}
+            {
+                "role": "system",
+                "content": render_provider_neutral_system_prompt(
+                    context.identity,
+                    self._config.system_prompt,
+                ),
+            }
         ]
         if context.relevant_memories:
             memory_payload = json.dumps(

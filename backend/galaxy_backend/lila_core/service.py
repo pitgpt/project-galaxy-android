@@ -147,4 +147,16 @@ class CoreTurnService:
             raise ModelAdapterContractError(
                 "The model adapter returned a response for a different conversation."
             )
-        return response
+        if response.agent_id not in (None, context.identity.agent_id) or response.identity_revision not in (
+            None,
+            context.identity.identity_revision,
+        ):
+            raise ModelAdapterContractError(
+                "The model adapter returned mismatched Core identity metadata."
+            )
+        return response.model_copy(
+            update={
+                "agent_id": context.identity.agent_id,
+                "identity_revision": context.identity.identity_revision,
+            }
+        )

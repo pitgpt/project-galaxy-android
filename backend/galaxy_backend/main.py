@@ -29,6 +29,7 @@ from .lila_core.contracts import (
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
+from .lila_core.identity import CanonicalIdentityRepository, IdentityRepository, IdentitySnapshot
 from .lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -193,6 +194,7 @@ def create_app(
     lila_image_store: SqliteLilaImageStore | None = None,
     lila_image_service: LilaImageGenerationService | None = None,
     lila_image_read_rate_limiter: Any | None = None,
+    lila_identity_repository: IdentityRepository | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -348,7 +350,11 @@ def create_app(
                 local_allowed_ports=app.state.settings.lila_local_provider_ports,
             )
             app.state.lila_core_service = CoreTurnService(
-                ContextAssembler(store, store),
+                ContextAssembler(
+                    store,
+                    store,
+                    app.state.lila_identity_repository,
+                ),
                 None,
                 store,
                 model_adapter_resolver=adapter_resolver,
@@ -392,6 +398,11 @@ def create_app(
     app.state.lila_image_service = lila_image_service
     app.state.lila_image_read_rate_limiter = lila_image_read_rate_limiter
     app.state.lila_provider_http_client_factory = lila_provider_http_client_factory
+    app.state.lila_identity_repository = (
+        lila_identity_repository
+        if lila_identity_repository is not None
+        else CanonicalIdentityRepository()
+    )
 
     @app.middleware("http")
     async def request_logging(request: Request, call_next):
@@ -423,6 +434,29 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return request.app.state.authenticator.authenticate(authorization[7:])
+
+    @app.get("/v1/lila/identity", response_model=IdentitySnapshot)
+    async def get_lila_identity(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        """Return the one Core-owned identity snapshot to an authenticated client."""
+        repository: IdentityRepository | None = request.app.state.lila_identity_repository
+        if repository is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila identity is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            )
+        try:
+            return IdentitySnapshot.model_validate(repository.get_primary_identity())
+        except Exception:
+            # Never substitute a generic, bundled, or provider-specific persona.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila identity is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
 
     @app.get("/health")
     async def health():

@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from galaxy_backend.lila_core.context import AssembledContext, ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnRequest, CoreTurnResponse
 from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 from galaxy_backend.lila_core.adapters import (
     ModelProviderConnectionUnavailable,
     ModelProviderRejected,
@@ -107,7 +108,7 @@ def build_service(*, history=None, memories=None, adapter=None):
         [MemorySnippet(memory_id="memory-1", content="Важное воспоминание")]
     )
     adapter = adapter or FakeModelAdapter()
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
     return CoreTurnService(assembler, adapter, history), history, memories, adapter
 
 
@@ -123,6 +124,8 @@ async def test_service_passes_authenticated_bounded_context_to_adapter():
 
     assert response.conversation_id == request.conversation_id
     assert response.text == "Ответ Лилы"
+    assert response.agent_id == PRIMARY_IDENTITY.agent_id
+    assert response.identity_revision == PRIMARY_IDENTITY.identity_revision
     assert history.appended_turns == [
         ("jwt-subject-1", "conversation-1", "Продолжим разговор?", "Ответ Лилы")
     ]
@@ -327,3 +330,20 @@ async def test_ambiguous_provider_failure_keeps_idempotency_reservation():
     assert history.reservations == {
         ("user-1", "conversation-1", "00000000-0000-4000-8000-000000000127")
     }
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_provider_attempt_to_spoof_core_identity_revision():
+    forged_response = CoreTurnResponse(
+        conversation_id="conversation-1",
+        text="Ответ",
+        agent_id="lila.primary",
+        identity_revision="0" * 64,
+    )
+    service, _, _, _ = build_service(adapter=FakeModelAdapter(response=forged_response))
+
+    with pytest.raises(ModelAdapterContractError, match="mismatched Core identity metadata"):
+        await service.handle(
+            CoreTurnRequest(conversation_id="conversation-1", message="Привет"),
+            principal_id="jwt-subject-1",
+        )
