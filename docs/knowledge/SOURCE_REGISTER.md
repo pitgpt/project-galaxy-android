@@ -53,25 +53,27 @@
 | [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | EncryptedDatabaseKeyStore, GalaxyDatabaseFactory, SQLCipher helper, encrypted media, provider UI and Core clients | HEAD 31efded…; Android CI run 715 success |
 | [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD 74f0b4ba…; Android CI run 1028; 7/7 jobs PASS, including production ComfyUI CPU smoke and Live Android/Core companion E2E |
 | [#143 Agentic Runtime](https://github.com/pitgpt/project-galaxy-android/pull/143) | docs/architecture/LILA_AGENTIC_RUNTIME.md; dated design review and implementation plan | HEAD 6695505d…; Android CI run 1025 success; docs/design only |
-| [#145 identity snapshot](https://github.com/pitgpt/project-galaxy-android/pull/145) | backend/galaxy_backend/lila_core/identity.py, context.py, Core adapters/service and identity regressions | HEAD e60529d5…; Android CI run 1034 failed; Lila Core Backend CI run 157 failed |
+| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | backend/galaxy_backend/lila_core/identity.py, context.py, main.py; Android LilaIdentitySnapshot, HttpLilaIdentityRepository, HttpLilaTurnProvider and live instrumentation | HEAD c3114fe…; Backend CI #161 PASS; Android CI #1042 7/7 PASS, incl. live Android/Core E2E |
 
 Full SHA values and current blocker detail are maintained in PROJECT_STATE.md. If a PR head moves, refresh this register and the project snapshot.
 
-## CI failure evidence — PR #145
+## Historical superseded CI failures — PR #145
 
-Android CI run #1034 (workflow run 46174409691):
-- live Ollama + llama.cpp + ComfyUI Android companion E2E failed;
-- backend test job failed;
-- Android unit/instrumentation jobs passed;
-- ComfyUI production CPU smoke job passed;
-- the context validation error reported missing required identity field.
+- Android CI #1034 / run 46174409691 and Backend CI #157 / run 46174409705 failed on superseded HEADs e60529d / c6e33a5.
+- The failures were caused by incomplete propagation of the required identity field into provider-connection context/test fixtures and missing test metadata/imports.
+- They are historical evidence only; do not use them to describe the current PR head.
 
-Lila Core Backend CI run #157 (workflow run 46174409705):
-- backend suite: 11 failed, 308 passed, 2 skipped;
-- the failures include AssembledContext identity missing in several test paths and undefined PRIMARY_IDENTITY in provider registry test paths;
-- this is consistent with incomplete identity-contract propagation through test fixtures/composition, not proof that the identity design itself is invalid.
+## Current exact-head evidence — PR #145
 
-Do not infer that the full issue is fixed from a passing unrelated branch or earlier parent run.
+- Current HEAD: c3114feadd7884911fca5cb8c794fb63e5255d04; base #132 HEAD 74f0b4ba3e1aa2eef8027dc6803f44948100e0ac; 11 ahead / 0 behind.
+- Backend CI #161 / run 46184777304: PASS — 320 passed, 2 skipped, 1 Starlette/AnyIO deprecation warning.
+- Android CI #1042 / run 46184777288: 7/7 jobs PASS — backend tests, unit tests, instrumentation, Windows PowerShell 5.1/7 self-tests, production ComfyUI CPU lifecycle, Live Android/Core E2E and APK build.
+- Live API 33 E2E: authenticated Core identity snapshot; Ollama native inference; llama.cpp OpenAI-compatible inference; same identity revision across provider switching; explicit fallback with durable disclosure and idempotent replay; same-conversation ComfyUI CPU image job; SQLCipher/WAL integrity and encrypted media readback after independent database reopen.
+- ComfyUI workflow is deterministic EmptyImage → SaveImage at 64×64. It does not prove SDXL or GPU inference.
+- APK artifact #15280520748: 40,277,635 bytes, archive SHA-256 4353ca5f2da84f6845803ecf3820546a7a45173ee36ff037fe3ae5c188690375, expires 2026-12-12 20:42:13 UTC.
+- CI duration was 34m10s, over the 30-minute threshold by 4m10s. The long live E2E completed successfully; the final APK build took 55 seconds and passed. No job remains pending.
+
+This evidence applies to the Draft branch only. It does not claim merge into main, physical Android verification, live LM Studio on the user's Windows machine, SDXL GPU inference or a Desktop executable.
 
 ## Source maintenance
 

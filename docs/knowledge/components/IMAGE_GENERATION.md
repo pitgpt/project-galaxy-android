@@ -27,13 +27,14 @@ Legacy database/key files from older branches were not copied; the PR explicitly
 
 ## State and verification snapshot
 
-PR #132 HEAD: `74f0b4ba3e1aa2eef8027dc6803f44948100e0ac`; Android CI #1028 completed successfully with 7/7 jobs.
+PR #132 provides the ComfyUI API/runtime, bounded workflow import, durable request/job correlation, Room/SQLCipher persistence, encrypted media and same-conversation Android UI. PR #145 extends the live Android/Core acceptance path.
 
-PR #145 exact-head Android CI #1040 also passed the separate production-authenticated ComfyUI v0.46.0 CPU lifecycle job: one live test passed, including Redis quota handling and encrypted image history after backend restart. The test runs a CPU lifecycle/persistence path; it does not demonstrate SDXL text-to-image inference or GPU performance.
+On PR #145 exact HEAD c3114feadd7884911fca5cb8c794fb63e5255d04, Android CI #1042 passed 7/7 jobs. The live API 33 Android E2E submitted a ComfyUI v0.46.0 CPU job using the deterministic EmptyImage → SaveImage workflow at 64×64 in the same conversation as Ollama/llama.cpp turns. It verified completed job state, same-conversation history, PNG signature/dimensions/SHA-256, SQLCipher integrity/WAL, independent Room/SQLCipher reopen and AES-GCM media readback.
 
-In Android CI #1040, the separate Live model E2E job ran the Ollama production-composition test successfully. Its llama.cpp build/server, ComfyUI runtime and live Android/Core steps were skipped. No physical Android device, user Windows machine or RTX 5060 Ti execution is claimed.
+This is a real ComfyUI CPU API and persistence test, not SDXL text-to-image inference, checkpoint validation or RTX GPU performance. No user-Windows or physical Android run is claimed. PR #145 and PR #132 remain Draft branches, not main integration.
 
-The ComfyUI integration remains a Draft-branch implementation. Refresh exact HEAD and keep CPU lifecycle, live Android/Core, SDXL GPU inference and physical-device verification as distinct acceptance gates.
+The remaining acceptance gates are SDXL on the user's Windows/RTX 5060 Ti, physical-device image display/history, and targeted cancellation/duplicate/ambiguous-response recovery on the final integrated tree.
+
 
 ## Reliability requirements
 
@@ -49,9 +50,9 @@ The ComfyUI integration remains a Draft-branch implementation. Refresh exact HEA
 
 ## Acceptance gates
 
-Before claiming the product flow complete:
-1. Exact-head CI is terminal and required jobs pass.
-2. Android live E2E against Core and ComfyUI passes.
-3. Request submission, duplicate retry, cancellation, lost response and process recovery are covered.
-4. SQLCipher migration/reopen and encrypted media tests pass on the final integrated tree.
-5. Physical Android device flow is validated and recorded separately from emulator CI.
+1. Exact-head CI on PR #145 HEAD c3114fe: PASS (Backend #161 and Android #1042, 7/7 jobs).
+2. Android live E2E against Core and ComfyUI: PASS on API 33 emulator; CPU EmptyImage 64×64 only.
+3. Request submission, idempotent replay and same-conversation history: covered by live E2E. Cancellation, duplicate submission after ambiguous post-send failure and process-death recovery still require final integrated-tree validation.
+4. SQLCipher integrity/WAL, independent database reopen and encrypted media readback: PASS in emulator E2E. Physical migration and backup/restore remain open.
+5. Physical Android device flow: OPEN.
+6. SDXL inference with a real checkpoint on RTX 5060 Ti: OPEN.

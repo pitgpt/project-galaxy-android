@@ -48,22 +48,21 @@ Context assembly is bounded: the code in the identity development branch limits 
 
 ## Identity
 
-Canonical identity proposal:
+Canonical identity is owned only by Lila Core:
 - stable agent ID: lila.primary;
-- schema version;
-- display name/persona;
-- communication principles;
-- safety boundaries;
-- optional visual/voice reference IDs;
-- SHA-256 digest of normalized snapshot.
+- schema version 1;
+- display name/persona, communication principles and safety boundaries;
+- optional opaque visual/voice reference IDs;
+- SHA-256 digest of the normalized provider-neutral snapshot.
 
-The snapshot is global and provider-neutral. Owner-specific memories, project context, user goals and preferences stay in per-owner storage. Identity should be loaded and digest-validated before owner history/memory is read. Failure should be explicit and fail closed; an arbitrary provider prompt or bundled client persona must not silently replace it.
+The snapshot is global. Owner-specific memories, project context, user goals and preferences stay in per-owner storage derived from validated JWT. Identity is digest-validated before owner history/memory is read; failure is explicit and fail-closed.
 
-PR #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313` implements the server-side versioned snapshot, authenticated identity endpoint, digest validation, common provider-neutral prompt envelope and fail-closed provider connection test. Exact-head Lila Core Backend CI #159 passed (320 passed, 2 skipped, 1 warning); Android CI #1040 passed 7/7 jobs.
+Draft PR #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04 implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
 
-Historical failures on superseded heads `e60529d` / `c6e33a5` were caused by incomplete context/test-fixture propagation and are fixed on the current HEAD. The implementation is **Implemented + CI-tested in Draft PR #145**, not merged or device-verified.
+Exact-head Backend CI #161 passed (320 passed, 2 skipped, 1 warning). Android CI #1042 passed 7/7 jobs. Its API 33 live E2E fetched the canonical snapshot and verified the same revision across Ollama, llama.cpp and explicit fallback in one conversation, including durable fallback disclosure and idempotent replay.
 
-Android client integration remains incomplete: no remote identity repository is wired in `GalaxyApplication`, and `HttpLilaTurnProvider.LilaTurnResult` ignores `agent_id` / `identity_revision`. The next P0-B slice must consume the Core snapshot and validate identity metadata for normal turns and idempotent replay. The current Live E2E job ran Ollama only; llama.cpp, ComfyUI and live Android/Core steps were skipped.
+The Android repository is exposed through GalaxyApplication; the turn result carries identity metadata. Per-message identity revision is not yet persisted in Room, and no dedicated identity-profile UI consumer or physical-device verification is claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
+
 
 ## Model/provider routing
 

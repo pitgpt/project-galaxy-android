@@ -61,11 +61,14 @@ Core implementation is being developed under backend/galaxy_backend/lila_core:
 
 PR #116 is the initial foundation; #118–#129 add context, memory, turn service and provider functionality. PR #145 adds the Core-owned versioned identity snapshot, authenticated `GET /v1/lila/identity` and common provider-neutral prompt envelope.
 
-At PR #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313`, backend CI #159 passed (320 passed, 2 skipped, 1 deprecation warning) and Android CI #1040 passed 7/7 jobs. The shared `load_lila_identity_or_503` path is used by the identity endpoint and provider connection chat test. That provider test now loads/validates identity before reading the owner-scoped provider registry or performing provider egress; unavailable identity returns a safe 503 without fallback. The provider test prompt is asserted to contain the canonical persona and revision.
+At PR #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04, backend CI #161 passed (320 passed, 2 skipped, 1 deprecation warning) and Android CI #1042 passed 7/7 jobs. The Core-owned versioned identity snapshot is returned by authenticated GET /v1/lila/identity; load_lila_identity_or_503 is reused by context assembly and provider connection chat. The Core resolves and validates identity before reading owner-scoped history/memory or provider configuration/performing egress. Identity failure returns a safe 503 with no generic/provider persona fallback.
 
-The PR remains Draft and is not in main. No production deployment is claimed. The Android client still does not fetch the identity snapshot or parse `agent_id` / `identity_revision`; this remains the next client-side P0-B slice.
+Android now exposes an authenticated HttpLilaIdentityRepository over the existing provider-catalog transport and validates agent_id / identity_revision on normal and completed idempotent turn responses. The live API 33 E2E confirmed the same revision across Ollama, llama.cpp and explicit fallback in one conversation.
+
+The PR remains Draft and is not in main. No production deployment is claimed. Per-message identity revision persistence in Room, a dedicated identity-profile UI consumer, physical-device verification and user-Windows LM Studio verification remain open.
 
 Do not state these Core capabilities are present in main until integrated.
+
 
 ## Security and operations
 

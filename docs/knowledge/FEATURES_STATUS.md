@@ -1,6 +1,6 @@
 # Features Status
 
-**Срез:** 2026-11-28. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-11-28 23:42 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Как читать таблицу
 
@@ -23,8 +23,8 @@
 | Lila Core contracts | Отсутствуют в main baseline | Foundation PR #116; Android chat #127 | Полный authenticated turn flow |
 | Context / history / memory | В main только локальные Room memory records и чат | Core context/memory/history slices #118–#126 | Cross-owner isolation, persistence, retention/export/delete |
 | Provider registry / model routing | В main отсутствует Core provider catalog | #128/#129; Android UI #130 | Local Ollama/LM Studio/llama.cpp и cloud provider live tests |
-| Canonical Lila identity | В main нет серверного snapshot | Server snapshot, authenticated endpoint и provider-neutral prompt в Draft #145 HEAD f8538ff8…; Backend CI #159 PASS (320 passed, 2 skipped), Android CI #1040 PASS (7/7) | Android remote identity repository, строгий разбор agent_id/identity_revision, parity при смене модели и физическая приёмка |
-| ComfyUI image generation | В main отсутствует end-to-end feature | Large integration PR #132 | Finish live Android/Core E2E, migrations, job recovery and device run |
+| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD c3114fe — Core snapshot, authenticated endpoint, Android remote repository и turn metadata; Backend CI #161 PASS, Android CI #1042 7/7 PASS incl. live E2E | Физический Android, Windows/LM Studio, per-message identity revision persistence и UI consumer |
+| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132/#145; Android CI #1042 PASS: same-conversation ComfyUI v0.46.0 CPU job, encrypted result and SQLCipher reopen | SDXL GPU inference on RTX 5060 Ti and physical-device image acceptance |
 | Agentic Runtime | В main отсутствует | Approved design and staged plan in #143 / issue #144 | Не начинать execution implementation до P0-A/B/C и P1 prerequisites |
 | Lila Desktop | В main отсутствует | Product/technical foundation docs in #117 | Windows overlay proof-of-concept; separate executable repo/app |
 | Personality evolution / integrity monitor | Исследовательское направление описано в PR #116 research doc | Концептуальная гипотеза, не функция | Разработать testable functional self-model and audit model only after Core identity/memory |
@@ -34,30 +34,32 @@
 ### P0-A — secure local data
 
 - Main: Room schema v2 без SQLCipher.
-- Draft stack #130 descendants: encrypted DB key, SQLCipher open helper, plaintext migration, recovery, encrypted media and backup exclusions.
-- Gate: no completion claim until final integrated branch has exact-head Android instrumentation pass and the backup/restore/recovery expectations are tested.
+- Draft stack #130/#132/#145: SQLCipher, Android Keystore database key, plaintext migration/recovery, WAL, backup exclusions and AES-GCM media.
+- Exact-head Android CI #1042 passed instrumentation; its live API 33 E2E also verified PRAGMA integrity_check, WAL mode, independent Room/SQLCipher reopen, Keystore unwrap and encrypted image readback.
+- Gate still open for physical-device migration/recovery, backup/restore and hardware Keystore invalidation. Do not mark Integrated or Verified from emulator CI.
 
 ### P0-B — model-powered Core chat and identity
 
-- Core contract foundation #116; chat client #127; persistence/context/memory work #118–#126; identity slice #145.
-- Current #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313`: Backend CI #159 PASS (320 passed, 2 skipped, 1 warning); Android CI #1040 PASS (7/7 jobs).
-- The server-side provider test resolves identity before provider registry access/egress; tests assert canonical persona/revision in the system prompt, fail-closed 503/no-egress, and identity metadata in durable idempotent replay.
-- Failures on superseded HEADs e60529d/c6e33a5 were test/fixture integration issues and are resolved on current HEAD.
-- Remaining gap: Android has no remote identity repository; `HttpLilaTurnProvider` ignores `agent_id` and `identity_revision`. The Live E2E job on #1040 exercised Ollama only; llama.cpp/ComfyUI/live Android/Core substeps were skipped.
-- Gate: add Android remote identity repository, strictly parse identity metadata on normal and replayed turns, verify stable identity revision across provider switching, and run a real authenticated Android client turn against Core. Device/Windows verification remains separate.
+- Core contracts/history/memory/provider routing remain in the open #116–#132 stack; canonical identity and Android projection are in Draft PR #145.
+- Current #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04: Backend CI #161 PASS (320 passed, 2 skipped, 1 warning); Android CI #1042 PASS (7/7).
+- Server Core owns the immutable lila.primary snapshot, SHA-256 revision and provider-neutral prompt. ContextAssembler validates identity before owner-scoped history/memory; provider connection test fails closed before registry access/egress.
+- Android adds HttpLilaIdentityRepository over the existing authenticated catalog transport, exposes it from GalaxyApplication, and requires agent_id/identity_revision on normal turns and completed idempotent replay.
+- Live API 33 E2E fetched the canonical snapshot and verified the same revision across Ollama, llama.cpp and explicit fallback in one conversation; fallback disclosure survived remote-history reconstruction and idempotent replay.
+- Remaining auditability/UI gap: identity revision is present in LilaTurnResult but is not stored as per-message Room metadata; no dedicated identity-profile UI consumer is claimed. No physical-device acceptance.
 
 ### P0-C — providers and model routing
 
-- Backend provider registry and local/cloud routing: #129.
-- Android provider settings and model per-conversation selection: #130.
-- Gate: test a configured cloud provider and a local Ollama/LM Studio/llama.cpp provider through the Core API, verify explicit selection/fallback semantics and secret handling.
+- Backend provider registry and routing: #129; Android provider settings and per-conversation selection: #130.
+- Live authenticated E2E on #145 HEAD c3114fe exercised Ollama native API and llama.cpp OpenAI-compatible /v1 discovery/chat, including explicit fallback and provider disclosure.
+- LM Studio uses the generic OpenAI-compatible adapter and has tests, but no live validation on the user's Windows machine. No live cloud-provider acceptance is claimed.
+- Gate: run LM Studio on Windows, verify discovery/chat and secret redaction; separately validate a cloud provider if configured.
 
 ### P1 — image generation in active conversation
 
-- #132 adds ComfyUI APIs, runtime, workflow import, durable request/job records, Room/SQLCipher metadata, encrypted media, and conversation UI.
-- Exact-head #132 run #1028 completed with 7/7 jobs PASS. PR #145 run #1040 also passed the separate production-authenticated ComfyUI v0.46.0 CPU lifecycle test (1 passed), including Redis quota and encrypted history after restart.
-- The #1040 Live E2E job exercised Ollama only; llama.cpp, ComfyUI and live Android/Core substeps were skipped. Neither run proves SDXL GPU inference.
-- Gate: run the existing `lila.sdxl.v1` workflow on a real ComfyUI Windows runtime/checkpoint, then validate cancel/recovery/duplicate submission and image history on physical Android.
+- #132 provides ComfyUI runtime, durable request/job records, Room/SQLCipher metadata, encrypted media and conversation UI.
+- Android CI #1042 on #145 HEAD c3114fe passed the live API 33 Android/Core/ComfyUI E2E. The same conversation received a real ComfyUI v0.46.0 CPU job using deterministic EmptyImage → SaveImage at 64×64.
+- The test verified job/result history, PNG signature/dimensions/SHA-256, SQLCipher integrity/WAL, independent database reopen and AES-GCM media readback.
+- This is not SDXL inference or GPU verification. Gate: execute lila.sdxl.v1 with a real checkpoint on the user's RTX 5060 Ti and validate cancellation/recovery/history on a physical Android device.
 
 ## Agentic Runtime
 

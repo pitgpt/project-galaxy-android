@@ -68,16 +68,21 @@ Credential minting и session lease принадлежат backend, не Android
 
 Добавляет image-generation UI в текущую беседу, Core image client, Room/SQLCipher request/job storage, encrypted media integration и instrumentation coverage. Exact-head Android CI run #1028 завершился 7/7 PASS, включая instrumentation, production-authenticated ComfyUI CPU lifecycle и build. Это не физическое устройство и не SDXL inference.
 
-### PR #145 — Core identity contract (server-side)
+### PR #145 — canonical identity projection
 
-PR #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313` has exact-head backend CI #159 PASS and Android CI #1040 7/7 PASS. The server now owns and returns the canonical identity snapshot, but the Android client does not yet consume it:
-- `GalaxyApplication.kt` creates `HttpLilaTurnProvider`, `HttpLilaProviderCatalog` and `HttpLilaMemoryClient`; no remote identity repository is wired.
-- `HttpLilaTurnProvider.LilaTurnResult` currently parses conversation/model/fallback fields but ignores `agent_id` and `identity_revision`.
-- No `LilaIdentitySnapshot`, `LilaIdentityRepository` or `HttpLilaIdentityRepository` exists in the current integration branch.
+PR #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04 adds:
+- LilaIdentitySnapshot and the read-only LilaIdentityRepository contract;
+- HttpLilaIdentityRepository using the existing authenticated HttpLilaProviderCatalog transport, with no second HTTP client, bundled persona fallback or local identity authority;
+- composition-root exposure through GalaxyApplication;
+- strict validation of the snapshot schema, exact field set, lila.primary ID, supported schema version, bounded values and canonical SHA-256 revision;
+- agentId and identityRevision in LilaTurnResult, required on normal responses and completed idempotent replay.
 
-Next client slice: add an authenticated remote identity repository using the existing `HttpLilaProviderCatalog.requestJson` transport, expose it from `GalaxyApplication`, and strictly parse identity metadata on normal turns and idempotent replay. Do not add a competing bundled persona authority.
+Exact-head Android CI #1042 passed 7/7 jobs. The live API 33 emulator E2E fetched the canonical snapshot, sent a real authenticated turn through Ollama, switched the same conversation to llama.cpp, and asserted the same identity revision across both providers and the explicitly selected fallback. Fallback disclosure was reconstructed from remote history and survived idempotent replay.
 
-The Live E2E job in Android CI #1040 exercised Ollama only; llama.cpp, ComfyUI and live Android/Core steps in that job were skipped. A separate ComfyUI CPU lifecycle job passed. Do not overstate this as live Android identity parity.
+The same test generated a deterministic 64×64 EmptyImage → SaveImage ComfyUI CPU result in that conversation and verified SQLCipher/WAL integrity, independent Room/SQLCipher reopen and encrypted media readback. This is emulator CI, not a physical Android device or SDXL/GPU test.
+
+The identity revision is carried in the turn result but is not yet stored as per-message Room metadata; no dedicated identity-profile UI consumer is claimed. PR #145 remains Draft and is not in main.
+
 
 ## Обязательные правила
 

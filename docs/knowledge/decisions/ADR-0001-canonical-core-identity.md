@@ -35,6 +35,17 @@ Clients may cache a verified snapshot for display/offline rendering, but must no
 
 ## Implementation and verification state
 
-PR #145 adds the server-side versioned identity snapshot, authenticated GET identity endpoint, digest validation and provider-neutral prompt envelope. Its exact-head CI currently fails: some ContextAssembler/test paths omit the newly required identity field, and provider-registry test paths reference PRIMARY_IDENTITY without a valid import/fixture. Therefore the design decision is recorded as accepted, but the code slice is not yet marked Tested or Integrated.
+Draft PR #145 implements the accepted decision at HEAD c3114feadd7884911fca5cb8c794fb63e5255d04:
+- immutable server-owned lila.primary snapshot with schema version and SHA-256 revision;
+- authenticated GET /v1/lila/identity and fail-closed Core context/provider paths;
+- one Core-authored provider-neutral prompt envelope for OpenAI-compatible and Ollama adapters;
+- Android remote snapshot repository over the existing authenticated transport;
+- strict agent_id / identity_revision validation for normal turns and completed idempotent replay.
 
-Acceptance requires exact-head backend and Android CI passes, identity digest/tamper tests, provider parity, cross-owner isolation and a real authenticated Android turn through the Core.
+Exact-head Backend CI #161 passed (320 passed, 2 skipped, 1 warning). Android CI #1042 passed 7/7 jobs, including live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, plus same-conversation ComfyUI CPU image persistence and SQLCipher/WAL reopen.
+
+Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified. Android turn results carry identity revision, but per-message Room persistence and a dedicated identity-profile UI consumer are not yet claimed.
+
+Acceptance still requires physical-device validation and, when identity revision is stored per message, a migration/recovery regression for that metadata. The PR remains OPEN / Draft.
+
+
