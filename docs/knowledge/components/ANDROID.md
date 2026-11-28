@@ -66,7 +66,18 @@ Credential minting и session lease принадлежат backend, не Android
 
 ### PR #132 — ComfyUI integration
 
-Добавляет image-generation UI в текущую беседу, Core image client, Room/SQLCipher request/job storage, encrypted media integration и instrumentation coverage. Exact-head run #1028: backend tests, instrumentation и ComfyUI CPU smoke passed; Live Android/Core E2E был in progress при последнем осмотре.
+Добавляет image-generation UI в текущую беседу, Core image client, Room/SQLCipher request/job storage, encrypted media integration и instrumentation coverage. Exact-head Android CI run #1028 завершился 7/7 PASS, включая instrumentation, production-authenticated ComfyUI CPU lifecycle и build. Это не физическое устройство и не SDXL inference.
+
+### PR #145 — Core identity contract (server-side)
+
+PR #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313` has exact-head backend CI #159 PASS and Android CI #1040 7/7 PASS. The server now owns and returns the canonical identity snapshot, but the Android client does not yet consume it:
+- `GalaxyApplication.kt` creates `HttpLilaTurnProvider`, `HttpLilaProviderCatalog` and `HttpLilaMemoryClient`; no remote identity repository is wired.
+- `HttpLilaTurnProvider.LilaTurnResult` currently parses conversation/model/fallback fields but ignores `agent_id` and `identity_revision`.
+- No `LilaIdentitySnapshot`, `LilaIdentityRepository` or `HttpLilaIdentityRepository` exists in the current integration branch.
+
+Next client slice: add an authenticated remote identity repository using the existing `HttpLilaProviderCatalog.requestJson` transport, expose it from `GalaxyApplication`, and strictly parse identity metadata on normal turns and idempotent replay. Do not add a competing bundled persona authority.
+
+The Live E2E job in Android CI #1040 exercised Ollama only; llama.cpp, ComfyUI and live Android/Core steps in that job were skipped. A separate ComfyUI CPU lifecycle job passed. Do not overstate this as live Android identity parity.
 
 ## Обязательные правила
 
