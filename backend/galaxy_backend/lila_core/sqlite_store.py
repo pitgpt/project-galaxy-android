@@ -72,7 +72,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 7
+    _SCHEMA_VERSION = 8
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -179,7 +179,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, 6, self._SCHEMA_VERSION}:
+                elif version not in {1, 2, 3, 4, 5, 6, 7, self._SCHEMA_VERSION}:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -235,6 +235,12 @@ class SqliteLilaStore:
                         assistant_sequence INTEGER NOT NULL CHECK(assistant_sequence > 0),
                         provider_id TEXT CHECK(provider_id IS NULL OR length(provider_id) BETWEEN 1 AND 64),
                         model_id TEXT CHECK(model_id IS NULL OR length(model_id) BETWEEN 1 AND 256),
+                        identity_revision TEXT CHECK(
+                            identity_revision IS NULL OR (
+                                length(identity_revision)=64
+                                AND identity_revision NOT GLOB '*[^0-9a-f]*'
+                            )
+                        ),
                         PRIMARY KEY(owner_key, conversation_key, assistant_sequence),
                         FOREIGN KEY(owner_key, conversation_key, assistant_sequence)
                             REFERENCES lila_messages(owner_key, conversation_key, sequence)
@@ -267,6 +273,23 @@ class SqliteLilaStore:
                         connection.execute(
                             f"ALTER TABLE lila_turn_metadata ADD COLUMN {column_name} {declaration}"
                         )
+
+                # Version 8 adds a non-secret SHA-256 identity revision to each
+                # assistant turn. ALTER TABLE is additive; legacy history remains intact.
+                metadata_columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(lila_turn_metadata)").fetchall()
+                }
+                if "identity_revision" not in metadata_columns:
+                    connection.execute(
+                        """ALTER TABLE lila_turn_metadata ADD COLUMN identity_revision TEXT
+                        CHECK(
+                            identity_revision IS NULL OR (
+                                length(identity_revision)=64
+                                AND identity_revision NOT GLOB '*[^0-9a-f]*'
+                            )
+                        )"""
+                    )
 
                 # Version 5 stores owner-managed provider configuration as authenticated ciphertext.
                 # Provider IDs and owner IDs are represented only by HMAC-derived indexes.
@@ -500,7 +523,7 @@ class SqliteLilaStore:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
                     "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason FROM lila_messages AS m "
+                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -512,7 +535,7 @@ class SqliteLilaStore:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
                     "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason FROM lila_messages AS m "
+                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -547,6 +570,7 @@ class SqliteLilaStore:
                         fallback_from_provider_id=row["fallback_from_provider_id"],
                         fallback_from_model_id=row["fallback_from_model_id"],
                         fallback_reason=row["fallback_reason"],
+                        identity_revision=row["identity_revision"],
                     )
                 )
             except Exception:
@@ -778,6 +802,7 @@ class SqliteLilaStore:
             ciphertext,
             validated_response.provider_id,
             validated_response.model_id,
+            validated_response.identity_revision,
             validated_response.fallback_from_provider_id,
             validated_response.fallback_from_model_id,
             validated_response.fallback_reason,
@@ -795,6 +820,7 @@ class SqliteLilaStore:
         response_ciphertext: bytes,
         provider_id: str | None,
         model_id: str | None,
+        identity_revision: str | None,
         fallback_from_provider_id: str | None,
         fallback_from_model_id: str | None,
         fallback_reason: str | None,
@@ -843,6 +869,7 @@ class SqliteLilaStore:
                     current + 2,
                     provider_id,
                     model_id,
+                    identity_revision,
                     fallback_from_provider_id,
                     fallback_from_model_id,
                     fallback_reason,
@@ -920,6 +947,7 @@ class SqliteLilaStore:
         assistant_sequence: int,
         provider_id: str | None,
         model_id: str | None,
+        identity_revision: str | None = None,
         fallback_from_provider_id: str | None = None,
         fallback_from_model_id: str | None = None,
         fallback_reason: str | None = None,
@@ -933,6 +961,13 @@ class SqliteLilaStore:
             value is not None for value in fallback_values
         ):
             raise ValueError("fallback history metadata must be stored together")
+        if identity_revision is not None and (
+            not isinstance(identity_revision, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", identity_revision)
+        ):
+            raise ValueError("identity_revision must be a lowercase SHA-256 digest")
+        if identity_revision is not None and provider_id is None and model_id is None:
+            raise ValueError("identity_revision requires persisted provider/model metadata")
         if fallback_from_provider_id is not None:
             if provider_id is None or model_id is None:
                 raise ValueError("fallback history requires the actual provider and model")
@@ -967,8 +1002,8 @@ class SqliteLilaStore:
             raise ValueError("fallback_from_model_id is invalid")
         connection.execute(
             "INSERT INTO lila_turn_metadata(owner_key, conversation_key, assistant_sequence, "
-            "provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            "provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason, "
+            "identity_revision) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 owner_key,
                 conversation_key,
@@ -978,6 +1013,7 @@ class SqliteLilaStore:
                 fallback_from_provider_id,
                 fallback_from_model_id,
                 fallback_reason,
+                identity_revision,
             ),
         )
 
@@ -990,6 +1026,7 @@ class SqliteLilaStore:
         assistant_message: str,
         provider_id: str | None = None,
         model_id: str | None = None,
+        identity_revision: str | None = None,
         fallback_from_provider_id: str | None = None,
         fallback_from_model_id: str | None = None,
         fallback_reason: str | None = None,
@@ -1007,6 +1044,7 @@ class SqliteLilaStore:
             assistant,
             provider_id,
             model_id,
+            identity_revision,
             fallback_from_provider_id,
             fallback_from_model_id,
             fallback_reason,
@@ -1020,6 +1058,7 @@ class SqliteLilaStore:
         assistant: ConversationMessage,
         provider_id: str | None,
         model_id: str | None,
+        identity_revision: str | None,
         fallback_from_provider_id: str | None,
         fallback_from_model_id: str | None,
         fallback_reason: str | None,
@@ -1055,6 +1094,7 @@ class SqliteLilaStore:
                     current + 2,
                     provider_id,
                     model_id,
+                    identity_revision,
                     fallback_from_provider_id,
                     fallback_from_model_id,
                     fallback_reason,

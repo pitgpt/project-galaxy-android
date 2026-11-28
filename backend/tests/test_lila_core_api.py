@@ -59,6 +59,7 @@ class RecordingHistoryReader:
         self.calls = []
         self.appended_turns = []
         self.model_identities = []
+        self.identity_revisions = []
 
     async def load_recent_messages(self, *, principal_id, conversation_id, limit):
         self.calls.append((principal_id, conversation_id, limit))
@@ -71,11 +72,12 @@ class RecordingHistoryReader:
 
     async def append_turn(
         self, *, principal_id, conversation_id, user_message, assistant_message,
-        provider_id=None, model_id=None, fallback_from_provider_id=None,
-        fallback_from_model_id=None, fallback_reason=None
+        provider_id=None, model_id=None, identity_revision=None,
+        fallback_from_provider_id=None, fallback_from_model_id=None, fallback_reason=None
     ):
         self.appended_turns.append((principal_id, conversation_id, user_message, assistant_message))
         self.model_identities.append((provider_id, model_id))
+        self.identity_revisions.append(identity_revision)
 
 
 class RecordingMemoryReader:
@@ -230,7 +232,10 @@ def test_lila_turn_uses_jwt_subject_and_returns_typed_avatar_events():
     assert body["emotion"] == "happy"
     assert body["provider_id"] == "test-provider"
     assert body["model_id"] == "test-model"
+    assert body["agent_id"] == PRIMARY_IDENTITY.agent_id
+    assert body["identity_revision"] == PRIMARY_IDENTITY.identity_revision
     assert history.model_identities == [("test-provider", "test-model")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
     assert body["avatar_events"][0]["type"] == "avatar.emotion"
     assert limiter.calls == ["user-a"]
     assert history.calls == [("user-a", "conversation-1", 20)]
@@ -613,6 +618,7 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
             fallback_from_provider_id="primary-provider" if index == 2 else None,
             fallback_from_model_id="primary-model" if index == 2 else None,
             fallback_reason="primary_connection_unavailable" if index == 2 else None,
+            identity_revision=f"{index + 1:064x}",
         ))
     asyncio.run(store.append_turn(
         principal_id="user-b",
@@ -658,6 +664,8 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
     assert first.json()["messages"][1]["fallback_from_model_id"] == "primary-model"
     assert first.json()["messages"][1]["fallback_reason"] == "primary_connection_unavailable"
     assert first.json()["messages"][0]["fallback_used"] is False
+    assert first.json()["messages"][0]["identity_revision"] is None
+    assert first.json()["messages"][1]["identity_revision"] == f"{3:064x}"
     assert first.json()["next_before_sequence"] == 5
     assert [item["content"] for item in second.json()["messages"]] == [
         "user-1", "assistant-1"
@@ -670,6 +678,7 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
     assert [item["content"] for item in other_owner.json()["messages"]] == [
         "owner-b-private", "owner-b-answer"
     ]
+    assert all(item["identity_revision"] is None for item in other_owner.json()["messages"])
     assert "owner-b-private" not in [
         item["content"]
         for page in (first.json(), second.json(), third.json())

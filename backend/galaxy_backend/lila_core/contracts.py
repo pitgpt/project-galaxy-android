@@ -157,9 +157,12 @@ class ConversationHistoryItem(BaseModel):
         "primary_connection_unavailable",
         "primary_provider_unavailable",
     ] | None = None
+    identity_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def validate_fallback_disclosure(self):
+        if self.identity_revision is not None and self.role != "assistant":
+            raise ValueError("identity revision is only valid for assistant history")
         metadata = (
             self.fallback_from_provider_id,
             self.fallback_from_model_id,

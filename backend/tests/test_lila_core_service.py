@@ -22,6 +22,7 @@ class FakeHistoryReader:
         self.calls = []
         self.appended_turns = []
         self.model_identities = []
+        self.identity_revisions = []
         self.reservations = set()
 
     async def reserve_idempotent_turn(
@@ -45,6 +46,7 @@ class FakeHistoryReader:
             assistant_message=assistant_message,
             provider_id=response.provider_id,
             model_id=response.model_id,
+            identity_revision=response.identity_revision,
             fallback_from_provider_id=response.fallback_from_provider_id,
             fallback_from_model_id=response.fallback_from_model_id,
             fallback_reason=response.fallback_reason,
@@ -63,11 +65,12 @@ class FakeHistoryReader:
 
     async def append_turn(
         self, *, principal_id, conversation_id, user_message, assistant_message,
-        provider_id=None, model_id=None, fallback_from_provider_id=None,
-        fallback_from_model_id=None, fallback_reason=None
+        provider_id=None, model_id=None, identity_revision=None,
+        fallback_from_provider_id=None, fallback_from_model_id=None, fallback_reason=None
     ):
         self.appended_turns.append((principal_id, conversation_id, user_message, assistant_message))
         self.model_identities.append((provider_id, model_id))
+        self.identity_revisions.append(identity_revision)
         if self.append_error is not None:
             raise self.append_error
 
@@ -131,6 +134,7 @@ async def test_service_passes_authenticated_bounded_context_to_adapter():
     ]
     assert history.calls == [("jwt-subject-1", "conversation-1", 20)]
     assert history.model_identities == [(None, None)]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
     assert memories.calls == [("jwt-subject-1", "Продолжим разговор?", 8)]
     assert len(adapter.contexts) == 1
     context = adapter.contexts[0]
@@ -160,6 +164,7 @@ async def test_service_persists_provider_and_model_identity_with_the_assistant_t
     )
 
     assert history.model_identities == [("cloud-primary", "model-a")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
 
 
 @pytest.mark.asyncio
@@ -310,6 +315,7 @@ async def test_pre_send_connection_failure_releases_reservation_and_allows_safe_
     assert adapter.calls == 2
     assert history.reservations == set()
     assert history.model_identities == [("cloud-primary", "model-a")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
 
 
 @pytest.mark.asyncio

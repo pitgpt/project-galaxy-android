@@ -267,7 +267,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -460,6 +460,8 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         text="private idempotent assistant response",
         provider_id="cloud-primary",
         model_id="model-a",
+        agent_id="lila.primary",
+        identity_revision="a" * 64,
     )
     run(store.complete_idempotent_turn(
         principal_id="owner-a",
@@ -524,6 +526,7 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
     assert page[0].provider_id is None and page[0].model_id is None
     assert page[1].provider_id == "cloud-primary"
     assert page[1].model_id == "model-a"
+    assert page[1].identity_revision == "a" * 64
 
 
 def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp_path):
@@ -545,6 +548,8 @@ def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp
         fallback_from_provider_id="primary-provider",
         fallback_from_model_id="primary-model",
         fallback_reason="primary_connection_unavailable",
+        agent_id="lila.primary",
+        identity_revision="b" * 64,
     )
     run(store.complete_idempotent_turn(
         **values,
@@ -564,11 +569,29 @@ def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp
     assert assistant.fallback_from_provider_id == "primary-provider"
     assert assistant.fallback_from_model_id == "primary-model"
     assert assistant.fallback_reason == "primary_connection_unavailable"
+    assert assistant.identity_revision == "b" * 64
     assert run(reopened.reserve_idempotent_turn(**values)) == response
     other_owner, _ = run(reopened.load_conversation_page(
         principal_id="owner-b", conversation_id="fallback-chat", limit=20
     ))
     assert other_owner == ()
+
+
+def test_invalid_identity_revision_rolls_back_the_entire_turn(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    with pytest.raises(ValueError, match="lowercase SHA-256"):
+        run(store.append_turn(
+            principal_id="owner",
+            conversation_id="chat",
+            user_message="hello",
+            assistant_message="answer",
+            provider_id="local-ollama",
+            model_id="qwen-local",
+            identity_revision="not-a-digest",
+        ))
+    assert run(store.load_recent_messages(
+        principal_id="owner", conversation_id="chat", limit=10
+    )) == ()
 
 
 def test_provider_model_identity_is_persisted_with_assistant_history_after_restart(tmp_path):
@@ -581,6 +604,7 @@ def test_provider_model_identity_is_persisted_with_assistant_history_after_resta
         assistant_message="Ответ",
         provider_id="local-ollama",
         model_id="qwen-local",
+        identity_revision="c" * 64,
     ))
 
     reopened = SqliteLilaStore(path, KEY)
@@ -593,6 +617,44 @@ def test_provider_model_identity_is_persisted_with_assistant_history_after_resta
         ("user", None, None),
         ("assistant", "local-ollama", "qwen-local"),
     ]
+    assert page[0].identity_revision is None
+    assert page[1].identity_revision == "c" * 64
+
+
+def test_schema_v7_migration_adds_identity_revision_without_losing_provider_metadata(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    run(original.append_turn(
+        principal_id="owner",
+        conversation_id="legacy-chat",
+        user_message="legacy user",
+        assistant_message="legacy assistant",
+        provider_id="legacy-provider",
+        model_id="legacy-model",
+        identity_revision="d" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    database.execute("ALTER TABLE lila_turn_metadata DROP COLUMN identity_revision")
+    database.execute("PRAGMA user_version=7")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    run(migrated.initialize())
+    page, cursor = run(migrated.load_conversation_page(
+        principal_id="owner", conversation_id="legacy-chat", limit=20
+    ))
+    assert cursor is None
+    assert page[1].provider_id == "legacy-provider"
+    assert page[1].model_id == "legacy-model"
+    assert page[1].identity_revision is None
+
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
+    columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
+    assert "identity_revision" in columns
+    database.close()
 
 
 def test_releasing_pre_provider_reservation_allows_safe_retry(tmp_path):
@@ -634,7 +696,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -676,5 +738,5 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     database.close()
