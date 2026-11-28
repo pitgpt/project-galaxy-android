@@ -31,6 +31,10 @@ def test_identity_digest_rejects_tampered_snapshot_and_unsupported_schema():
     with pytest.raises(ValidationError):
         IdentitySnapshot.model_validate(payload)
 
+    tampered_instance = PRIMARY_IDENTITY.model_copy(update={"persona": "Подменённая персона"})
+    with pytest.raises(ValidationError, match="canonical snapshot digest"):
+        IdentitySnapshot.model_validate(tampered_instance)
+
 
 def test_identity_is_immutable_and_provider_prompt_keeps_identity_after_runtime_overlay():
     with pytest.raises(ValidationError):
