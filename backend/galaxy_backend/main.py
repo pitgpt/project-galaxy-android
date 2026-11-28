@@ -435,15 +435,13 @@ def create_app(
             )
         return request.app.state.authenticator.authenticate(authorization[7:])
 
-    @app.get("/v1/lila/identity", response_model=IdentitySnapshot)
-    async def get_lila_identity(
-        request: Request,
-        response: Response,
-        user_id: Annotated[str, Depends(current_user)],
-    ):
-        """Return the one Core-owned identity snapshot to an authenticated client."""
-        response.headers["Cache-Control"] = "no-store"
-        repository: IdentityRepository | None = request.app.state.lila_identity_repository
+    def load_lila_identity_or_503(request: Request) -> IdentitySnapshot:
+        """Resolve and validate the canonical Core identity without fallback."""
+        repository: IdentityRepository | None = getattr(
+            request.app.state,
+            "lila_identity_repository",
+            None,
+        )
         if repository is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -459,6 +457,16 @@ def create_app(
                 detail="Lila identity is temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
+
+    @app.get("/v1/lila/identity", response_model=IdentitySnapshot)
+    async def get_lila_identity(
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        """Return the one Core-owned identity snapshot to an authenticated client."""
+        response.headers["Cache-Control"] = "no-store"
+        return load_lila_identity_or_503(request)
 
     @app.get("/health")
     async def health():
@@ -976,6 +984,9 @@ def create_app(
         user-triggered, rate-limited, and returns no generated text or provider
         diagnostics. Ambiguous post-send failures are never marked retry-safe.
         """
+        # Resolve the canonical identity before reading owner-scoped provider
+        # configuration or performing any provider egress.
+        identity = load_lila_identity_or_503(request)
         registry = await require_lila_provider_registry(request, user_id)
         try:
             record = await registry.get_provider(
@@ -1029,6 +1040,7 @@ def create_app(
 
         context = AssembledContext(
             conversation_id="lila-provider-chat-test",
+            identity=identity,
             messages=(
                 ConversationMessage(
                     role="user",
