@@ -59,7 +59,11 @@ Core implementation is being developed under backend/galaxy_backend/lila_core:
 - CoreTurnService and idempotent turn persistence;
 - image-generation contracts/store/service.
 
-PR #116 is the initial foundation; #118–#129 add context, memory, turn service and provider functionality. PR #145 adds Core-owned identity snapshot but currently fails exact-head CI.
+PR #116 is the initial foundation; #118–#129 add context, memory, turn service and provider functionality. PR #145 adds the Core-owned versioned identity snapshot, authenticated `GET /v1/lila/identity` and common provider-neutral prompt envelope.
+
+At PR #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313`, backend CI #159 passed (320 passed, 2 skipped, 1 deprecation warning) and Android CI #1040 passed 7/7 jobs. The shared `load_lila_identity_or_503` path is used by the identity endpoint and provider connection chat test. That provider test now loads/validates identity before reading the owner-scoped provider registry or performing provider egress; unavailable identity returns a safe 503 without fallback. The provider test prompt is asserted to contain the canonical persona and revision.
+
+The PR remains Draft and is not in main. No production deployment is claimed. The Android client still does not fetch the identity snapshot or parse `agent_id` / `identity_revision`; this remains the next client-side P0-B slice.
 
 Do not state these Core capabilities are present in main until integrated.
 
