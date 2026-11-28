@@ -11,7 +11,7 @@
 
 | Источник | Для чего используется |
 |---|---|
-| README.md | Фактическое описание Android foundation, build, privacy, backend deployment status |
+| README.md | Bootstrap overview, build, privacy и ссылки на основные компоненты; baseline wording о backend/voice/rate limiter было частично устаревшим и уточняется в PR #146 |
 | docs/architecture/LILA_CORE_ARCHITECTURE.md | Целевая экосистемная схема Galaxy/Lila Core/clients, основные инварианты |
 | docs/architecture/realtime-session-security.md | Realtime credential security boundary и API contract |
 | docs/architecture/realtime-session-lifecycle.md | Redis lease policy, lifecycle и concurrency model |

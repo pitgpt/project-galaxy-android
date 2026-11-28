@@ -15,3 +15,5 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 ## 2026-11-28 — CI snapshot refresh
 
 - Refreshed the PR #132 integration status after Android CI run #1028 reached terminal success: 7/7 jobs passed, including the live Ollama + llama.cpp + ComfyUI Android companion E2E.
+
+- Added a root README entry point to the Knowledge Base and reconciled legacy backend/voice/rate-limiter wording with the inspected main source.
