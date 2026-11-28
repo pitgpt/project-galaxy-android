@@ -44,7 +44,7 @@ The Core context model separates:
 
 Owner-specific preferences, goals, memories and history must be scoped by principal derived from validated JWT. They are not global identity fields and must not leak between owners.
 
-Context assembly is bounded: the code in the identity development branch limits history and memory counts and validates the context model. The latest identity PR #145 introduces a required identity field; some integration/test paths still omit it, which explains part of its failing exact-head CI. Do not remove the required field just to suppress tests.
+Context assembly is bounded: the code in the identity development branch limits history and memory counts and validates the context model. The canonical identity is loaded and digest-validated before owner history/memory is assembled. The provider connection test path now follows the same fail-closed rule and resolves identity before owner-scoped provider configuration or egress. Do not remove the required identity field to weaken the contract.
 
 ## Identity
 
@@ -59,7 +59,11 @@ Canonical identity proposal:
 
 The snapshot is global and provider-neutral. Owner-specific memories, project context, user goals and preferences stay in per-owner storage. Identity should be loaded and digest-validated before owner history/memory is read. Failure should be explicit and fail closed; an arbitrary provider prompt or bundled client persona must not silently replace it.
 
-PR #145 is the implementation slice. Exact-head CI failed on SHA e60529d... because ContextAssembler identity was missing in some test call paths and provider registry tests referenced undefined PRIMARY_IDENTITY. The identity implementation is therefore not marked Tested until fixed and both CI workflows pass for the new exact head.
+PR #145 HEAD `f8538ff8ac6ade188be8b11b9e6971a0f6d4b313` implements the server-side versioned snapshot, authenticated identity endpoint, digest validation, common provider-neutral prompt envelope and fail-closed provider connection test. Exact-head Lila Core Backend CI #159 passed (320 passed, 2 skipped, 1 warning); Android CI #1040 passed 7/7 jobs.
+
+Historical failures on superseded heads `e60529d` / `c6e33a5` were caused by incomplete context/test-fixture propagation and are fixed on the current HEAD. The implementation is **Implemented + CI-tested in Draft PR #145**, not merged or device-verified.
+
+Android client integration remains incomplete: no remote identity repository is wired in `GalaxyApplication`, and `HttpLilaTurnProvider.LilaTurnResult` ignores `agent_id` / `identity_revision`. The next P0-B slice must consume the Core snapshot and validate identity metadata for normal turns and idempotent replay. The current Live E2E job ran Ollama only; llama.cpp, ComfyUI and live Android/Core steps were skipped.
 
 ## Model/provider routing
 
