@@ -49,12 +49,14 @@
 | [#116 Core foundation](https://github.com/pitgpt/project-galaxy-android/pull/116) | docs/LILA_CORE_FOUNDATION.md, docs/PROJECT_GALAXY_LILA_ARCHITECTURE.md, docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md | HEAD 48bf3daa…; Android CI run #46265042683 PASS (3/3) |
 | [#118 context/memory](https://github.com/pitgpt/project-galaxy-android/pull/118) | backend/galaxy_backend/lila_core/context.py, memory.py and test_lila_core_context.py | HEAD 401b8221…; run #44848770732 passed on pre-sync code HEAD b195796; current docs-only merge HEAD has no exact-head CI |
 | [#117 Desktop foundation](https://github.com/pitgpt/project-galaxy-android/pull/117) | docs/LILA_DESKTOP_MVP.md, docs/LILA_DESKTOP_SCOPE_DECISIONS.md | HEAD 9dd629fb…; Android CI run 577 success; no Windows runtime verification |
-| [#127 Android Core chat](https://github.com/pitgpt/project-galaxy-android/pull/127) | HttpLilaTurnProvider, RoomConversationRepository and GalaxyHome integration | HEAD 3507a8b3…; Android CI run 894 success |
-| [#129 provider registry](https://github.com/pitgpt/project-galaxy-android/pull/129) | backend/galaxy_backend/lila_core/provider_registry.py, provider_routing.py, provider_egress.py and tests | HEAD 0cc2276b…; Lila Core Backend CI run 150 success |
-| [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | EncryptedDatabaseKeyStore, GalaxyDatabaseFactory, SQLCipher helper, encrypted media, provider UI and Core clients | HEAD 31efded…; Android CI run 715 success |
-| [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD 74f0b4ba…; Android CI run 1028; 7/7 jobs PASS, including production ComfyUI CPU smoke and Live Android/Core companion E2E |
+| [#126 OpenAI-compatible Core composition](https://github.com/pitgpt/project-galaxy-android/pull/126) | HTTPX model adapter, FastAPI lifespan composition, encrypted history and persistent-volume deployment | HEAD `f5e9e2a5…`; Backend CI #46293330272 PASS (129 passed, 1 warning) |
+| [#127 Android Core chat](https://github.com/pitgpt/project-galaxy-android/pull/127) | HttpLilaTurnProvider, RoomConversationRepository and GalaxyHome integration | HEAD `da66e03a…`; push + PR Android CI #46298135533/#46298140866 PASS (3/3 each); backend 129 passed, unit tests + APK PASS |
+| [#128 model discovery](https://github.com/pitgpt/project-galaxy-android/pull/128) | Bounded authenticated `/models` probe, non-secret response contract and HTTPX MockTransport tests | HEAD `f96f9704…`; Backend CI #46303867073 PASS (145 passed, 1 warning); no live runtime verification |
+| [#129 provider registry](https://github.com/pitgpt/project-galaxy-android/pull/129) | backend/galaxy_backend/lila_core/provider_registry.py, provider_routing.py, provider_egress.py and tests | HEAD `0cc2276b…`; prior Backend CI #45087112853 PASS on this SHA; now 57 ahead / 10 behind updated #128, sync pending |
+| [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | EncryptedDatabaseKeyStore, GalaxyDatabaseFactory, SQLCipher helper, encrypted media, provider UI and Core clients | HEAD `29f4c9eb…`; Android CI #46245391089 PASS (5/5); revalidate after parent #129 sync |
+| [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD `cb790efd…`; Android CI #46250020532 PASS (7/7); revalidate after upstream propagation |
 | [#143 Agentic Runtime](https://github.com/pitgpt/project-galaxy-android/pull/143) | docs/architecture/LILA_AGENTIC_RUNTIME.md; dated design review and implementation plan | HEAD 6695505d…; Android CI run 1025 success; docs/design only |
-| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core identity/provenance, SQLite/Room revision persistence, GalaxyHome identity screen and Compose instrumentation | HEAD 47ecaf36…; Backend CI run #46254913849 PASS (325 passed); Android CI run #46254913865 7/7 PASS, incl. instrumentation and live Android/Core E2E |
+| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core identity/provenance, SQLite/Room revision persistence, GalaxyHome identity screen and Compose instrumentation | HEAD `065d2cdb…`; Backend CI #46254913849 + Android CI #46254913865 PASS (7/7); rerun after upstream propagation |
 
 Full SHA values and current blocker detail are maintained in PROJECT_STATE.md. If a PR head moves, refresh this register and the project snapshot.
 
@@ -129,5 +131,14 @@ When adding a new subsystem:
 
 ### Next downstream sources
 
-- PR #127 [Galaxy authenticated chat client](https://github.com/pitgpt/project-galaxy-android/pull/127): current HEAD `3507a8b35d8006febffd0e72bd81812633dd1ac0`, 27 ahead / 9 behind new #126; prior run #45564421154 is for the old HEAD only.
-- PR #128 [OpenAI-compatible model discovery](https://github.com/pitgpt/project-galaxy-android/pull/128): current HEAD `6fd29a767e77ad65d163bf6f89f2da5fa2b0b5f2`, 3 ahead / 9 behind new #126; prior run #44848844035 is for the old HEAD only.
+- PR #127 [Galaxy authenticated chat client](https://github.com/pitgpt/project-galaxy-android/pull/127): current HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f`, 28 ahead / 0 behind live #126; exact push and PR CI #46298135533/#46298140866 both PASS.
+- PR #128 [OpenAI-compatible model discovery](https://github.com/pitgpt/project-galaxy-android/pull/128): current HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4 ahead / 0 behind live #126; exact Backend CI #46303867073 PASS (145 passed, 1 warning). MockTransport only.
+- PR #129 provider registry is now 57 ahead / 10 behind the updated #128 head; its previous exact-head CI does not validate the new parent ancestry.
+
+
+## Current exact-head evidence — PR #127 and #128 — 2026-11-29 23:00 MSK
+
+- #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f`, current #126 base branch head `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`, compare 28 ahead / 0 behind. Push CI #46298135533 and PR CI #46298140866 both passed 3/3 jobs; backend 129 passed / 1 warning, Android unit tests and debug APK build/upload passed. Artifact #15324728128, 35,664,091 bytes, uploaded ZIP digest `2f1d1c7939e5950c41986ca92f03d965c80797111f5952d7f8b235252e232663`.
+- #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, current #126 base branch head `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`, compare 4 ahead / 0 behind. Exact-head Backend CI #46303867073 passed Compose validation, image build, named-volume recreation and 145 backend tests / 1 warning.
+- #128 only verifies the non-generative `/models` discovery route. No live LM Studio, Ollama, llama.cpp, cloud provider or chat-completion request was executed.
+- #129 is 57 ahead / 10 behind the new #128 branch; sequential forward synchronization and exact-head CI are required through #129 → #130 → #132 → #145.

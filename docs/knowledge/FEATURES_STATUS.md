@@ -1,6 +1,6 @@
 # Features Status
 
-**Срез:** 2026-11-29 20:07 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-11-29 23:00 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Как читать таблицу
 
@@ -122,3 +122,24 @@ Never advance a feature status just because a branch contains source code. Disti
 - Nothing from #125/#126 has been merged into main. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
 - No physical Android, user-Windows LM Studio, production deployment, or Desktop executable verification is claimed.
 - Agentic Runtime Phase 1 remains blocked by the remaining P0-B/P0-C/P1 acceptance gates.
+
+
+## Live sync refresh — 2026-11-29 23:00 MSK
+
+### P0-B — authenticated chat and canonical identity
+
+- PR #126 HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109` has exact-head Backend CI #46293330272 PASS (129 passed, 1 warning).
+- PR #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f` is 28 ahead / 0 behind current #126. Exact-head push and PR Android CI runs #46298135533 and #46298140866 both passed 3/3 jobs; backend 129 passed, Android unit tests and debug APK build/upload passed. No live Supabase session/provider request or physical-device validation was performed.
+- Canonical identity implementation remains in #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253` with exact Backend/Android CI PASS, but that branch is downstream of #132 and still inherits the old #128 ancestry. Propagate the refreshed provider stack and rerun the identity E2E before treating it as validated on the current root.
+
+### P0-C — discovery, registry and model routing
+
+- PR #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63` is 4 ahead / 0 behind current #126. Exact-head Backend CI #46303867073 passed: Compose validation, backend image build, named-volume recreation and 145 passed / 1 warning.
+- #128 proves only the bounded authenticated `/models` discovery contract through HTTPX MockTransport. It does not prove a live runtime, chat completion, user-managed provider CRUD, model selection or fallback.
+- PR #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` is now 57 ahead / 10 behind #128; its old exact-head run #45087112853 does not validate the updated parent. Provider registry/egress synchronization is the next P0-C blocker.
+
+### Downstream stack
+
+- #130 remains 79/0 over #129 (Android CI #46245391089 PASS, 5/5); #132 remains 163/0 over #130 (Android CI #46250020532 PASS, 7/7); #145 remains 23/0 over #132 (Backend CI #46254913849 and Android CI #46254913865 PASS, 7/7). These are valid results for their own SHAs but do not validate the newly refreshed #128 ancestry.
+- P0-A physical-device migration/recovery, backup/restore and hardware Keystore invalidation remain open. P1 SDXL GPU inference on RTX 5060 Ti remains open. Voice and Desktop remain behind the P0/P1 acceptance gates.
+- Agentic Runtime Phase 1 remains gated. No changes to main, no merge, no deployment, no secret/permission change and no user-data operation occurred.

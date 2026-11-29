@@ -102,3 +102,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Exact-head Lila Core Backend CI #46293330272 passed on the new #126 HEAD: **129 passed**, one existing Starlette/AnyIO deprecation warning; Docker Compose validation, backend image build and named-volume recreation smoke passed.
 - Recorded remaining product gates: no live provider request on this HEAD, Android chat client #127 not yet synchronized, canonical identity #145 not yet propagated, pending ambiguous idempotency reservation recovery remains open, and no physical Android/Windows/SDXL/Desktop acceptance.
 - Refreshed P0-B/P0-C/P1 status and source register. All product changes remain in OPEN / Draft branches; main remains unchanged.
+
+
+## 2026-11-29 23:00 MSK — P0-B chat and P0-C discovery synchronization
+
+- Refreshed the existing Android chat Draft PR #127 to current #126 ancestry at HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f` (28 ahead / 0 behind). Exact-head push and PR Android CI both passed 3/3 jobs; backend 129 passed, Android unit tests and debug APK build/upload passed.
+- Forward-synchronized provider-discovery Draft PR #128 with current #126 at HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63` (4 ahead / 0 behind). Exact-head Backend CI #46303867073 passed Compose/image/volume checks and 145 backend tests with one existing warning.
+- Clarified that #128 verifies only the bounded `/models` catalog probe via MockTransport, not a live runtime or chat completion.
+- Recorded #129 as 57 ahead / 10 behind the updated #128 branch; its provider registry/egress changes require review and sequential forward synchronization before #130/#132/#145 are revalidated.
+- All implementation remains in OPEN / Draft branches. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no merge, base change, force-push, deployment, secret/permission change or user-data operation occurred.

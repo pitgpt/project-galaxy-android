@@ -135,7 +135,17 @@ Normal chat turns, avatar events and ComfyUI image-generation jobs do not create
 ### Identity and client reconciliation still required
 
 - The generic default prompt in #126 is not the canonical identity contract. PR #145 carries the server-owned `lila.primary` snapshot, digest validation, provider-neutral identity envelope, provenance and Android projection on a separate downstream stack. Its earlier E2E results must be rerun after the relevant ancestry is synchronized.
-- Android authenticated chat consumer is in PR #127. Current #127 HEAD `3507a8b35d8006febffd0e72bd81812633dd1ac0` is 27 ahead / 9 behind the new #126 HEAD; its prior exact-head Android run does not validate a synchronized branch.
-- Provider discovery/registry and Android provider settings are in #128–#130 and also require forward synchronization before exact-head validation.
+- Android authenticated chat consumer is in PR #127. Current #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f` is 28 ahead / 0 behind live #126 HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`; exact-head push and PR Android CI runs #46298135533 and #46298140866 both passed 3/3 jobs.
+- Provider discovery PR #128 is now HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4 ahead / 0 behind live #126, with exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); tests are protocol mocks only. PR #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` is 57 ahead / 10 behind updated #128 and is the next synchronization blocker. #130–#132–#145 remain aligned with immediate parents but inherit the old #128 ancestry.
 
 Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integrated into main and not target-environment verified.
+
+
+## Live branch state — 2026-11-29 23:00 MSK
+
+- #126 current HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`, exact Backend CI #46293330272 PASS (129 passed, 1 warning).
+- #127 current HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f`, 28/0 over #126; exact push and PR Android CI #46298135533 / #46298140866 PASS, 3/3 each.
+- #128 current HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4/0 over #126; exact Backend CI #46303867073 PASS (145 passed, 1 warning). The route is a bounded non-generative `/models` probe and its LM Studio/Ollama/llama.cpp contracts use MockTransport.
+- #129 is 57/10 diverged from updated #128; do not treat its old run as validation against the new parent. Inspect its overlapping registry/egress paths before forward synchronization.
+- #130 → #132 → #145 remain 79/0, 163/0 and 23/0 over their immediate parents respectively, with prior exact-head CI PASS. Their full identity/provider/image E2E must be rerun after the refreshed root is propagated.
+- All implementation remains in OPEN / Draft branches; nothing is integrated into main. No physical-device or user-Windows verification is claimed.
