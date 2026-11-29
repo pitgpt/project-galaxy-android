@@ -1602,6 +1602,7 @@ def test_turn_result_status_is_owner_and_conversation_scoped_and_replays_complet
             "conversation_id": "conversation-status",
             "agent_id": PRIMARY_IDENTITY.agent_id,
             "identity_revision": PRIMARY_IDENTITY.identity_revision,
+            "identity_provenance": "canonical",
             "text": "Ответ, сохранённый до потери HTTP-соединения",
             "emotion": "neutral",
             "avatar_events": [],
@@ -1649,7 +1650,9 @@ def test_turn_result_status_survives_store_recreation(tmp_path):
     ))
 
     assert status == "completed"
-    assert recovered == response
+    assert recovered == response.model_copy(
+        update={"identity_provenance": "canonical"}
+    )
 
 
 
