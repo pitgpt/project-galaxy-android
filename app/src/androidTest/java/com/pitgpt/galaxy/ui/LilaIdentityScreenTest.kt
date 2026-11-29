@@ -1,6 +1,6 @@
 package com.pitgpt.galaxy.ui
 
-import androidx.compose.ui.test.assertDoesNotExist
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,6 +12,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.pitgpt.galaxy.core.model.LilaIdentitySnapshot
 import com.pitgpt.galaxy.core.repository.LilaIdentityRepository
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -75,8 +76,12 @@ class LilaIdentityScreenTest {
         }
 
         composeRule.onNodeWithTag("lila-identity-error").assertIsDisplayed()
-        composeRule.onNodeWithText("provider-secret-diagnostic").assertDoesNotExist()
-        composeRule.onNodeWithTag("lila-identity-name").assertDoesNotExist()
+        assertTrue(
+            composeRule.onAllNodesWithText("provider-secret-diagnostic").fetchSemanticsNodes().isEmpty()
+        )
+        assertTrue(
+            composeRule.onAllNodesWithTag("lila-identity-name").fetchSemanticsNodes().isEmpty()
+        )
 
         composeRule.onNodeWithTag("lila-identity-retry").performClick()
 
