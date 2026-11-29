@@ -52,7 +52,7 @@
 | [#126 OpenAI-compatible Core composition](https://github.com/pitgpt/project-galaxy-android/pull/126) | HTTPX model adapter, FastAPI lifespan composition, encrypted history and persistent-volume deployment | HEAD `f5e9e2a5…`; Backend CI #46293330272 PASS (129 passed, 1 warning) |
 | [#127 Android Core chat](https://github.com/pitgpt/project-galaxy-android/pull/127) | HttpLilaTurnProvider, RoomConversationRepository and GalaxyHome integration | HEAD `da66e03a…`; push + PR Android CI #46298135533/#46298140866 PASS (3/3 each); backend 129 passed, unit tests + APK PASS |
 | [#128 model discovery](https://github.com/pitgpt/project-galaxy-android/pull/128) | Bounded authenticated `/models` probe, non-secret response contract and HTTPX MockTransport tests | HEAD `f96f9704…`; Backend CI #46303867073 PASS (145 passed, 1 warning); no live runtime verification |
-| [#129 provider registry](https://github.com/pitgpt/project-galaxy-android/pull/129) | backend/galaxy_backend/lila_core/provider_registry.py, provider_routing.py, provider_egress.py and tests | HEAD `0cc2276b…`; prior Backend CI #45087112853 PASS on this SHA; now 57 ahead / 10 behind updated #128, sync pending |
+| [#129 provider registry](https://github.com/pitgpt/project-galaxy-android/pull/129) | backend/galaxy_backend/lila_core/provider_registry.py, provider_routing.py, provider_egress.py and tests | HEAD `080eddbe…`; 58/0 over #128; exact Backend CI #46309976608 PASS (226 passed, 1 warning); no live user runtime/cloud verification |
 | [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | EncryptedDatabaseKeyStore, GalaxyDatabaseFactory, SQLCipher helper, encrypted media, provider UI and Core clients | HEAD `29f4c9eb…`; Android CI #46245391089 PASS (5/5); revalidate after parent #129 sync |
 | [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD `cb790efd…`; Android CI #46250020532 PASS (7/7); revalidate after upstream propagation |
 | [#143 Agentic Runtime](https://github.com/pitgpt/project-galaxy-android/pull/143) | docs/architecture/LILA_AGENTIC_RUNTIME.md; dated design review and implementation plan | HEAD 6695505d…; Android CI run 1025 success; docs/design only |
@@ -142,3 +142,12 @@ When adding a new subsystem:
 - #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, current #126 base branch head `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`, compare 4 ahead / 0 behind. Exact-head Backend CI #46303867073 passed Compose validation, image build, named-volume recreation and 145 backend tests / 1 warning.
 - #128 only verifies the non-generative `/models` discovery route. No live LM Studio, Ollama, llama.cpp, cloud provider or chat-completion request was executed.
 - #129 is 57 ahead / 10 behind the new #128 branch; sequential forward synchronization and exact-head CI are required through #129 → #130 → #132 → #145.
+
+
+## P0-C provider registry synchronization — 2026-11-30 00:04 MSK
+
+- PR #129 current branch `feature/lila-encrypted-provider-registry`: HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; parents current #128 `f96f9704c317c4d6bc7758b35391d6076f424a63` first and prior #129 `0cc2276b80eb1b51589b6c1b3340db938b0b778f` second; compare 58 ahead / 0 behind.
+- Changed implementation/test paths preserved: provider registry, DNS-pinned egress transport, model routing, encrypted SQLite provider/selection records, authenticated CRUD/probe/test-chat routes and regression tests. Parent-side delta was limited to two documentation files from #128.
+- Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608): PASS — 226 passed, 1 existing deprecation warning; Compose, image build, mounted secret and named-volume checks passed.
+- Secret-log scan: ephemeral CI storage key is masked before export; no provider test credential or unmasked storage-key value was found in the job log.
+- Next source: PR #130 at `29f4c9ebe94a0cddc8523f65ac454252b8109416`, 79 ahead / 11 behind new #129; its old exact-head Android CI does not validate the updated parent. #132 and #145 follow after #130.
