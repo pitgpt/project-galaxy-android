@@ -1,6 +1,6 @@
 # Project State
 
-**Дата снимка:** 2026-11-29 06:01 MSK  
+**Дата снимка:** 2026-11-29 07:04 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
@@ -103,3 +103,49 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 ### Документальное расхождение в baseline README
 
 В исходном README на baseline commit fa790c1 описывались backend и WebRTC как будущие интеграции, а rate limiter назывался process-local. Это было устаревшее/неполное описание относительно исходного кода: в main уже присутствуют FastAPI Realtime routes, RedisRateLimiter, RedisSessionRegistry и Android RealtimeWebRtcClient; backend/README описывает Redis-backed production configuration и in-memory development/test fallback. Этот Knowledge Base PR добавляет ссылку на wiki и уточняет эти формулировки в корневом README. До интеграции PR #146 исходный main README остаётся неизменённым.
+
+
+### Live branch-topology audit — 2026-11-29 07:04 MSK
+
+Проверены текущие PR metadata, HEAD/base refs, compare results и exact-head workflow runs. **main остаётся** `fa790c1cfb30111463d469b00d056f107b448db2`; PR #146 и #143 по-прежнему основаны на этом SHA. Ни один PR не слит, base не менялся, ветки не синхронизировались.
+
+| PR / edge | Ahead / behind | Текущее наблюдение |
+|---|---:|---|
+| #145 over #132 | 20 / 0 | Active P0-B identity slice |
+| #132 over #130 | 162 / 0 | Active ComfyUI integration |
+| #130 over #129 | 78 / 0 | Provider UI / encrypted Android stack |
+| #129 over #128 | 57 / 0 | Encrypted provider registry |
+| #128 over #126 | 3 / 0 | Discovery/API adapter |
+| #126 over #125 | 38 / 0 | OpenAI-compatible Core composition |
+| #125 over #121 | 5 / 0 | Durable history/memory |
+| #121 over #119 | 6 / 0 | Authenticated API |
+| #119 over #118 | 7 / 0 | Turn service |
+| #118 over #116 | 5 / 2 | **Diverged**: parent foundation advanced after #118 branched |
+| #116 over main | 13 / 1 | **Diverged**: main has one additional architecture-doc commit |
+| #117 over main | 6 / 1 | **Diverged**: same main-only architecture-doc commit |
+| #124 over #123 | 5 / 8 | **Diverged**: old SQLCipher migration-test branch behind its current parent |
+| #123 over #122 | 3 / 0 | DNS-rebinding hardening |
+| #122 over #120 | 7 / 0 | Database-open recovery / backup-manifest regression |
+| #120 over #94 | 9 / 0 | Encrypted-media promotion/zeroization regression |
+| #95 over #94 | 3 / 0 | Backup exclusion manifest regression |
+| #146 over main | 22 / 0 | Knowledge Base branch |
+| #143 over main | 5 / 0 | Agentic Runtime architecture only |
+
+#### Divergence disposition
+
+- **#116 / #117:** the main-only commit adds `docs/architecture/LILA_CORE_ARCHITECTURE.md`. Neither PR's changed-file list overlaps that path. The branches remain open and are not automatically synchronized.
+- **#118:** current parent #116 is two commits ahead of the base SHA recorded when #118 was created. #118 changes only `lila_core/context.py`, `lila_core/memory.py` and `test_lila_core_context.py`; #116's changed paths are separate. Do not merge the parent forward without revalidating the downstream #119→#145 stack, because those children are based on the existing #118 head.
+- **#124:** current parent #123 advanced eight commits after #124 branched. #124 changes two Android instrumentation files; #123 changes `ComfyUiConnection.kt` and its unit test, with no path overlap. The process-death test file is byte-identical between #124 and #130, while the Keystore instrumentation file has a different blob in #130. Treat #124 as an older, partially superseded branch; do not merge or synchronize it automatically. It is not in the active #130→#132→#145 product chain.
+- The previous issue note that reported #124 as 5 ahead / 0 behind is superseded by this live comparison: the current result is **5 ahead / 8 behind**.
+
+#### Exact-head CI recheck
+
+All reviewed workflow runs are terminal and successful on their respective exact HEADs:
+
+- #145: Backend CI #168 / run [46213665973](https://github.com/pitgpt/project-galaxy-android/actions/runs/46213665973); Android CI #1050 / run [46213665978](https://github.com/pitgpt/project-galaxy-android/actions/runs/46213665978).
+- #146: Android CI run [46218869640](https://github.com/pitgpt/project-galaxy-android/actions/runs/46218869640), 3/3 jobs.
+- #132: Android CI run [46174284158](https://github.com/pitgpt/project-galaxy-android/actions/runs/46174284158).
+- #143: Android CI run [46168858468](https://github.com/pitgpt/project-galaxy-android/actions/runs/46168858468).
+- Earlier stack heads also have terminal exact-head success: #116 run 46053908200; #117 run 44547152684; #118 run 44848770732; #119 run 44848782916; #121 run 44848790977; #125 run 44848797012; #126 run 44848810839; #128 run 44848844035; #129 run 45087112853; #130 run 45128415009; #124 run 44759038442; #123 run 45717597960; #122 run 45708850378; #120 run 45699815038; #94 run 45649917064; #95 run 45659651724.
+
+No reviewed workflow remains queued or in progress. A green run on a divergent branch does not resolve its base divergence. No implementation status was promoted to Integrated or Verified; the physical-device, user-Windows LM Studio and RTX 5060 Ti SDXL gates remain open.
