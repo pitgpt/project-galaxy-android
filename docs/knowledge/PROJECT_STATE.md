@@ -1,6 +1,6 @@
 # Project State
 
-**Дата снимка:** 2026-11-29 11:04 MSK  
+**Дата снимка:** 2026-11-29 14:55 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
@@ -57,28 +57,39 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 | [#117](https://github.com/pitgpt/project-galaxy-android/pull/117) | Lila Desktop: visual-first product/design foundation | 9dd629fb020f30491278638daebcdf66121b9d53 | Android CI #577 success; Desktop executable not present |
 | [#127](https://github.com/pitgpt/project-galaxy-android/pull/127) | Authenticated Android chat client for Lila Core | 3507a8b35d8006febffd0e72bd81812633dd1ac0 | Android CI #894 success |
 | [#129](https://github.com/pitgpt/project-galaxy-android/pull/129) | Lila Core encrypted provider registry and model routing | 0cc2276b80eb1b51589b6c1b3340db938b0b778f | Lila Core Backend CI #150 success |
-| [#130](https://github.com/pitgpt/project-galaxy-android/pull/130) | Android provider/model settings, Core chat wiring and encrypted local storage stack | 31efdeddf71a8582ac9b50c9b5ceb41168f099d9 | Android CI #715 success |
-| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | 74f0b4ba3e1aa2eef8027dc6803f44948100e0ac | Android CI run #1028: 7/7 jobs passed, including live Ollama + llama.cpp + ComfyUI Android companion E2E, production ComfyUI CPU smoke, instrumentation, tests and build |
+| [#130](https://github.com/pitgpt/project-galaxy-android/pull/130) | Android provider/model settings, Core chat wiring and encrypted local storage stack | 29f4c9ebe94a0cddc8523f65ac454252b8109416 | Exact-head Android CI runs #46245391089 and #46245385765: 5/5 jobs PASS |
+| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc | Exact-head Android CI runs #46250016374 and #46250020532: 7/7 jobs PASS |
 | [#143](https://github.com/pitgpt/project-galaxy-android/pull/143) | Agentic Runtime architecture and staged implementation plan | 6695505db3349a719150085fc140976188a15e84 | Android CI #1025 success; documentation/design only |
-| [#145](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core-owned versioned identity snapshot, Room identity revision and read-only Galaxy identity screen | 47ecaf36fe0fd0698be40f71458fbf4bbcfc4265 | Backend CI #170 PASS (325 passed, 2 skipped); Android CI #1060 7/7 PASS incl. identity UI instrumentation and live Android/Core E2E |
+| [#145](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core-owned versioned identity snapshot, Room identity revision and read-only Galaxy identity screen | 065d2cdb79686d30e201d7d26000cb622754b253 | Backend CI run #46254913849 PASS; Android CI run #46254913865 7/7 PASS on exact HEAD |
 
 ### Current blockers and caveats
 
-**P0-A — encrypted local persistence.** The main baseline still has an unencrypted Room database. SQLCipher, WAL, Keystore fail-closed, plaintext migration/recovery, backup exclusions and AES-GCM media are developed in the open #130/#132/#145 stack. Exact-head Android CI #1060 completed successfully (7/7 jobs), including the Android instrumentation job; the live API 33 E2E verified SQLCipher integrity, WAL mode, independent Room/SQLCipher reopen with Keystore unwrap, and encrypted image readback. This remains Draft-stack emulator evidence, not physical-device backup/restore, hardware Keystore invalidation or power-loss acceptance.
+**P0-A — encrypted local persistence.** The main baseline still has an unencrypted Room database. SQLCipher, WAL, Keystore fail-closed, plaintext migration/recovery, backup exclusions and AES-GCM media are developed in the open #130/#132/#145 stack. Exact-head Android CI #46254913865 completed successfully (7/7 jobs), including instrumentation and the live API 33 companion E2E; the forward-synchronized #132 parent also passed runs #46250016374 and #46250020532 (7/7 each). The stack covers SQLCipher integrity/WAL, independent Room reopen, encrypted media readback and the Keystore missing-wrapping-key fail-closed regression. This remains Draft-stack emulator evidence, not physical-device plaintext migration/recovery, backup/restore, hardware Keystore invalidation or power-loss acceptance.
 
-**P0-B — real provider-neutral Lila Core identity and chat.** PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` implements the canonical `lila.primary` snapshot, digest validation, authenticated identity endpoint, fail-closed context assembly, provider-neutral prompt envelope, server-owned canonical/legacy provenance, durable Core identity revision and Android per-assistant-message Room identity revision (Room schema 6→7; Core SQLite schema 7→8). GalaxyHome now exposes a read-only identity screen backed by the authenticated `LilaIdentityRepository`; failed reads remain visible/retryable and do not fall back to a local profile. Two Compose instrumentation cases cover canonical rendering and failure/redaction/retry. Backend CI #170 passed (325 passed, 2 skipped, 1 deprecation warning); Android CI #1060 passed 7/7 jobs. The live API 33 E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence and independent encrypted database reopen. Physical-device acceptance remains open. PR #145 remains Draft and is not merged into main.
+**P0-B — real provider-neutral Lila Core identity and chat.** PR #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253` is a forward-only synchronization of the identity slice with current #132; it retains the canonical `lila.primary` snapshot, digest validation, authenticated identity endpoint, fail-closed context assembly, provider-neutral prompt envelope, server-owned canonical/legacy provenance, durable Core identity revision and Android per-assistant-message Room identity revision (Room schema 6→7; Core SQLite schema 7→8). GalaxyHome exposes a read-only identity screen backed by the authenticated `LilaIdentityRepository`; failed reads remain visible/retryable and do not fall back to a local profile. Backend CI #46254913849 passed; Android CI #46254913865 passed 7/7 jobs, including identity UI instrumentation and live Android/Core E2E. The live API 33 E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence and independent encrypted database reopen. Physical-device acceptance remains open. PR #145 remains OPEN / Draft and is not merged into main.
 
-**P0-C — provider selection and local/cloud routing.** The authenticated Android/Core E2E on PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` (Backend CI #170 and Android CI #1060 both PASS) exercised native Ollama and the OpenAI-compatible llama.cpp server, including per-conversation switching and an explicitly configured fallback with durable disclosure/idempotent replay. LM Studio uses the shared generic OpenAI-compatible adapter and has local-runtime discovery/chat contract tests; `scripts/galaxy-live-e2e.ps1` provides a Windows live-validation path, but no live run on the user's Windows machine or live cloud-provider acceptance is claimed.
+**P0-C — provider selection and local/cloud routing.** The authenticated Android/Core E2E on PR #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253` (Backend CI #46254913849 and Android CI #46254913865 both PASS) exercised native Ollama and the OpenAI-compatible llama.cpp server, including per-conversation switching and an explicitly configured fallback with durable disclosure/idempotent replay. LM Studio uses the shared generic OpenAI-compatible adapter and has local-runtime discovery/chat contract tests; `scripts/galaxy-live-e2e.ps1` provides a Windows live-validation path, but no live run on the user's Windows machine or live cloud-provider acceptance is claimed.
 
-**P1 — image generation inside the same conversation.** PR #145 exact-head Android CI #1060 passed the authenticated Android → Core → ComfyUI v0.46.0 CPU job in the same conversation as text turns. The deterministic EmptyImage → SaveImage job at 64×64 verified durable job/history correlation, PNG dimensions and SHA-256, encrypted media, SQLCipher integrity/WAL and independent database reopen. Backend CI #168 also passed targeted regression tests for queued-only cancellation, ambiguous submission non-retry, idempotent duplicate handling and service-restart recovery. The live CPU job is not SDXL text-to-image inference or RTX 5060 Ti performance. Physical Android and user-Windows acceptance remain open; the Android settings UI already provides the `lila.sdxl.v1` workflow builder and the Windows live script can validate a named checkpoint.
+**P1 — image generation inside the same conversation.** PR #145 exact-head Android CI #46254913865 passed the authenticated Android → Core → ComfyUI v0.46.0 CPU job in the same conversation as text turns. The deterministic EmptyImage → SaveImage job at 64×64 verifies durable job/history correlation, PNG dimensions and SHA-256, encrypted media, SQLCipher integrity/WAL and independent database reopen. Backend CI #46254913849 and the parent #132 Android CI runs passed. This is not SDXL text-to-image inference or RTX 5060 Ti performance. Physical Android and user-Windows acceptance remain open; the Android settings UI provides the `lila.sdxl.v1` workflow builder and the Windows live script can validate a named checkpoint.
 
 **Agentic Runtime.** Architecture and staged implementation plan remain in Draft PR #143 and issue #144. No Agent Task Store, Tool Registry, Policy Gate, Approval Workflow or Agent Execution Engine is implemented. Phase 1 remains gated by remaining P0/P1 acceptance.
 
 **Lila Desktop.** Product/technical documents exist in Draft PR #117. No executable Desktop application is claimed. A separate Windows proof of concept and repository boundary remain future work.
 
-### Latest exact-head validation — 2026-11-29 11:04 MSK
+### Current exact-head validation — 2026-11-29 14:55 MSK
 
-- PR #145 remains OPEN / Draft at HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265`, base PR #132 HEAD `74f0b4ba3e1aa2eef8027dc6803f44948100e0ac`; live compare: **22 ahead / 0 behind**.
+- PR #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253`; live base PR #132 HEAD `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; compare **23 ahead / 0 behind**. The merge commit has parents `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` and `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`.
+- Android CI [#46254913865](https://github.com/pitgpt/project-galaxy-android/actions/runs/46254913865): **7/7 jobs PASS** — unit tests, Android instrumentation, backend tests, Windows PowerShell 5.1/7 self-tests, ComfyUI CPU lifecycle, Live Ollama + llama.cpp + ComfyUI Android/Core E2E and APK build. All jobs are terminal; no pending job remains on this HEAD.
+- Lila Core Backend CI [#46254913849](https://github.com/pitgpt/project-galaxy-android/actions/runs/46254913849): **PASS** on the same HEAD.
+- Parent PR #132 HEAD `cb790ef`: Android CI runs [#46250016374](https://github.com/pitgpt/project-galaxy-android/actions/runs/46250016374) and [#46250020532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46250020532), both **7/7 PASS**.
+- Parent PR #130 HEAD `29f4c9e`: Android CI runs [#46245391089](https://github.com/pitgpt/project-galaxy-android/actions/runs/46245391089) and [#46245385765](https://github.com/pitgpt/project-galaxy-android/actions/runs/46245385765), both **5/5 PASS**.
+- PR #146 before this Knowledge Base refresh: HEAD `341be19e6ec749aba9b85dfebc30a8ea8fca135c`, base main `fa790c1cfb30111463d469b00d056f107b448db2`, compare **25 ahead / 0 behind**; Android CI [#46241506989](https://github.com/pitgpt/project-galaxy-android/actions/runs/46241506989) passed **3/3 jobs**. This snapshot update creates a new Draft-branch commit; its own exact-head CI is not yet known.
+- PR #143 remains OPEN / Draft at `6695505db3349a719150085fc140976188a15e84`, **5 ahead / 0 behind main**; exact-head Android CI [#46168858468](https://github.com/pitgpt/project-galaxy-android/actions/runs/46168858468) passed.
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. These results apply to Draft branches only; no main integration or physical-device/Windows-user verification is claimed.
+
+### Previous exact-head validation — 2026-11-29 11:04 MSK
+
+- PR #145 remained OPEN / Draft at HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265`, base PR #132 HEAD `74f0b4ba3e1aa2eef8027dc6803f44948100e0ac`; live compare at that historical snapshot: **22 ahead / 0 behind**.
 - Lila Core Backend CI #170, run [46235787186](https://github.com/pitgpt/project-galaxy-android/actions/runs/46235787186): **PASS — 325 passed, 2 skipped, 1 existing Starlette/AnyIO deprecation warning**.
 - Android CI #1060, run [46235787190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46235787190): **7/7 jobs PASS** — backend-test, Android unit tests, Android instrumentation, Windows PowerShell 5.1/7 self-tests, production ComfyUI CPU lifecycle, Live Android/Core E2E and debug APK build.
 - The Android instrumentation job completed successfully with the new `LilaIdentityScreenTest` source included. The screen is reachable from GalaxyHome, reads the authenticated Core snapshot, and has no local-persona fallback; error/retry and diagnostic-redaction behavior are covered by two Compose tests.
@@ -89,6 +100,31 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 - PR #146 previous HEAD `c9cff320903b3376e950e28d397a4c34f6e67fb3`, base main `fa790c1cfb30111463d469b00d056f107b448db2`, compare **24 ahead / 0 behind**; exact-head Android CI [#46223738780](https://github.com/pitgpt/project-galaxy-android/actions/runs/46223738780) passed 3/3 jobs. This Knowledge Base refresh creates a new Draft-branch commit; its own exact-head CI is pending.
 - PR #143 remains OPEN / Draft at `6695505db3349a719150085fc140976188a15e84`, 5 ahead / 0 behind main; exact-head Android CI [#46168858468](https://github.com/pitgpt/project-galaxy-android/actions/runs/46168858468) is successful.
 - These results apply to the Draft integration stack only. No merge into main, physical-device verification, live LM Studio on user Windows, SDXL GPU inference or Desktop executable is claimed.
+
+### Current live branch-topology reconciliation — 2026-11-29 14:55 MSK
+
+Compared live branch refs (not only the PR metadata's historical base SHA):
+
+| PR edge | Ahead / behind | Current disposition |
+|---|---:|---|
+| #145 → #132 | 23 / 0 | Active P0-B identity/Core slice; exact-head CI PASS |
+| #132 → #130 | 163 / 0 | Active ComfyUI integration |
+| #130 → #129 | 79 / 0 | Provider UI / encrypted Android stack |
+| #129 → #128 | 57 / 0 | Encrypted provider registry |
+| #128 → #126 | 3 / 0 | Discovery/API adapter |
+| #126 → #125 | 38 / 0 | OpenAI-compatible Core composition |
+| #125 → #121 | 5 / 0 | Durable history/memory |
+| #121 → #119 | 6 / 0 | Authenticated API |
+| #119 → #118 | 7 / 0 | Turn service |
+| #118 → #116 | 5 / 2 | **Diverged**; parent foundation advanced after #118 branched |
+| #116 → main | 13 / 1 | **Diverged**; main has one additional architecture-document commit |
+| #117 → main | 6 / 1 | **Diverged**; older Desktop foundation branch |
+| #124 → #123 | 5 / 8 | Old, partially superseded SQLCipher migration branch |
+| #48 → main | 6 / 1 | Superseded bundled identity proposal; keep open/Draft, do not integrate independently |
+| #146 → main | 25 / 0 before this refresh commit | Knowledge Base Draft; this update advances it by one commit |
+| #143 → main | 5 / 0 | Agentic Runtime architecture only |
+
+The active product chain is 0-behind from #119 through #145, but its root is not ancestry-aligned: #118 is two commits behind #116, and #116 is one commit behind main. The #116/main delta is only the non-overlapping `docs/architecture/LILA_CORE_ARCHITECTURE.md` addition; #118's changed files do not overlap #116's changed paths. No branch was synchronized in this run because the full root-to-leaf update would require a controlled forward merge at #116 followed by exact-head CI and sequential descendant propagation. PR #48's bundled identity interface and `GalaxyApplication` wiring conflict with the authenticated Core-owned identity projection in #145; a supersession note was added to #48. All PRs remain open/Draft; no base changes or merges into main were performed.
 
 ## Ближайшая рекомендуемая последовательность
 
@@ -154,7 +190,7 @@ All reviewed workflow runs are terminal and successful on their respective exact
 No reviewed workflow remains queued or in progress. A green run on a divergent branch does not resolve its base divergence. No implementation status was promoted to Integrated or Verified; the physical-device, user-Windows LM Studio and RTX 5060 Ti SDXL gates remain open.
 
 
-### Live branch-topology reconciliation — 2026-11-29 11:04 MSK
+### Previous live branch-topology reconciliation — 2026-11-29 11:04 MSK
 
 Rechecked live PR HEAD/base SHAs and exact commit comparisons. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No PR was merged, no base was changed and no branch was synchronized.
 
