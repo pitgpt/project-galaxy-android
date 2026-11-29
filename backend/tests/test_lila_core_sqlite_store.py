@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import stat
 import time
@@ -22,6 +23,46 @@ KEY = bytes.fromhex("30313233343536373839616263646566303132333435363738396162636
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def rewrite_cached_response_fields(
+    store,
+    path,
+    *,
+    principal_id,
+    conversation_id,
+    idempotency_key,
+    user_message,
+    remove_fields,
+):
+    owner_key, _, request_key, _ = store._idempotency_material(
+        principal_id, conversation_id, idempotency_key, user_message
+    )
+    aad = store._aad("turn_response", owner_key, request_key)
+    database = sqlite3.connect(path)
+    try:
+        row = database.execute(
+            "SELECT response_nonce, response_ciphertext FROM lila_turn_requests "
+            "WHERE owner_key=? AND request_key=?",
+            (owner_key, request_key),
+        ).fetchone()
+        assert row is not None
+        plaintext = store._decrypt(row[0], row[1], aad)
+        payload = json.loads(plaintext.decode("utf-8"))
+        for field in remove_fields:
+            payload.pop(field, None)
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        nonce, ciphertext = store._encrypt(encoded, aad)
+        database.execute(
+            "UPDATE lila_turn_requests SET response_nonce=?, response_ciphertext=? "
+            "WHERE owner_key=? AND request_key=?",
+            (nonce, ciphertext, owner_key, request_key),
+        )
+        database.commit()
+    finally:
+        database.close()
 
 
 def test_history_and_memory_survive_recreation_and_are_owner_scoped(tmp_path):
@@ -462,6 +503,7 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         model_id="model-a",
         agent_id="lila.primary",
         identity_revision="a" * 64,
+        identity_provenance="canonical",
     )
     run(store.complete_idempotent_turn(
         principal_id="owner-a",
@@ -471,6 +513,15 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         assistant_message=response.text,
         response=response,
     ))
+    rewrite_cached_response_fields(
+        store,
+        path,
+        principal_id="owner-a",
+        conversation_id="chat",
+        idempotency_key=key,
+        user_message="private idempotent user message",
+        remove_fields=("identity_provenance",),
+    )
 
     replay = run(store.reserve_idempotent_turn(
         principal_id="owner-a",
@@ -479,6 +530,11 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         user_message="private idempotent user message",
     ))
     assert replay == response
+    status, status_response = run(store.get_idempotent_turn_result(
+        principal_id="owner-a", conversation_id="chat", idempotency_key=key
+    ))
+    assert status == "completed"
+    assert status_response == response
 
     with pytest.raises(IdempotencyKeyConflict):
         run(store.reserve_idempotent_turn(
@@ -740,3 +796,62 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
     database = sqlite3.connect(path)
     assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     database.close()
+
+
+def test_legacy_idempotent_turn_replay_is_explicitly_unattributed(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    key = "00000000-0000-4000-8000-000000000129"
+    user_message = "legacy cached user message"
+    response = CoreTurnResponse(
+        conversation_id="legacy-chat",
+        text="legacy cached assistant response",
+        provider_id="cloud-primary",
+        model_id="model-a",
+    )
+
+    assert run(store.reserve_idempotent_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+    )) is None
+    run(store.complete_idempotent_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+        assistant_message=response.text,
+        response=response,
+    ))
+    rewrite_cached_response_fields(
+        store,
+        path,
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+        remove_fields=("agent_id", "identity_revision", "identity_provenance"),
+    )
+
+    replay = run(store.reserve_idempotent_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+    ))
+    assert replay is not None
+    assert replay.identity_provenance == "legacy_unattributed"
+    assert replay.agent_id is None
+    assert replay.identity_revision is None
+
+    status, status_response = run(store.get_idempotent_turn_result(
+        principal_id="owner-a", conversation_id="legacy-chat", idempotency_key=key
+    ))
+    assert status == "completed"
+    assert status_response == replay
+    history, cursor = run(store.load_conversation_page(
+        principal_id="owner-a", conversation_id="legacy-chat", limit=20
+    ))
+    assert cursor is None
+    assert history[-1].identity_revision is None

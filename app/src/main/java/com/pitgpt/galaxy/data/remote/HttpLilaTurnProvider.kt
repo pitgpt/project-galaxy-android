@@ -13,13 +13,19 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 
+enum class LilaIdentityProvenance {
+    CANONICAL,
+    LEGACY_UNATTRIBUTED
+}
+
 data class LilaTurnResult(
     val conversationId: String,
     val text: String,
     val providerId: String?,
     val modelId: String?,
-    val agentId: String,
-    val identityRevision: String,
+    val agentId: String?,
+    val identityRevision: String?,
+    val identityProvenance: LilaIdentityProvenance,
     val fallbackUsed: Boolean = false,
     val fallbackFromProviderId: String? = null,
     val fallbackFromModelId: String? = null,
@@ -241,6 +247,7 @@ class HttpLilaTurnProvider(
                     modelId = modelId,
                     agentId = identity.agentId,
                     identityRevision = identity.identityRevision,
+                    identityProvenance = identity.provenance,
                     fallbackUsed = fallback.used,
                     fallbackFromProviderId = fallback.fromProviderId,
                     fallbackFromModelId = fallback.fromModelId,
@@ -372,6 +379,7 @@ class HttpLilaTurnProvider(
                             modelId = modelId,
                             agentId = identity.agentId,
                             identityRevision = identity.identityRevision,
+                    identityProvenance = identity.provenance,
                             fallbackUsed = fallback.used,
                             fallbackFromProviderId = fallback.fromProviderId,
                             fallbackFromModelId = fallback.fromModelId,
@@ -592,8 +600,9 @@ class HttpLilaTurnProvider(
     )
 
     private data class IdentityMetadata(
-        val agentId: String,
-        val identityRevision: String
+        val agentId: String?,
+        val identityRevision: String?,
+        val provenance: LilaIdentityProvenance
     )
 
     private fun parseHistoryIdentityRevision(payload: JSONObject, role: String): String? {
@@ -610,16 +619,34 @@ class HttpLilaTurnProvider(
     }
 
     private fun parseIdentityMetadata(payload: JSONObject): IdentityMetadata {
-        val agentId = payload.opt("agent_id") as? String
-        val identityRevision = payload.opt("identity_revision") as? String
+        fun readIdentityString(key: String, maxLength: Int): String? {
+            if (!payload.has(key) || payload.isNull(key)) return null
+            val value = payload.opt(key) as? String
+                ?: throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+            if (value.isBlank() || value.length > maxLength) {
+                throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+            }
+            return value
+        }
+
+        val agentId = readIdentityString("agent_id", 64)
+        val identityRevision = readIdentityString("identity_revision", 64)
+        val provenance = readIdentityString("identity_provenance", 32)
+        if (provenance == "legacy_unattributed") {
+            if (agentId != null || identityRevision != null) {
+                throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+            }
+            return IdentityMetadata(null, null, LilaIdentityProvenance.LEGACY_UNATTRIBUTED)
+        }
         if (
+            (provenance != null && provenance != "canonical") ||
             agentId != "lila.primary" ||
             identityRevision == null ||
             !identityRevision.matches(Regex("^[a-f0-9]{64}$"))
         ) {
             throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
         }
-        return IdentityMetadata(agentId, identityRevision)
+        return IdentityMetadata(agentId, identityRevision, LilaIdentityProvenance.CANONICAL)
     }
 
     private data class FallbackDisclosure(

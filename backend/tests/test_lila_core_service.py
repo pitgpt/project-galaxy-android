@@ -129,6 +129,7 @@ async def test_service_passes_authenticated_bounded_context_to_adapter():
     assert response.text == "Ответ Лилы"
     assert response.agent_id == PRIMARY_IDENTITY.agent_id
     assert response.identity_revision == PRIMARY_IDENTITY.identity_revision
+    assert response.identity_provenance == "canonical"
     assert history.appended_turns == [
         ("jwt-subject-1", "conversation-1", "Продолжим разговор?", "Ответ Лилы")
     ]
@@ -352,4 +353,37 @@ async def test_service_rejects_provider_attempt_to_spoof_core_identity_revision(
         await service.handle(
             CoreTurnRequest(conversation_id="conversation-1", message="Привет"),
             principal_id="jwt-subject-1",
+        )
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_provider_attempt_to_spoof_core_identity_provenance():
+    forged_response = CoreTurnResponse(
+        conversation_id="conversation-1",
+        text="Ответ",
+        identity_provenance="legacy_unattributed",
+    )
+    service, _, _, _ = build_service(adapter=FakeModelAdapter(response=forged_response))
+
+    with pytest.raises(ModelAdapterContractError, match="cannot supply Core identity provenance"):
+        await service.handle(
+            CoreTurnRequest(conversation_id="conversation-1", message="Привет"),
+            principal_id="jwt-subject-1",
+        )
+
+
+def test_core_turn_response_rejects_inconsistent_identity_provenance():
+    with pytest.raises(ValidationError, match="canonical identity provenance"):
+        CoreTurnResponse(
+            conversation_id="conversation-1",
+            text="Ответ",
+            identity_provenance="canonical",
+        )
+    with pytest.raises(ValidationError, match="legacy identity provenance"):
+        CoreTurnResponse(
+            conversation_id="conversation-1",
+            text="Ответ",
+            agent_id="lila.primary",
+            identity_revision="a" * 64,
+            identity_provenance="legacy_unattributed",
         )

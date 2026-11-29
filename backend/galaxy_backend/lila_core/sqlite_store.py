@@ -604,6 +604,20 @@ class SqliteLilaStore:
         ).hexdigest()
         return owner_key, conversation_key, request_key, digest
 
+    @staticmethod
+    def _annotate_cached_identity_provenance(
+        response: CoreTurnResponse,
+    ) -> CoreTurnResponse:
+        """Classify pre-provenance encrypted replays without inventing identity."""
+        if response.identity_provenance is not None:
+            return response
+        provenance = (
+            "canonical"
+            if response.agent_id is not None and response.identity_revision is not None
+            else "legacy_unattributed"
+        )
+        return response.model_copy(update={"identity_provenance": provenance})
+
     async def reserve_idempotent_turn(
         self,
         *,
@@ -697,7 +711,7 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Stored Lila idempotency result failed validation") from None
         if response.conversation_id != conversation_id:
             raise LilaStoreIntegrityError("Stored Lila idempotency result belongs to another conversation")
-        return "completed", response
+        return "completed", self._annotate_cached_identity_provenance(response)
 
     def _reserve_idempotent_turn_sync(
         self,
@@ -761,7 +775,7 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Stored Lila idempotency result failed validation") from None
         if response.conversation_id != conversation_id:
             raise LilaStoreIntegrityError("Stored Lila idempotency result belongs to another conversation")
-        return response
+        return self._annotate_cached_identity_provenance(response)
 
     async def complete_idempotent_turn(
         self,

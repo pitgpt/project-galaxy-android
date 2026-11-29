@@ -148,6 +148,10 @@ class CoreTurnService:
             raise ModelAdapterContractError(
                 "The model adapter returned a response for a different conversation."
             )
+        if response.identity_provenance is not None:
+            raise ModelAdapterContractError(
+                "The model adapter cannot supply Core identity provenance."
+            )
         if response.agent_id not in (None, context.identity.agent_id) or response.identity_revision not in (
             None,
             context.identity.identity_revision,
@@ -159,5 +163,6 @@ class CoreTurnService:
             update={
                 "agent_id": context.identity.agent_id,
                 "identity_revision": context.identity.identity_revision,
+                "identity_provenance": "canonical",
             }
         )

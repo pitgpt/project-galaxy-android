@@ -64,6 +64,7 @@ class HttpLilaTurnProviderTest {
                 .put("text", "Привет! Я Лила.")
                 .put("agent_id", "lila.primary")
                 .put("identity_revision", identityRevision)
+                .put("identity_provenance", "canonical")
                 .put("provider_id", "backup-provider")
                 .put("model_id", "backup-model")
                 .put("fallback_used", true)
@@ -84,6 +85,7 @@ class HttpLilaTurnProviderTest {
         assertEquals("Привет! Я Лила.", result.text)
         assertEquals("lila.primary", result.agentId)
         assertEquals(identityRevision, result.identityRevision)
+        assertEquals(LilaIdentityProvenance.CANONICAL, result.identityProvenance)
         assertEquals("backup-provider", result.providerId)
         assertEquals("backup-model", result.modelId)
         assertEquals("backup-provider · backup-model", result.displayModel)
@@ -105,6 +107,69 @@ class HttpLilaTurnProviderTest {
 
 
     @Test
+    fun acceptsExplicitLegacyUnattributedCachedTurnWithoutInventingIdentity() = runBlocking {
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns"),
+            200,
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Сохранённый ответ до канонической идентичности")
+                .put("identity_provenance", "legacy_unattributed")
+                .toString()
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+
+        val result = provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+
+        assertEquals(null, result.agentId)
+        assertEquals(null, result.identityRevision)
+        assertEquals(LilaIdentityProvenance.LEGACY_UNATTRIBUTED, result.identityProvenance)
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
+    fun reconcilesLegacyCompletedTurnStatusWithoutInventingIdentity() = runBlocking {
+        val conversationId = "00000000-0000-4000-8000-000000000304"
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/conversations/$conversationId/turns/$idempotencyKey"),
+            200,
+            JSONObject()
+                .put("conversation_id", conversationId)
+                .put("status", "completed")
+                .put(
+                    "response",
+                    JSONObject()
+                        .put("conversation_id", conversationId)
+                        .put("text", "Сохранённый старый ответ")
+                        .put("identity_provenance", "legacy_unattributed")
+                )
+                .toString()
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+
+        val reconciliation = provider.getTurnStatus(conversationId, idempotencyKey)
+
+        assertEquals(LilaTurnStatus.COMPLETED, reconciliation?.status)
+        assertEquals(null, reconciliation?.result?.agentId)
+        assertEquals(null, reconciliation?.result?.identityRevision)
+        assertEquals(
+            LilaIdentityProvenance.LEGACY_UNATTRIBUTED,
+            reconciliation?.result?.identityProvenance
+        )
+        assertEquals("GET", connection.requestMethod)
+        assertTrue(connection.disconnected)
+    }
+
+
+    @Test
     fun rejectsTurnResponseWithMissingOrInvalidCanonicalIdentityMetadata() = runBlocking {
         val invalidPayloads = listOf(
             JSONObject()
@@ -119,7 +184,17 @@ class HttpLilaTurnProviderTest {
                 .put("conversation_id", "conversation-1")
                 .put("text", "Ответ с некорректной revision")
                 .put("agent_id", "lila.primary")
-                .put("identity_revision", "not-a-sha256-digest")
+                .put("identity_revision", "not-a-sha256-digest"),
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Legacy marker cannot claim a current identity")
+                .put("identity_provenance", "legacy_unattributed")
+                .put("agent_id", "lila.primary")
+                .put("identity_revision", identityRevision),
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Unknown identity provenance")
+                .put("identity_provenance", "unverified"),
         )
 
         invalidPayloads.forEach { payload ->

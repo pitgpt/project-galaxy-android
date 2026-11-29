@@ -612,11 +612,19 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             assertEquals("The production SQLCipher Room database must use WAL", "wal", journalMode)
 
             // Open a second Room/SQLCipher instance against the same encrypted file.
-            // This forces a fresh Android Keystore unwrap and verifies that the image
-            // metadata, request/job correlation, and AES-GCM bytes survive a database reopen.
+            // This forces a fresh Android Keystore unwrap and verifies that conversation
+            // identity revisions, image metadata, request/job correlation, and AES-GCM
+            // bytes survive an independent database reopen.
             val reopenedDatabase = openIndependentEncryptedDatabase(app)
             try {
                 reopenedDatabase.openHelper.writableDatabase
+                val reopenedAssistantMessages = reopenedDatabase.conversationMessageDao()
+                    .getForCharacter(storageCharacterId)
+                    .filter { it.role == MessageRole.CHARACTER.name }
+                assertEquals(3, reopenedAssistantMessages.size)
+                assertTrue(reopenedAssistantMessages.all {
+                    it.identityRevision == identity.identityRevision
+                })
                 val reopenedImages = RoomGeneratedImageRepository(
                     reopenedDatabase.generatedImageDao(),
                     EncryptedMediaStore.fromContext(app)

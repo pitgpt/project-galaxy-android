@@ -234,6 +234,7 @@ def test_lila_turn_uses_jwt_subject_and_returns_typed_avatar_events():
     assert body["model_id"] == "test-model"
     assert body["agent_id"] == PRIMARY_IDENTITY.agent_id
     assert body["identity_revision"] == PRIMARY_IDENTITY.identity_revision
+    assert body["identity_provenance"] == "canonical"
     assert history.model_identities == [("test-provider", "test-model")]
     assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
     assert body["avatar_events"][0]["type"] == "avatar.emotion"
@@ -439,11 +440,18 @@ def test_idempotency_replays_the_committed_response_without_calling_model_twice(
         "Idempotency-Key": key,
     }
 
-    with make_client(service) as client:
+    with make_client(service, lila_store=store) as client:
         first = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
         replay = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
+        status = client.get(
+            f"/v1/lila/conversations/conversation-1/turns/{key}",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
 
     assert first.status_code == replay.status_code == 200
+    assert status.status_code == 200
+    assert first.json()["identity_provenance"] == "canonical"
+    assert status.json()["response"]["identity_provenance"] == "canonical"
     assert first.json() == replay.json()
     assert len(adapter.contexts) == 1
     history = asyncio.run(store.load_recent_messages(
