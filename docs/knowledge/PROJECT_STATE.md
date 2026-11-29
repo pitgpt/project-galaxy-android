@@ -1,6 +1,6 @@
 # Project State
 
-**Дата снимка:** 2026-11-29 16:56 MSK  
+**Дата снимка:** 2026-11-29 17:58 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
@@ -215,31 +215,38 @@ Rechecked live PR HEAD/base SHAs and exact commit comparisons. Main remains `fa7
 
 The active product chain is 0-behind at every edge. The known older divergences (#118, #116, #117, #124) remain recorded and untouched; `mergeable=true` is not treated as proof of ancestry alignment. Repository search under owner `pitgpt` returned no separate Lila Desktop repository.
 
-## Live branch synchronization — 2026-11-29 16:56 MSK
+## Live branch synchronization — 2026-11-29 17:58 MSK
 
-This focused update supersedes the older #116/#118 topology entries above. The main baseline is still `fa790c1cfb30111463d469b00d056f107b448db2`.
+This focused update supersedes the earlier #116/#118/#119 topology entries above. The main baseline remains `fa790c1cfb30111463d469b00d056f107b448db2`.
 
 ### PR #116 — foundation synchronized with main
 
 - Current HEAD: `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; base `main` at `fa790c1cfb30111463d469b00d056f107b448db2`; live compare: **14 ahead / 0 behind**.
-- Forward-only merge commit parents: previous feature HEAD `e330e11911e33168fcd8d152f5e9ac26fdd84e6a` and current main `fa790c1cfb30111463d469b00d056f107b448db2`.
-- Android CI [run #46265042683](https://github.com/pitgpt/project-galaxy-android/actions/runs/46265042683) completed **PASS, 3/3 jobs** on the exact current HEAD: Android unit tests, backend tests and debug APK build.
+- Exact-head Android CI [run #46265042683](https://github.com/pitgpt/project-galaxy-android/actions/runs/46265042683): **PASS, 3/3 jobs**.
 - PR remains OPEN / Draft; no merge into main.
 
-### PR #118 — context-memory synchronized with current foundation
+### PR #118 — context and memory contracts
 
 - Current HEAD: `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; base branch #116 current HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; live compare: **6 ahead / 0 behind**.
-- Forward-only merge commit parents: previous context-memory HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3` and current foundation HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`.
-- The merge adds only the two non-overlapping parent documentation files `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; #118's three backend paths remain unchanged.
-- Lila Core Backend CI [run #44848770732](https://github.com/pitgpt/project-galaxy-android/actions/runs/44848770732) passed on the pre-sync code HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`. **The new merge HEAD is NOT exact-head CI verified.**
-- Concrete CI limitation: `.github/workflows/lila-core-backend-ci.yml` runs on PR changes under `backend/**`; `.github/workflows/android-ci.yml` only targets PRs to `main`. This docs-only synchronization therefore triggers neither workflow. Do not treat the parent run as exact-head validation.
+- The forward-only merge includes the two non-overlapping parent documentation files `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; #118's three backend paths remain unchanged.
+- Exact-head Lila Core Backend CI [run #46270245081](https://github.com/pitgpt/project-galaxy-android/actions/runs/46270245081): **PASS**.
+- PR remains OPEN / Draft.
 
-### Downstream state
+### PR #119 — turn-service synchronization
 
-- PR #119 remains at HEAD `2394ee99fa1007dfe28e57d879efc21a01d2a838`, still based on the former #118 HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`.
-- Live compare of #119 against the new #118 HEAD: **7 ahead / 5 behind**. It is now diverged and must be re-evaluated before any further Core work.
-- No descendant branch was modified in this synchronization.
+- Previous HEAD: `2394ee99fa1007dfe28e57d879efc21a01d2a838`; new #118 base: `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`.
+- New HEAD: `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`; compare: **8 ahead / 0 behind** #118.
+- Created a proper two-parent merge tree from the current #118 tree plus the five non-overlapping #119-only adapter/service/test paths. The two #118-side files absent from the old #119 tree are now present; no #119-owned backend path was overwritten.
+- Exact-head Lila Core Backend CI [run #46275718155](https://github.com/pitgpt/project-galaxy-android/actions/runs/46275718155): **PASS — 47 passed, 1 deprecation warning**.
+- PR remains OPEN / Draft, base unchanged.
 
-### Scope and acceptance boundary
+### Immediate downstream state
 
-Only feature-branch ancestry was synchronized. No product source, Android module, user data, main, PR base, secrets, permissions, deployment or release was changed. PRs #116 and #118 remain OPEN / Draft. No physical-device, Windows-user, live cloud-provider or SDXL GPU verification is implied.
+- PR #121 (authenticated turn API) remains at HEAD `e33ea90baee5efa523a98cd6b6ec691ba955e2dc`. Against the new #119 base it is **6 ahead / 6 behind**; it is the next dependency to re-evaluate and synchronize. Its own delta is limited to backend API/config/security and API/rate-limit tests; no descendant was modified in this run.
+- Later descendants were not changed. Recompute each edge after #121 is reconciled; do not infer a clean stack from mergeable=true.
+
+### Verification and scope
+
+- PR #146's previous HEAD `78dc8ccd272e78a4df0cf1610bb55bd5d7431ebc` passed exact-head Android CI [run #46270429013](https://github.com/pitgpt/project-galaxy-android/actions/runs/46270429013), 3/3 jobs. This refresh is a new documentation commit and remains unverified until its own exact-head workflow completes.
+- Only Draft feature refs and this existing Knowledge Base branch were updated. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No PR was merged/closed/retargeted; no force-push, deletion, deployment, release, secret/permission change or user-data operation occurred.
+- Physical Android/Keystore recovery, user-Windows LM Studio, live cloud-provider acceptance, SDXL GPU inference and a Desktop executable remain external acceptance gates. Agentic Runtime Phase 1 remains gated behind P0/P1.

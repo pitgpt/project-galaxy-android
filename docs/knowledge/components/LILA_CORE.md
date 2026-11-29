@@ -91,9 +91,10 @@ Normal chat turns, avatar events and ComfyUI image-generation jobs do not create
 - Draft PR #143 for future Agentic Runtime ownership boundaries.
 
 
-## Live branch state — 2026-11-29 16:56 MSK
+## Live branch state — 2026-11-29 17:58 MSK
 
-- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI run #46265042683 PASS (3/3).
-- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116. Its three backend files are unchanged from pre-sync HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`, whose backend run #44848770732 passed. The current docs-only merge HEAD has no exact-head CI due the existing backend path filter and is therefore not marked Tested at that SHA.
-- Turn-service PR #119 remains at `2394ee99fa1007dfe28e57d879efc21a01d2a838` and is now 7 ahead / 5 behind current #118. Reconcile this dependency before editing its implementation.
-- All changes remain in OPEN / Draft branches. No main integration or device/Windows verification is claimed.
+- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 PASS (3/3).
+- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Backend CI #46270245081 PASS.
+- Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 deprecation warning). The merge tree includes the current #118 documentation ancestry and preserves #119's five non-overlapping adapter/service/test paths.
+- Authenticated API PR #121 is 6 ahead / 6 behind the new #119 base. Reconcile this immediate child before editing its implementation or propagating the stack further.
+- All these changes remain in OPEN / Draft branches. No main integration, physical-device verification or user-Windows verification is claimed.

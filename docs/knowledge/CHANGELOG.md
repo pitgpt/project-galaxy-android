@@ -64,3 +64,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Synchronized PR #118 forward with #116 using merge commit `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; compare 6 ahead / 0 behind. The two parent documentation additions do not overlap #118's three backend paths.
 - The previous backend test run #44848770732 passed on pre-sync code HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`; the new docs-only merge HEAD has no exact-head CI because the current workflow path filters do not trigger for documentation-only changes. It remains NOT VERIFIED at the new SHA.
 - PR #119 is now 7 ahead / 5 behind #118 and is the next dependency to reconcile. No product code, main, PR bases or user data changed.
+
+
+## 2026-11-29 17:58 MSK — Lila Core turn-service forward synchronization
+
+- Reconciled existing Draft PR #119 with the current context/memory parent #118 using a normal two-parent merge commit `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`; live compare is 8 ahead / 0 behind.
+- Built the merge tree from the current #118 tree plus #119's five non-overlapping backend adapter/service/test paths. The current parent documentation files are present in the resulting tree.
+- Exact-head Lila Core Backend CI #46275718155 passed: 47 tests passed, with one upstream deprecation warning.
+- The immediate child PR #121 is now 6 ahead / 6 behind the new #119 base and remains untouched for the next controlled synchronization.
+- Updated the live topology snapshot and source register. PRs remain OPEN / Draft; main, PR bases, secrets, permissions and user data were not changed.

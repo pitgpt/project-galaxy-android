@@ -89,10 +89,11 @@ When adding a new subsystem:
 5. Remove obsolete entries only after the history is retained in CHANGELOG or ADR.
 
 
-## Current branch synchronization evidence — 2026-11-29 16:56 MSK
+## Current branch synchronization evidence — 2026-11-29 17:58 MSK
 
-- PR #116 HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; base main `fa790c1cfb30111463d469b00d056f107b448db2`; compare 14 ahead / 0 behind; exact-head Android CI [#46265042683](https://github.com/pitgpt/project-galaxy-android/actions/runs/46265042683) PASS, 3/3 jobs.
-- PR #118 HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; base #116 HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; compare 6 ahead / 0 behind. Merge commit parents are previous #118 HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3` and current #116 HEAD. Only parent docs files were added; #118 backend files remain unchanged.
-- Backend run [#44848770732](https://github.com/pitgpt/project-galaxy-android/actions/runs/44848770732) passed on pre-sync code HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`. The current #118 merge HEAD has no exact-head CI because the backend workflow path filter requires `backend/**` and Android CI only targets PRs to main. Do not claim exact-head validation for `401b8221...`.
-- PR #119 remains at HEAD `2394ee99fa1007dfe28e57d879efc21a01d2a838`; compare against new #118 HEAD is 7 ahead / 5 behind. It is the next branch dependency requiring controlled forward synchronization.
-- These states are Draft-only. No merge into main or target-environment verification is claimed.
+- PR #116 HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; base main `fa790c1cfb30111463d469b00d056f107b448db2`; compare 14 ahead / 0 behind; exact-head Android CI [#46265042683](https://github.com/pitgpt/project-galaxy-android/actions/runs/46265042683) PASS, 3/3.
+- PR #118 HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; base #116 HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; compare 6 ahead / 0 behind; exact-head Backend CI [#46270245081](https://github.com/pitgpt/project-galaxy-android/actions/runs/46270245081) PASS.
+- PR #119 HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`; base #118 HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; compare 8 ahead / 0 behind; exact-head Backend CI [#46275718155](https://github.com/pitgpt/project-galaxy-android/actions/runs/46275718155) PASS, 47 passed / 1 warning. The proper merge tree preserves five #119 backend adapter/service/test paths and inherits the two non-overlapping #118 parent documentation files.
+- PR #121 current head `e33ea90baee5efa523a98cd6b6ec691ba955e2dc` compares 6 ahead / 6 behind the new #119 base. It is the next dependency to reconcile; no descendant was changed.
+- PR #146 previous HEAD `78dc8ccd272e78a4df0cf1610bb55bd5d7431ebc` exact-head Android CI [#46270429013](https://github.com/pitgpt/project-galaxy-android/actions/runs/46270429013) PASS, 3/3. The current refresh will require its own exact-head CI.
+- All product PRs remain Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no target-environment verification is inferred from CI.

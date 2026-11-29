@@ -1,6 +1,6 @@
 # Features Status
 
-**Срез:** 2026-11-29 16:56 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-11-29 17:58 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Как читать таблицу
 
@@ -72,9 +72,10 @@
 Never advance a feature status just because a branch contains source code. Distinguish implemented, exact-head tested, integrated, and verified in the target environment.
 
 
-## Live branch synchronization — 2026-11-29 16:56 MSK
+## Live branch synchronization — 2026-11-29 17:58 MSK
 
-- PR #116 is OPEN / Draft at `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI run #46265042683 passed 3/3 jobs.
-- PR #118 is OPEN / Draft at `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116. Its backend code is unchanged from the previously tested HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`, but the docs-only merge commit has no exact-head CI because existing workflow path filters exclude this change. Status remains **not exact-head verified**.
-- PR #119 is now 7 ahead / 5 behind the updated #118 and is the next branch to reconcile; no descendant was modified in this run.
-- These are Draft-branch states only. No product capability is marked integrated into main or verified on a physical device/Windows host.
+- PR #116 is OPEN / Draft at `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 passed 3/3 jobs.
+- PR #118 is OPEN / Draft at `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Lila Core Backend CI #46270245081 passed.
+- PR #119 is OPEN / Draft at `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 passed (47 passed, 1 warning).
+- PR #121 is the immediate downstream dependency and is currently 6 ahead / 6 behind the new #119 base. It is not synchronized or exact-head revalidated in this run.
+- These are Draft-branch implementation/test states only. Nothing is integrated into main or verified on a physical Android/Windows target by this synchronization.
