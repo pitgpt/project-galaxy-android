@@ -177,6 +177,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             assertEquals(messageText, remoteHistory[0].content)
             assertEquals("assistant", remoteHistory[1].role)
             assertEquals(result.text, remoteHistory[1].content)
+            assertEquals(result.identityRevision, remoteHistory[1].identityRevision)
 
             val userMessage = ConversationMessage(
                 id = "lila-$conversationId-user-$idempotencyKey",
@@ -190,7 +191,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 characterId = storageCharacterId,
                 role = MessageRole.CHARACTER,
                 content = result.text,
-                createdAtEpochMillis = System.currentTimeMillis()
+                createdAtEpochMillis = System.currentTimeMillis(),
+                identityRevision = result.identityRevision
             )
             app.conversations.commitPendingTurn(
                 pendingMessageId = pendingId,
@@ -203,6 +205,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             assertEquals(listOf(MessageRole.USER, MessageRole.CHARACTER), localHistory.map { it.role })
             assertEquals(messageText, localHistory[0].content)
             assertEquals(result.text, localHistory[1].content)
+            assertEquals(result.identityRevision, localHistory[1].identityRevision)
 
             // Switch to a real llama.cpp server through its OpenAI-compatible /v1 API.
             // The resolver must reach llama.cpp on its own port, not reuse Ollama's
@@ -269,10 +272,12 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             assertEquals(listOf("user", "assistant", "user", "assistant"), switchedRemoteHistory.map { it.role })
             assertEquals(messageText, switchedRemoteHistory[0].content)
             assertEquals(result.text, switchedRemoteHistory[1].content)
+            assertEquals(result.identityRevision, switchedRemoteHistory[1].identityRevision)
             assertEquals(providerId, switchedRemoteHistory[1].providerId)
             assertEquals(modelId, switchedRemoteHistory[1].modelId)
             assertEquals(secondMessage, switchedRemoteHistory[2].content)
             assertEquals(secondResult.text, switchedRemoteHistory[3].content)
+            assertEquals(secondResult.identityRevision, switchedRemoteHistory[3].identityRevision)
             assertEquals(llamaCppProviderId, switchedRemoteHistory[3].providerId)
             assertEquals(llamaCppModelId, switchedRemoteHistory[3].modelId)
 
@@ -290,13 +295,15 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                     characterId = storageCharacterId,
                     role = MessageRole.CHARACTER,
                     content = secondResult.text,
-                    createdAtEpochMillis = System.currentTimeMillis()
+                    createdAtEpochMillis = System.currentTimeMillis(),
+                    identityRevision = secondResult.identityRevision
                 )
             )
             val switchedLocalHistory = app.conversations.getForCharacter(storageCharacterId)
             assertEquals(4, switchedLocalHistory.size)
             assertEquals(secondMessage, switchedLocalHistory[2].content)
             assertEquals(secondResult.text, switchedLocalHistory[3].content)
+            assertEquals(secondResult.identityRevision, switchedLocalHistory[3].identityRevision)
             val restoredSelection = catalogStep("restore-conversation-model") {
                 catalog.getConversationModel(conversationId)
             }
@@ -381,6 +388,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             assertEquals(providerId, fallbackHistoryAssistant.fallbackFromProviderId)
             assertEquals(modelId, fallbackHistoryAssistant.fallbackFromModelId)
             assertEquals("primary_provider_unavailable", fallbackHistoryAssistant.fallbackReason)
+            assertEquals(fallbackResult.identityRevision, fallbackHistoryAssistant.identityRevision)
 
             app.conversations.commitPendingTurn(
                 pendingMessageId = fallbackPendingId,
@@ -396,7 +404,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                     characterId = storageCharacterId,
                     role = MessageRole.CHARACTER,
                     content = fallbackResult.text,
-                    createdAtEpochMillis = fallbackCreatedAt + 1
+                    createdAtEpochMillis = fallbackCreatedAt + 1,
+                    identityRevision = fallbackResult.identityRevision
                 )
             )
 
@@ -435,9 +444,11 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 restoredAfterRestart.map { it.role }
             )
             assertEquals(noticeText, restoredAfterRestart.last().content)
+            assertEquals(fallbackResult.identityRevision, restoredAfterRestart[5].identityRevision)
             app.conversations.replaceForCharacter(storageCharacterId, restoredAfterRestart)
             val persistedRestoredHistory = app.conversations.getForCharacter(storageCharacterId)
             assertEquals(restoredAfterRestart, persistedRestoredHistory)
+            assertEquals(fallbackResult.identityRevision, persistedRestoredHistory[5].identityRevision)
 
             val fallbackReplay = turnProvider.sendTurn(
                 conversationId = conversationId,

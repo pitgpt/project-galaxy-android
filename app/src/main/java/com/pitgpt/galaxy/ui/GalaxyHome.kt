@@ -268,7 +268,8 @@ fun GalaxyHome() {
                         characterId = storageCharacterId,
                         role = MessageRole.CHARACTER,
                         content = recovered.text,
-                        createdAtEpochMillis = pendingMessage.createdAtEpochMillis + 1
+                        createdAtEpochMillis = pendingMessage.createdAtEpochMillis + 1,
+                        identityRevision = recovered.identityRevision
                     )
                     try {
                         app.conversations.commitPendingTurn(
@@ -547,7 +548,8 @@ fun GalaxyHome() {
                         characterId = storageCharacterId,
                         role = MessageRole.CHARACTER,
                         content = response.text,
-                        createdAtEpochMillis = createdAt + 1
+                        createdAtEpochMillis = createdAt + 1,
+                        identityRevision = response.identityRevision
                     )
                     try {
                         app.conversations.commitPendingTurn(
@@ -1913,7 +1915,8 @@ internal fun mergeRemoteHistory(
             characterId = characterId,
             role = role,
             content = entry.content,
-            createdAtEpochMillis = previous?.createdAtEpochMillis ?: entry.createdAtEpochMillis
+            createdAtEpochMillis = previous?.createdAtEpochMillis ?: entry.createdAtEpochMillis,
+            identityRevision = entry.identityRevision ?: previous?.identityRevision
         )
 
         val noticeText = lilaFallbackNoticeText(

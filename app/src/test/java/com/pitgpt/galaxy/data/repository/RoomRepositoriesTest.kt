@@ -68,7 +68,14 @@ class RoomRepositoriesTest {
     @Test
     fun conversationHistoryIsIsolatedAndCanBeClearedPerCharacter() = runBlocking {
         val first = ConversationMessage("m1", "galaxy.default", MessageRole.USER, "Hello", 10L)
-        val second = ConversationMessage("m2", "nova", MessageRole.CHARACTER, "Hi", 20L)
+        val second = ConversationMessage(
+            id = "m2",
+            characterId = "nova",
+            role = MessageRole.CHARACTER,
+            content = "Hi",
+            createdAtEpochMillis = 20L,
+            identityRevision = "a".repeat(64)
+        )
         conversations.append(first)
         conversations.append(second)
 
@@ -90,7 +97,8 @@ class RoomRepositoriesTest {
             "sent-user-1", "galaxy.default", MessageRole.USER, "hello", 10L
         )
         val assistant = ConversationMessage(
-            "sent-assistant-1", "galaxy.default", MessageRole.CHARACTER, "world", 11L
+            "sent-assistant-1", "galaxy.default", MessageRole.CHARACTER, "world", 11L,
+            identityRevision = "b".repeat(64)
         )
         conversations.append(pending)
 

@@ -42,7 +42,8 @@ data class LilaHistoryMessage(
     val fallbackUsed: Boolean = false,
     val fallbackFromProviderId: String? = null,
     val fallbackFromModelId: String? = null,
-    val fallbackReason: String? = null
+    val fallbackReason: String? = null,
+    val identityRevision: String? = null
 ) {
     val displayModelLabel: String?
         get() = listOfNotNull(providerId, modelId)
@@ -537,6 +538,7 @@ class HttpLilaTurnProvider(
                 val providerId = optionalString(item, "provider_id", 64)
                 val modelId = optionalString(item, "model_id", 256)
                 val fallback = parseFallbackDisclosure(item, role, providerId, modelId)
+                val identityRevision = parseHistoryIdentityRevision(item, role)
                 if (sequence <= previousSequence ||
                     role !in setOf("user", "assistant") ||
                     content.isBlank() || content.length > MAX_ASSISTANT_TEXT_CHARS ||
@@ -555,7 +557,8 @@ class HttpLilaTurnProvider(
                     fallbackUsed = fallback.used,
                     fallbackFromProviderId = fallback.fromProviderId,
                     fallbackFromModelId = fallback.fromModelId,
-                    fallbackReason = fallback.reason
+                    fallbackReason = fallback.reason,
+                    identityRevision = identityRevision
                 )
                 previousSequence = sequence
             }
@@ -592,6 +595,19 @@ class HttpLilaTurnProvider(
         val agentId: String,
         val identityRevision: String
     )
+
+    private fun parseHistoryIdentityRevision(payload: JSONObject, role: String): String? {
+        if (payload.isNull("identity_revision")) return null
+        val revision = payload.opt("identity_revision") as? String
+        if (
+            role != "assistant" ||
+            revision == null ||
+            !revision.matches(Regex("^[a-f0-9]{64}$"))
+        ) {
+            throw GalaxyApiException(null, "Сервис Lila вернул некорректную revision истории.")
+        }
+        return revision
+    }
 
     private fun parseIdentityMetadata(payload: JSONObject): IdentityMetadata {
         val agentId = payload.opt("agent_id") as? String

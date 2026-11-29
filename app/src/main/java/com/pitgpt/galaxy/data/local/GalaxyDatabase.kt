@@ -24,7 +24,7 @@ import com.pitgpt.galaxy.data.local.entity.MemoryEntity
         GeneratedImageEntity::class,
         ImageGenerationRequestEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class GalaxyDatabase : RoomDatabase() {

@@ -356,6 +356,7 @@ class HttpLilaTurnProviderTest {
                             .put("content", "third").put("created_at_epoch_millis", 3000))
                         .put(JSONObject().put("sequence", 4).put("role", "assistant")
                             .put("content", "fourth").put("created_at_epoch_millis", 4000)
+                                .put("identity_revision", identityRevision)
                             .put("provider_id", "backup-provider").put("model_id", "backup-model")
                             .put("fallback_used", true)
                             .put("fallback_from_provider_id", "primary-provider")
@@ -397,12 +398,48 @@ class HttpLilaTurnProviderTest {
         assertEquals("primary-provider", history.last().fallbackFromProviderId)
         assertEquals("primary-model", history.last().fallbackFromModelId)
         assertEquals("primary_provider_unavailable", history.last().fallbackReason)
+        assertEquals(identityRevision, history.last().identityRevision)
         assertEquals(2, connections.size)
         assertEquals("GET", connections[0].requestMethod)
         assertEquals("Bearer test-access-token", connections[0].requestHeaders["Authorization"])
         assertTrue(connections[0].url.query.orEmpty().contains("limit=20"))
         assertTrue(connections[1].url.query.orEmpty().contains("before_sequence=3"))
         assertTrue(connections.all { it.disconnected })
+    }
+
+    @Test
+    fun historyRejectsIdentityRevisionOnUserMessagesAndMalformedAssistantDigests() = runBlocking {
+        val conversationId = "00000000-0000-4000-8000-000000000303"
+        val invalidMessages = listOf(
+            JSONObject()
+                .put("sequence", 1)
+                .put("role", "user")
+                .put("content", "user text")
+                .put("created_at_epoch_millis", 1_000)
+                .put("identity_revision", identityRevision),
+            JSONObject()
+                .put("sequence", 1)
+                .put("role", "assistant")
+                .put("content", "assistant text")
+                .put("created_at_epoch_millis", 1_000)
+                .put("identity_revision", "not-a-sha256-digest")
+        )
+
+        invalidMessages.forEach { message ->
+            val response = JSONObject()
+                .put("conversation_id", conversationId)
+                .put("messages", JSONArray().put(message))
+                .put("next_before_sequence", JSONObject.NULL)
+                .toString()
+            val provider = HttpLilaTurnProvider(
+                "https://api.example.test",
+                GalaxyAccessTokenProvider { "test-access-token" },
+                connectionFactory = { FakeConnection(it, 200, response) }
+            )
+
+            val error = expectApiError { provider.loadAllHistory(conversationId) }
+            assertTrue(error.message.orEmpty().contains("revision"))
+        }
     }
 
     @Test
