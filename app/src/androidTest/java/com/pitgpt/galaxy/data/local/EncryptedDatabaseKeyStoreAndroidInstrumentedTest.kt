@@ -165,6 +165,143 @@ class EncryptedDatabaseKeyStoreAndroidInstrumentedTest {
 
 
     @Test
+    fun missingWrappingKeyFailsClosedWithoutChangingEncryptedDatabase() {
+        System.loadLibrary("sqlcipher")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString()
+        val wrappingAlias = "galaxy_test_db_loss_$suffix"
+        val preferencesName = "galaxy_test_database_key_loss_$suffix"
+        val databaseName = "keystore-key-loss-$suffix.db"
+        val databaseFile = context.getDatabasePath(databaseName)
+        val keyStoreUnderTest = EncryptedDatabaseKeyStore(
+            context = context,
+            preferencesName = preferencesName,
+            wrappingKeyAlias = wrappingAlias
+        )
+        var helper: SupportSQLiteOpenHelper? = null
+        var encryptedDatabaseBytes: ByteArray? = null
+        val issuedPassphrases = mutableListOf<ByteArray>()
+
+        try {
+            val initialKey = keyStoreUnderTest.getOrCreateDatabaseKey(
+                databaseExists = false,
+                databaseIsPlaintext = false,
+                encryptedTemporaryExists = false
+            )
+            initialKey.fill(0)
+
+            val configuration = SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(databaseName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            "CREATE TABLE keystore_key_loss (value TEXT NOT NULL)"
+                        )
+                    }
+
+                    override fun onUpgrade(
+                        db: SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int
+                    ) {
+                        error("The isolated Keystore-loss test has no migrations.")
+                    }
+                })
+                .build()
+
+            helper = ZeroizingSqlCipherOpenHelperFactory(
+                passphraseProvider = {
+                    val key = keyStoreUnderTest.getOrCreateDatabaseKey(
+                        databaseExists = databaseFile.isFile,
+                        databaseIsPlaintext = false,
+                        encryptedTemporaryExists = false
+                    )
+                    try {
+                        Base64.encode(key, Base64.NO_WRAP).also(issuedPassphrases::add)
+                    } finally {
+                        key.fill(0)
+                    }
+                },
+                enableWriteAheadLogging = true
+            ).create(configuration)
+
+            helper!!.writableDatabase.execSQL(
+                "INSERT INTO keystore_key_loss(value) VALUES ('preserve encrypted data')"
+            )
+            helper!!.close()
+            helper = null
+
+            assertTrue("The isolated encrypted database must exist", databaseFile.isFile)
+            assertFalse(
+                "The isolated database must not have a plaintext SQLite header",
+                PlaintextDatabaseEncryptor().isPlaintextDatabase(databaseFile)
+            )
+            assertTrue(
+                "Closing SQLCipher must wipe every issued passphrase",
+                issuedPassphrases.isNotEmpty() && issuedPassphrases.all { buffer ->
+                    buffer.all { it == 0.toByte() }
+                }
+            )
+            encryptedDatabaseBytes = databaseFile.readBytes()
+
+            val preferences = context.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
+            val wrappedKeyBeforeLoss = preferences.getString("wrapped_database_key_v1", null)
+            assertTrue("The database key must have a persisted wrapped value", !wrappedKeyBeforeLoss.isNullOrBlank())
+
+            val androidKeyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+            assertTrue("The isolated wrapping key must exist before invalidation", androidKeyStore.containsAlias(wrappingAlias))
+            androidKeyStore.deleteEntry(wrappingAlias)
+            assertFalse("The isolated wrapping key must be absent after invalidation", androidKeyStore.containsAlias(wrappingAlias))
+
+            val failure = runCatching {
+                keyStoreUnderTest.getOrCreateDatabaseKey(
+                    databaseExists = true,
+                    databaseIsPlaintext = false,
+                    encryptedTemporaryExists = false
+                )
+            }.exceptionOrNull()
+
+            assertTrue(
+                "An encrypted database with a missing Keystore key must fail closed",
+                failure is IllegalStateException
+            )
+            assertTrue(
+                "The failure must identify the missing device-bound key without exposing its value",
+                failure?.message?.contains("key for Galaxy database encryption is missing") == true
+            )
+            assertFalse(
+                "The missing wrapping key must not be silently regenerated",
+                androidKeyStore.containsAlias(wrappingAlias)
+            )
+            assertEquals(
+                "The wrapped database key must remain available for explicit recovery",
+                wrappedKeyBeforeLoss,
+                preferences.getString("wrapped_database_key_v1", null)
+            )
+            assertArrayEquals(
+                "Keystore invalidation must not modify or delete encrypted user data",
+                encryptedDatabaseBytes,
+                databaseFile.readBytes()
+            )
+        } finally {
+            runCatching { helper?.close() }
+            issuedPassphrases.forEach { it.fill(0) }
+            encryptedDatabaseBytes?.fill(0)
+            runCatching {
+                KeyStore.getInstance(ANDROID_KEY_STORE).apply {
+                    load(null)
+                    if (containsAlias(wrappingAlias)) deleteEntry(wrappingAlias)
+                }
+            }
+            runCatching { context.deleteSharedPreferences(preferencesName) }
+            context.deleteDatabase(databaseName)
+            listOf("-wal", "-shm", "-journal").forEach { suffix ->
+                File(databaseFile.path + suffix).delete()
+            }
+        }
+    }
+
+    @Test
     fun migratesPlaintextRoomDatabaseWithAndroidKeystoreKeyAndReopensAfterCompletion() {
         System.loadLibrary("sqlcipher")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
