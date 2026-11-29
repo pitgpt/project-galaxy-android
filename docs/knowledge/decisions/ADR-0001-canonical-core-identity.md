@@ -49,18 +49,3 @@ Exact-head Backend CI #168 passed (325 passed, 2 skipped, 1 warning). Android CI
 Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified. A dedicated identity-profile UI consumer is not claimed.
 
 Acceptance still requires physical-device validation, user-Windows LM Studio and SDXL GPU tests. The PR remains OPEN / Draft.
-
-
-- immutable server-owned lila.primary snapshot with schema version and SHA-256 revision;
-- authenticated GET /v1/lila/identity and fail-closed Core context/provider paths;
-- one Core-authored provider-neutral prompt envelope for OpenAI-compatible and Ollama adapters;
-- Android remote snapshot repository over the existing authenticated transport;
-- strict agent_id / identity_revision validation for normal turns and completed idempotent replay.
-
-Exact-head Backend CI #161 passed (320 passed, 2 skipped, 1 warning). Android CI #1042 passed 7/7 jobs, including live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, plus same-conversation ComfyUI CPU image persistence and SQLCipher/WAL reopen.
-
-Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified. Android turn results carry identity revision, but per-message Room persistence and a dedicated identity-profile UI consumer are not yet claimed.
-
-Acceptance still requires physical-device validation and, when identity revision is stored per message, a migration/recovery regression for that metadata. The PR remains OPEN / Draft.
-
-
