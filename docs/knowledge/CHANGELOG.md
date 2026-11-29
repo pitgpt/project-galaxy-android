@@ -25,3 +25,13 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Backend CI #161 passed (320 passed, 2 skipped, 1 warning); Android CI #1042 passed 7/7 jobs, including API 33 live Android/Core E2E with Ollama, llama.cpp, explicit fallback, same-conversation ComfyUI CPU image persistence, SQLCipher/WAL reopen and APK build.
 - Recorded the 34m10s workflow duration and confirmed no job remained stuck; the long live E2E and final 55-second APK build completed successfully.
 - Explicitly retained the limitations: no physical Android, user-Windows LM Studio, SDXL GPU inference, per-message Room identity-revision persistence or Desktop executable verification.
+
+
+## 2026-11-29 — P0-B identity revision persistence and final exact-head CI
+
+- Refreshed PR #145 to HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c`, 20 ahead / 0 behind base #132.
+- Added Core SQLite durable identity revision (schema 7→8), server-owned canonical/legacy provenance and Android encrypted Room per-assistant-message identity revision (schema 6→7), including legacy NULL preservation and remote-history reconciliation.
+- Backend CI #168 passed: 325 passed, 2 skipped, 1 deprecation warning.
+- Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests, Live API 33 Android/Core E2E with Ollama and llama.cpp, explicit fallback, same-conversation ComfyUI CPU job, SQLCipher/WAL reopen and encrypted image readback.
+- The Live Android/Core E2E took 33m17s and the full Android workflow 34m55s, exceeding the 30-minute threshold but completing successfully; no job remains pending.
+- Updated P0-A/P0-B/P0-C/P1 acceptance state. Physical Android, Windows LM Studio, SDXL GPU and Desktop executable remain unverified; PRs are Draft and main is unchanged.
