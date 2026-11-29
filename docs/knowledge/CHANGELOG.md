@@ -84,3 +84,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Recomputed the next edge: #125 is 5 ahead / 7 behind and overlaps #121 in `backend/tests/test_lila_core_api.py`; #125 adds append-turn persistence assertions that must be preserved additively.
 - PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` completed Android CI #46275870423 **3/3 PASS** after a failed-unit-job-only retry for the known Robolectric artifact-fetch signature. This Knowledge Base refresh advances the docs branch and requires new exact-head CI.
 - All PRs remain OPEN / Draft; main, PR bases, secrets, permissions and user data were not changed.
+
+
+## 2026-11-29 20:07 MSK — durable history/memory forward synchronization
+
+- Forward-synchronized Draft PR #125 with current authenticated API PR #121 using two-parent merge commit `57e1fbe9f91d951e5763fbd9f75d683865bb9525`; live compare is 6 ahead / 0 behind.
+- Preserved the #121 JWT/rate-limit/security API tests and #125's append-turn persistence recorder/assertions in one additive test fixture; retained all encrypted SQLite store, memory contract and service regression files.
+- Exact-head Lila Core Backend CI #46287711285 passed: **79 passed**, one existing Starlette/AnyIO deprecation warning.
+- Recomputed the next edge: #126 is 38 ahead / 8 behind the new #125 base. It remains untouched until its own forward sync and exact-head CI.
+- Updated the existing Knowledge Base branch only; no main, PR base, secrets, permissions, deployment, release or user data changed.

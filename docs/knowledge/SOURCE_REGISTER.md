@@ -107,3 +107,12 @@ When adding a new subsystem:
 - Immediate child #125 is 5 ahead / 7 behind and has an additive overlap in `backend/tests/test_lila_core_api.py`; inspect and merge that test change deliberately before updating its branch.
 - PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed Android CI [#46275870423](https://github.com/pitgpt/project-galaxy-android/actions/runs/46275870423), 3/3 jobs, after retrying only the failed unit-test job. Debug APK artifact #15318347474 was uploaded. New docs HEAD requires new exact-head CI.
 - Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No PR merge, base change, force-push or target-environment verification is claimed.
+
+
+## Current exact-head evidence — durable history synchronization, 2026-11-29 20:07 MSK
+
+- PR #125 HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525`; base branch #121 HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`; live compare **6 ahead / 0 behind**.
+- Merge commit [57e1fbe](https://github.com/pitgpt/project-galaxy-android/commit/57e1fbe9f91d951e5763fbd9f75d683865bb9525) has parents [#121 HEAD](https://github.com/pitgpt/project-galaxy-android/commit/4456fc58f86781461f5e7a7b93763577a20a29d6) and prior #125 HEAD [465955c](https://github.com/pitgpt/project-galaxy-android/commit/465955cac881e83f7466bff4131b03c70976ef98). The tree uses the current #121 tree plus five existing #125 implementation/test paths and an additive API fixture retaining both PRs' assertions.
+- Backend CI [#46287711285](https://github.com/pitgpt/project-galaxy-android/actions/runs/46287711285): **PASS — 79 passed, 1 Starlette/AnyIO deprecation warning** on the exact new HEAD.
+- PR #125 remains OPEN / Draft; no merge into main, base change or target-environment verification.
+- Next edge: PR #126 HEAD `fbb99039733d81299fa91bdce0737dccbb8e3f13` is **38 ahead / 8 behind** the new #125 base and requires forward synchronization plus exact-head CI.

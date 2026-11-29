@@ -1,6 +1,6 @@
 # Features Status
 
-**Срез:** 2026-11-29 19:03 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-11-29 20:07 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Как читать таблицу
 
@@ -87,3 +87,12 @@ Never advance a feature status just because a branch contains source code. Disti
 - PR #125 is **5 ahead / 7 behind** new #121 and has one overlapping changed path, `backend/tests/test_lila_core_api.py`; its append-turn/persistence fixture additions require an additive merge. No #125 branch change is claimed.
 - PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed Android CI #46275870423 **3/3 jobs** after a failed-job-only retry; the Robolectric artifact-fetch signature was transient on that exact SHA. A new Knowledge Base commit requires new exact-head CI.
 - All work remains OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no physical-device, Windows-user or production verification is inferred.
+
+
+## Live branch synchronization — 2026-11-29 20:07 MSK
+
+- PR #125 durable history/memory: HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525`, 6 ahead / 0 behind current #121; exact-head Backend CI #46287711285 PASS (79 passed, 1 warning).
+- The synchronized tree preserves the #121 JWT-derived owner boundary, per-user rate limiter and sanitized API behavior, plus #125's atomic encrypted turn persistence and owner-scoped memory adapter. The API fixture retains both sides' regression coverage.
+- PR #126 is 38 ahead / 8 behind the new #125 HEAD. Its model-composition slice remains Draft and needs forward synchronization plus new exact-head CI.
+- P0-B is not integrated into main. #121 alone remains injection-only and returns 503 when no Core service is supplied. The separate #145 downstream stack has successful model/provider/image E2E in CI, but its ancestry has not yet received this latest #125 synchronization.
+- No Agentic Runtime Phase 1 code was started. Physical Android, user-Windows LM Studio/cloud and SDXL GPU acceptance remain external gates.

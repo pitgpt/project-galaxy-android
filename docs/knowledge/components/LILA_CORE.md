@@ -109,3 +109,13 @@ Normal chat turns, avatar events and ComfyUI image-generation jobs do not create
 - PR #121 is only the authenticated API boundary and per-user limiter. The production app composition root still does not inject a real persistent/model-powered Core service; the endpoint returns 503 when the service is absent. #125/#126 must close persistence and real-provider composition before P0-B can be accepted.
 - PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed exact-head Android CI #46275870423 (3/3) after a targeted unit-job retry. This appended Knowledge Base update is a new HEAD and is not yet CI-tested.
 - These remain Draft-branch implementation/test states only. Nothing is integrated into main or verified on a physical Android/Windows target.
+
+
+## Live branch state — 2026-11-29 20:07 MSK
+
+- Authenticated API PR #121: HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`, 7 ahead / 0 behind #119; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning).
+- Durable history/memory PR #125: synchronized HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525`, 6 ahead / 0 behind #121. Two-parent merge preserves #121 as first parent and old #125 as second; API tests were merged additively. Exact-head Backend CI #46287711285 PASS (79 passed, 1 warning).
+- #125's service now requires `ConversationHistoryWriter`; the store encrypts message/memory content with AES-GCM, uses owner/resource HMAC keys, WAL/FULL commits and atomic paired turn writes. Wrong key, ciphertext tampering, cross-owner access, concurrent appends and migration/index bounds have regression tests.
+- Immediate child PR #126 remains at `fbb99039733d81299fa91bdce0737dccbb8e3f13` and is 38 ahead / 8 behind the new #125 HEAD. It is the next dependency; its model-composition changes must be preserved during forward synchronization.
+- #121's API service remains optional injection by design. A production Core composition root is not proven by #121 or #125 alone; do not mark the authenticated endpoint ready solely from these slices.
+- These are OPEN / Draft branch and exact-head CI states. No main integration, production deployment, physical-device or user-Windows verification is claimed.
