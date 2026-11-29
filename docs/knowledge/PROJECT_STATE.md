@@ -299,3 +299,42 @@ No PR was merged or closed, no base was changed, and no main, secret, permission
 - PR #126 is now 38/8 against #125 and is the next forward-synchronization blocker. Its old CI is not evidence for a new synchronized HEAD.
 - PR #145 remains OPEN / Draft at `065d2cdb79686d30e201d7d26000cb622754b253`; its exact-head Backend CI #46254913849 and Android CI #46254913865 remain successful on that separate downstream stack. The newly synchronized #121/#125 history has not yet been propagated to #126–#145.
 - No main integration, physical-device verification, user-Windows LM Studio/cloud acceptance, or RTX 5060 Ti SDXL inference is claimed.
+
+
+## Live P0-B model-composition synchronization — 2026-11-29
+
+Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been merged.
+
+### PR #125 — durable history/memory parent
+
+- HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525`; base branch #121 HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`; compare **6 ahead / 0 behind**.
+- Exact-head Backend CI [#46287711285](https://github.com/pitgpt/project-galaxy-android/actions/runs/46287711285): **PASS — 79 passed, 1 existing Starlette/AnyIO deprecation warning**.
+
+### PR #126 — OpenAI-compatible composition synchronized
+
+- Previous HEAD: `fbb99039733d81299fa91bdce0737dccbb8e3f13`.
+- Current base #125 HEAD: `57e1fbe9f91d951e5763fbd9f75d683865bb9525`.
+- New HEAD / two-parent merge commit: `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`; parents are current #125 HEAD first and previous #126 HEAD second.
+- Live branch-ref compare: **39 ahead / 0 behind**. The parent delta from the old #126 base consists only of `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; both were added to the merge tree without replacing #126 backend code.
+- Exact-head Lila Core Backend CI [#46293330272](https://github.com/pitgpt/project-galaxy-android/actions/runs/46293330272): **PASS**. Docker Compose validation, backend image build, named-volume recreation smoke and full backend suite completed; pytest: **129 passed, 1 existing Starlette/AnyIO deprecation warning**. The ephemeral test-only storage key was masked in the workflow log.
+- PR #126 remains OPEN / Draft. This is branch synchronization plus CI evidence, not live provider acceptance, Android chat integration, physical-device verification, or deployment.
+
+### Next dependency and downstream state
+
+- PR #127 (Galaxy authenticated chat client) remains at HEAD `3507a8b35d8006febffd0e72bd81812633dd1ac0`, based on the superseded #126 HEAD. Compare against new #126: **27 ahead / 9 behind**. Its prior Android CI [#45564421154](https://github.com/pitgpt/project-galaxy-android/actions/runs/45564421154) validates only its current old HEAD, not a synchronized branch. It is the next P0-B vertical slice to reconcile.
+- PR #128 (model discovery) remains at HEAD `6fd29a767e77ad65d163bf6f89f2da5fa2b0b5f2`; compare against new #126: **3 ahead / 9 behind**. Its previous Backend CI [#44848844035](https://github.com/pitgpt/project-galaxy-android/actions/runs/44848844035) is historical for that old HEAD. It follows the chat-client slice.
+- PRs #129–#132 and #145 have not yet been propagated onto the new #126/#127 chain. Their earlier CI/E2E results must not be treated as validation of a future synchronized HEAD.
+
+### Remaining P0-B/P0-C gates
+
+- #126 now provides an HTTPX OpenAI Chat Completions-compatible adapter and FastAPI composition of encrypted SQLite history/memory with the authenticated turn API. The CI test suite verifies persistence across app recreation and a durable named Docker volume.
+- #126 does not perform a live request to a configured cloud/local model. Its generic default system prompt is not a substitute for the canonical `lila.primary` identity envelope implemented downstream in #145; that identity integration still needs propagation and exact-head E2E.
+- Idempotent requests are encrypted and replayable, but a reservation left pending after an ambiguous provider outcome/process crash has no automated stale-reservation reconciliation yet. It deliberately avoids an unsafe duplicate model call; recovery remains a bounded follow-up.
+- The SQLite deployment remains single-instance/local-volume. Key rotation and operational backup/restore procedures are not proven by this CI.
+- LM Studio live Windows validation, native Ollama/llama.cpp adapter validation on the synchronized chain, physical Android, cloud provider acceptance, RTX 5060 Ti SDXL inference and Desktop executable remain unverified.
+
+### Safety and integration status
+
+- PR #126 is Implemented + exact-head CI-tested in its OPEN / Draft branch; not integrated into main.
+- Main, PR bases, secrets, permissions and branch protection were not changed. No force-push, history rewrite, merge of a PR, deployment, release, or user-data operation occurred.
+- Agentic Runtime Phase 1 remains gated behind P0/P1 acceptance.

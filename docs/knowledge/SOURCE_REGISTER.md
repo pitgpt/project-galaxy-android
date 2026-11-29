@@ -116,3 +116,18 @@ When adding a new subsystem:
 - Backend CI [#46287711285](https://github.com/pitgpt/project-galaxy-android/actions/runs/46287711285): **PASS — 79 passed, 1 Starlette/AnyIO deprecation warning** on the exact new HEAD.
 - PR #125 remains OPEN / Draft; no merge into main, base change or target-environment verification.
 - Next edge: PR #126 HEAD `fbb99039733d81299fa91bdce0737dccbb8e3f13` is **38 ahead / 8 behind** the new #125 base and requires forward synchronization plus exact-head CI.
+
+
+## Current exact-head evidence — PR #126 model composition synchronization — 2026-11-29
+
+- PR #126: [OpenAI-compatible Core composition](https://github.com/pitgpt/project-galaxy-android/pull/126), branch `feature/lila-core-openai-compatible-composition`.
+- New HEAD / merge commit: `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`; current base #125 HEAD: `57e1fbe9f91d951e5763fbd9f75d683865bb9525`; branch compare: **39 ahead / 0 behind**.
+- Merge parents: current #125 HEAD first, prior #126 HEAD `fbb99039733d81299fa91bdce0737dccbb8e3f13` second. Parent-side delta was limited to `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; no #126 backend source path was replaced.
+- Changed implementation/test paths retained: `.github/workflows/lila-core-backend-ci.yml`, backend config/Docker Compose, `lila_core/adapters.py`, `contracts.py`, `memory.py`, `openai_compatible.py`, `service.py`, `sqlite_store.py`, `main.py`, and the corresponding API/composition/provider/service/store/deployment tests.
+- Exact-head Backend CI [#46293330272](https://github.com/pitgpt/project-galaxy-android/actions/runs/46293330272): **PASS — 129 passed, 1 existing Starlette/AnyIO deprecation warning**. Compose validation, image build and named-volume recreation smoke also passed.
+- Status: Implemented + exact-head CI-tested in OPEN / Draft; not main-integrated, not live-provider/device/production verified.
+
+### Next downstream sources
+
+- PR #127 [Galaxy authenticated chat client](https://github.com/pitgpt/project-galaxy-android/pull/127): current HEAD `3507a8b35d8006febffd0e72bd81812633dd1ac0`, 27 ahead / 9 behind new #126; prior run #45564421154 is for the old HEAD only.
+- PR #128 [OpenAI-compatible model discovery](https://github.com/pitgpt/project-galaxy-android/pull/128): current HEAD `6fd29a767e77ad65d163bf6f89f2da5fa2b0b5f2`, 3 ahead / 9 behind new #126; prior run #44848844035 is for the old HEAD only.

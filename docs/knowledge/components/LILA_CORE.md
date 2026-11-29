@@ -119,3 +119,23 @@ Normal chat turns, avatar events and ComfyUI image-generation jobs do not create
 - Immediate child PR #126 remains at `fbb99039733d81299fa91bdce0737dccbb8e3f13` and is 38 ahead / 8 behind the new #125 HEAD. It is the next dependency; its model-composition changes must be preserved during forward synchronization.
 - #121's API service remains optional injection by design. A production Core composition root is not proven by #121 or #125 alone; do not mark the authenticated endpoint ready solely from these slices.
 - These are OPEN / Draft branch and exact-head CI states. No main integration, production deployment, physical-device or user-Windows verification is claimed.
+
+
+## Live P0-B composition update — 2026-11-29
+
+### OpenAI-compatible composition (Draft PR #126)
+
+- Previous HEAD `fbb99039733d81299fa91bdce0737dccbb8e3f13` was forward-synchronized with current durable-history PR #125 HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525` using merge commit `f5e9e2a5981308d708ca1b94d0da45a5a4c29109` (base first parent, prior #126 HEAD second parent).
+- Current #126 branch compare is 39 ahead / 0 behind its live #125 base. Only the two parent-side architecture/research documentation files were absent from the old #126 tree; the backend composition and test paths were preserved.
+- Exact-head Backend CI [#46293330272](https://github.com/pitgpt/project-galaxy-android/actions/runs/46293330272) passed: **129 passed, 1 existing Starlette/AnyIO warning**. It validates Compose configuration, backend image build, named-volume persistence across container recreation and the full backend regression suite.
+- The adapter uses HTTPX and the OpenAI Chat Completions-compatible request/response shape. FastAPI lifespan composes the Core context assembler, encrypted SQLite store and configured provider. The Docker backend runs as non-root with a private named local volume. Credentials are runtime-injected and masked in CI; no provider/storage key is committed.
+- SQLite idempotency stores an encrypted replayable response and prevents duplicate provider execution. A pending reservation after an ambiguous provider outcome or process crash is intentionally not auto-replayed; stale-reservation reconciliation remains open.
+- No live cloud/local model request, Android chat E2E, physical device, production deployment or horizontal multi-instance SQLite acceptance is claimed for this HEAD.
+
+### Identity and client reconciliation still required
+
+- The generic default prompt in #126 is not the canonical identity contract. PR #145 carries the server-owned `lila.primary` snapshot, digest validation, provider-neutral identity envelope, provenance and Android projection on a separate downstream stack. Its earlier E2E results must be rerun after the relevant ancestry is synchronized.
+- Android authenticated chat consumer is in PR #127. Current #127 HEAD `3507a8b35d8006febffd0e72bd81812633dd1ac0` is 27 ahead / 9 behind the new #126 HEAD; its prior exact-head Android run does not validate a synchronized branch.
+- Provider discovery/registry and Android provider settings are in #128–#130 and also require forward synchronization before exact-head validation.
+
+Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integrated into main and not target-environment verified.

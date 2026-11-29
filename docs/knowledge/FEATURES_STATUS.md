@@ -96,3 +96,29 @@ Never advance a feature status just because a branch contains source code. Disti
 - PR #126 is 38 ahead / 8 behind the new #125 HEAD. Its model-composition slice remains Draft and needs forward synchronization plus new exact-head CI.
 - P0-B is not integrated into main. #121 alone remains injection-only and returns 503 when no Core service is supplied. The separate #145 downstream stack has successful model/provider/image E2E in CI, but its ancestry has not yet received this latest #125 synchronization.
 - No Agentic Runtime Phase 1 code was started. Physical Android, user-Windows LM Studio/cloud and SDXL GPU acceptance remain external gates.
+
+
+## Live status refresh — 2026-11-29 — OpenAI-compatible Core composition
+
+### P0-B — authenticated model-powered Core chat
+
+- PR #125 HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525` is synchronized with #121 (6 ahead / 0 behind); exact-head Backend CI #46287711285 passed (79 passed, 1 warning).
+- PR #126 has been forward-synchronized onto that current #125 base at HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109` (39 ahead / 0 behind). Exact-head Backend CI #46293330272 passed: **129 passed, 1 warning**, including Compose validation, backend image build and persistent named-volume recreation.
+- #126 implements the HTTPX OpenAI-compatible adapter, authenticated FastAPI composition, encrypted SQLite history/memory, idempotent response replay, provider/model metadata and fail-closed configuration. It is Implemented + Tested in Draft only.
+- P0-B is still **not accepted**: no live configured provider request was performed on the synchronized #126 HEAD, Galaxy Android chat remains in child PR #127, and the canonical `lila.primary` identity envelope from #145 has not yet been propagated through this chain. Pending idempotency reservations after ambiguous provider/process failure still require recovery/reconciliation design.
+
+### P0-C — provider catalog and local runtimes
+
+- #128 discovery, #129 encrypted provider registry and #130 Android provider/settings remain separate Draft slices based on the older #126 head. They have not been synchronized to `f5e9e2a`.
+- Do not claim LM Studio/Ollama/llama.cpp live acceptance on the newly synchronized chain until the adapter/runtime E2E is rerun on its exact HEAD.
+
+### P1 — ComfyUI same-conversation generation
+
+- #132 remains a separate downstream Draft branch. Existing ComfyUI CPU lifecycle evidence is not SDXL/GPU inference and does not validate the new #126 ancestry.
+- Real RTX 5060 Ti SDXL inference and Windows user-machine validation remain open.
+
+### Integration / target verification
+
+- Nothing from #125/#126 has been merged into main. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+- No physical Android, user-Windows LM Studio, production deployment, or Desktop executable verification is claimed.
+- Agentic Runtime Phase 1 remains blocked by the remaining P0-B/P0-C/P1 acceptance gates.

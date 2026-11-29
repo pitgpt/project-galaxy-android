@@ -93,3 +93,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Exact-head Lila Core Backend CI #46287711285 passed: **79 passed**, one existing Starlette/AnyIO deprecation warning.
 - Recomputed the next edge: #126 is 38 ahead / 8 behind the new #125 base. It remains untouched until its own forward sync and exact-head CI.
 - Updated the existing Knowledge Base branch only; no main, PR base, secrets, permissions, deployment, release or user data changed.
+
+
+## 2026-11-29 — OpenAI-compatible Core composition forward synchronization
+
+- Forward-synchronized Draft PR #126 onto current durable-history PR #125 HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525` using normal two-parent merge commit `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`.
+- Verified that the parent-side delta from the previous #126 base was limited to two non-overlapping documentation files; retained all #126 backend composition, adapter, storage, deployment and regression-test paths.
+- Exact-head Lila Core Backend CI #46293330272 passed on the new #126 HEAD: **129 passed**, one existing Starlette/AnyIO deprecation warning; Docker Compose validation, backend image build and named-volume recreation smoke passed.
+- Recorded remaining product gates: no live provider request on this HEAD, Android chat client #127 not yet synchronized, canonical identity #145 not yet propagated, pending ambiguous idempotency reservation recovery remains open, and no physical Android/Windows/SDXL/Desktop acceptance.
+- Refreshed P0-B/P0-C/P1 status and source register. All product changes remain in OPEN / Draft branches; main remains unchanged.
