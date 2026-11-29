@@ -44,3 +44,14 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Recorded that #124 is an older, partially superseded SQLCipher migration-test branch; no branch synchronization or PR retargeting was performed.
 - Verified terminal exact-head success for the reviewed P0/Core/SQLCipher dependency heads and updated PR #146's description with the current evidence.
 - PR #146 remains Draft; no product code, main, user data or repository settings changed.
+
+
+## 2026-11-29 — P0-B canonical identity screen and exact-head CI
+
+- Extended existing Draft PR #145 with a read-only GalaxyHome entry to the canonical `lila.primary` identity screen. The screen uses the existing authenticated repository, displays the Core-owned snapshot/revision and communication/safety fields, and never falls back to local CharacterProfile data.
+- Added Compose instrumentation coverage for successful rendering and fail-closed error handling, diagnostic redaction and retry. The previous compile failure in this test was corrected by replacing an unavailable Compose absence matcher with semantics-tree assertions.
+- Current PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265`, 22 ahead / 0 behind PR #132.
+- Backend CI #170 passed (325 passed, 2 skipped, 1 deprecation warning). Android CI #1060 passed 7/7 jobs, including instrumentation, Windows script self-tests, ComfyUI CPU lifecycle, live Ollama + llama.cpp + ComfyUI Android/Core E2E and APK build.
+- The Android workflow took approximately 34m22s and the live Android/Core job approximately 32m25s, exceeding the 30-minute threshold but completing successfully; no workflow remains pending or stuck.
+- GitHub reported debug APK artifact #15301435032 (40,294,401 bytes; digest `sha256:f30b7df5695e5323a66a0eb922fdbd7886cd28fc369b8ae45b41cdc3d85f77b8`). The artifact was not downloaded or independently re-hashed.
+- The new UI is Implemented + exact-head CI-tested in Draft PR #145, not merged and not physically verified. Physical Android, user-Windows LM Studio, RTX 5060 Ti SDXL and Desktop executable acceptance remain open.

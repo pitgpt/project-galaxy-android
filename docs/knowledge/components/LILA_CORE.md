@@ -57,13 +57,13 @@ Canonical identity is owned only by Lila Core:
 
 The snapshot is global. Owner-specific memories, project context, user goals and preferences stay in per-owner storage derived from validated JWT. Identity is digest-validated before owner history/memory is read; failure is explicit and fail-closed.
 
-Draft PR #145 HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
+Draft PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
 
 The Core durable history stores identity revision in SQLite schema 7→8. Android persists each assistant message's revision in encrypted Room history (schema 6→7); additive migration preserves older rows as NULL. Legacy remote rows retain locally stored revisions instead of erasing them.
 
-Exact-head Backend CI #168 passed (325 passed, 2 skipped, 1 warning). Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
+Exact-head Backend CI #170 passed (325 passed, 2 skipped, 1 warning). Android CI #1060 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
 
-The Android repository is exposed through GalaxyApplication. No dedicated identity-profile UI consumer or physical-device verification is claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
+The Android repository is exposed through GalaxyApplication. GalaxyHome now offers a read-only identity-profile screen backed by that repository; failed reads are visible/retryable and never substitute a local profile. Two Compose tests cover rendering and fail-closed error/redaction/retry. Physical-device verification is not claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
 
 ## Model/provider routing
 

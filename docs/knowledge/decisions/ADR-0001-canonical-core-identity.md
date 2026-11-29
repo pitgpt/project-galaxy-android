@@ -35,7 +35,7 @@ Clients may cache a verified snapshot for display/offline rendering, but must no
 
 ## Implementation and verification state
 
-Draft PR #145 implements the accepted decision at HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c`:
+Draft PR #145 implements the accepted decision at HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265`:
 - immutable server-owned lila.primary snapshot with schema version and SHA-256 revision;
 - authenticated GET /v1/lila/identity and fail-closed Core context/provider paths;
 - one Core-authored provider-neutral prompt envelope for OpenAI-compatible and Ollama adapters;
@@ -44,8 +44,8 @@ Draft PR #145 implements the accepted decision at HEAD `941ca2d42ada829a3fe54d28
 - Android remote snapshot repository and strict agent_id / identity_revision validation;
 - encrypted Room per-assistant-message identity revision (schema 6→7), additive legacy NULL migration and remote-history reconciliation.
 
-Exact-head Backend CI #168 passed (325 passed, 2 skipped, 1 warning). Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests and live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, remote history, Room persistence, independent SQLCipher/WAL reopen and same-conversation ComfyUI CPU image persistence.
+Exact-head Backend CI #170 passed (325 passed, 2 skipped, 1 warning). Android CI #1060 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, remote history, Room persistence, independent SQLCipher/WAL reopen and same-conversation ComfyUI CPU image persistence.
 
-Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified. A dedicated identity-profile UI consumer is not claimed.
+GalaxyHome now exposes a read-only identity-profile consumer backed by the authenticated Core repository; two Compose tests cover rendering and fail-closed error/redaction/retry. Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified.
 
 Acceptance still requires physical-device validation, user-Windows LM Studio and SDXL GPU tests. The PR remains OPEN / Draft.

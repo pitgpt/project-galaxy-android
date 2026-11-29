@@ -68,19 +68,21 @@ Credential minting и session lease принадлежат backend, не Android
 
 Добавляет image-generation UI в текущую беседу, Core image client, Room/SQLCipher request/job storage, encrypted media integration и instrumentation coverage. Exact-head Android CI run #1028 завершился 7/7 PASS, включая instrumentation, production-authenticated ComfyUI CPU lifecycle и build. Это не физическое устройство и не SDXL inference.
 
-### PR #145 — canonical identity projection
+### PR #145 — canonical identity projection and read-only identity screen
 
-PR #145 HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c` adds:
+PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` adds:
 - LilaIdentitySnapshot and the read-only LilaIdentityRepository contract;
 - HttpLilaIdentityRepository using the existing authenticated HttpLilaProviderCatalog transport, with no second HTTP client, bundled persona fallback or local identity authority;
 - strict validation of snapshot schema, exact field set, lila.primary ID, supported schema version, bounded values and canonical SHA-256 revision;
 - agentId and identityRevision in LilaTurnResult, required on normal responses and completed idempotent replay;
 - encrypted Room persistence of each assistant message's identity revision (Room schema 6→7), preserving legacy rows as NULL;
-- remote-history reconciliation that retains a locally stored revision when a legacy remote row has no revision.
+- remote-history reconciliation that retains a locally stored revision when a legacy remote row has no revision;
+- a read-only `LilaIdentityScreen` reachable from GalaxyHome, displaying Core-owned identity, principles, safety boundaries and revision; errors are visible/retryable and never fall back to local CharacterProfile;
+- wording that separates local character/avatar presentation metadata from canonical identity and model instructions.
 
-Exact-head Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests and the live API 33 Android/Core E2E. The live E2E fetched the canonical snapshot, sent real authenticated turns through Ollama and llama.cpp, exercised explicit fallback, and asserted the same revision across remote history, Room persistence and independent SQLCipher reopen. The same conversation completed a ComfyUI CPU image job and verified encrypted image readback.
+Two Compose instrumentation tests cover successful snapshot rendering and fail-closed error handling, diagnostic redaction and retry. Backend CI #170 passed (325 passed, 2 skipped, 1 warning); exact-head Android CI #1060 passed 7/7 jobs, including the instrumentation job and live API 33 Android/Core E2E. The live E2E fetched the canonical snapshot, sent real authenticated turns through Ollama and llama.cpp, exercised explicit fallback, and asserted the same revision across remote history, Room persistence and independent SQLCipher reopen. The same conversation completed a ComfyUI CPU image job and verified encrypted image readback.
 
-This is Draft-stack emulator CI, not a physical Android device. No dedicated identity-profile UI consumer, live LM Studio on the user's Windows machine, SDXL GPU inference or Desktop executable is claimed. PR #145 remains Draft and is not in main.
+This is Draft-stack emulator CI, not a physical Android device. The UI consumer is implemented in Draft, but no physical-device verification, live LM Studio on the user's Windows machine, SDXL GPU inference or Desktop executable is claimed. PR #145 remains Draft and is not in main.
 
 
 ## Обязательные правила
