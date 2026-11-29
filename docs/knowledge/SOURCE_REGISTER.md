@@ -53,7 +53,7 @@
 | [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | EncryptedDatabaseKeyStore, GalaxyDatabaseFactory, SQLCipher helper, encrypted media, provider UI and Core clients | HEAD 31efded…; Android CI run 715 success |
 | [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD 74f0b4ba…; Android CI run 1028; 7/7 jobs PASS, including production ComfyUI CPU smoke and Live Android/Core companion E2E |
 | [#143 Agentic Runtime](https://github.com/pitgpt/project-galaxy-android/pull/143) | docs/architecture/LILA_AGENTIC_RUNTIME.md; dated design review and implementation plan | HEAD 6695505d…; Android CI run 1025 success; docs/design only |
-| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | backend/galaxy_backend/lila_core/identity.py, context.py, main.py; Android LilaIdentitySnapshot, HttpLilaIdentityRepository, HttpLilaTurnProvider and live instrumentation | HEAD c3114fe…; Backend CI #161 PASS; Android CI #1042 7/7 PASS, incl. live Android/Core E2E |
+| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core identity/provenance, SQLite history revision, Android Room per-message revision migration and live instrumentation | HEAD 941ca2d…; Backend CI #168 PASS (325 passed); Android CI #1050 7/7 PASS, incl. live Android/Core E2E |
 
 Full SHA values and current blocker detail are maintained in PROJECT_STATE.md. If a PR head moves, refresh this register and the project snapshot.
 
@@ -65,13 +65,14 @@ Full SHA values and current blocker detail are maintained in PROJECT_STATE.md. I
 
 ## Current exact-head evidence — PR #145
 
-- Current HEAD: c3114feadd7884911fca5cb8c794fb63e5255d04; base #132 HEAD 74f0b4ba3e1aa2eef8027dc6803f44948100e0ac; 11 ahead / 0 behind.
-- Backend CI #161 / run 46184777304: PASS — 320 passed, 2 skipped, 1 Starlette/AnyIO deprecation warning.
-- Android CI #1042 / run 46184777288: 7/7 jobs PASS — backend tests, unit tests, instrumentation, Windows PowerShell 5.1/7 self-tests, production ComfyUI CPU lifecycle, Live Android/Core E2E and APK build.
-- Live API 33 E2E: authenticated Core identity snapshot; Ollama native inference; llama.cpp OpenAI-compatible inference; same identity revision across provider switching; explicit fallback with durable disclosure and idempotent replay; same-conversation ComfyUI CPU image job; SQLCipher/WAL integrity and encrypted media readback after independent database reopen.
-- ComfyUI workflow is deterministic EmptyImage → SaveImage at 64×64. It does not prove SDXL or GPU inference.
-- APK artifact #15280520748: 40,277,635 bytes, archive SHA-256 4353ca5f2da84f6845803ecf3820546a7a45173ee36ff037fe3ae5c188690375, expires 2026-12-12 20:42:13 UTC.
-- CI duration was 34m10s, over the 30-minute threshold by 4m10s. The long live E2E completed successfully; the final APK build took 55 seconds and passed. No job remains pending.
+- Current HEAD: `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c`; base #132 HEAD `74f0b4ba3e1aa2eef8027dc6803f44948100e0ac`; exact compare: **20 ahead / 0 behind**.
+- Backend CI #168 / run [46213665973](https://github.com/pitgpt/project-galaxy-android/actions/runs/46213665973): PASS — 325 passed, 2 skipped, 1 Starlette/AnyIO deprecation warning.
+- Android CI #1050 / run [46213665978](https://github.com/pitgpt/project-galaxy-android/actions/runs/46213665978): 7/7 jobs PASS — backend tests, Android unit tests, 66 instrumentation tests, Windows PowerShell 5.1/7 self-tests, production ComfyUI CPU lifecycle, Live Android/Core E2E and APK build.
+- Live API 33 E2E: authenticated Core identity snapshot; Ollama native inference; llama.cpp OpenAI-compatible inference; same identity revision across provider switching and explicit fallback; durable fallback disclosure/idempotent replay; same-conversation ComfyUI CPU image job; per-message Room identity revision; SQLCipher/WAL integrity and encrypted media readback after independent database reopen.
+- Image regression tests in Backend CI cover queued-only cancellation, ambiguous post-send non-retry, duplicate idempotency, service-restart recovery and encrypted result history.
+- ComfyUI live workflow is deterministic EmptyImage → SaveImage at 64×64. It does not prove SDXL or GPU inference. Galaxy settings includes a validated `lila.sdxl.v1` workflow builder; the Windows script can require an exact checkpoint name.
+- Android CI duration: 34m55s; Live Android/Core E2E job: 33m17s, exceeding the 30-minute threshold. The job completed successfully, final APK build passed and no job remains pending or stuck.
+- APK artifact [#15292290228](https://github.com/pitgpt/project-galaxy-android/actions/runs/46213665978/artifacts/15292290228): 40,277,163 bytes; archive SHA-256 `08dc2f4c2850e45b52915a2a1e1f226b73189c107a8ef11186607e705887a149`; expires 2026-12-13 02:34:14 UTC.
 
 This evidence applies to the Draft branch only. It does not claim merge into main, physical Android verification, live LM Studio on the user's Windows machine, SDXL GPU inference or a Desktop executable.
 
