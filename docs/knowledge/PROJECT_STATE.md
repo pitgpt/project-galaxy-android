@@ -1,10 +1,10 @@
 # Project State
 
-**Дата снимка:** 2026-11-29 23:00 MSK  
+**Дата снимка:** 2026-11-30 00:04 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-11-29 23:00 MSK.
+**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-11-30 00:04 MSK.
 
 ## Резюме
 
@@ -59,11 +59,11 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 | [#126](https://github.com/pitgpt/project-galaxy-android/pull/126) | OpenAI-compatible model-powered Core composition with encrypted history | f5e9e2a5981308d708ca1b94d0da45a5a4c29109 | Exact-head Backend CI #46293330272 PASS (129 passed, 1 warning) |
 | [#127](https://github.com/pitgpt/project-galaxy-android/pull/127) | Authenticated Android chat client for Lila Core | da66e03a471a7f9a57c5fb151c01bffd58c32a4f | Exact-head Android CI #46298135533 + #46298140866 PASS (3/3 each); backend 129 passed, Android unit tests + APK passed |
 | [#128](https://github.com/pitgpt/project-galaxy-android/pull/128) | Authenticated OpenAI-compatible model discovery probe | f96f9704c317c4d6bc7758b35391d6076f424a63 | Exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); MockTransport only |
-| [#129](https://github.com/pitgpt/project-galaxy-android/pull/129) | Lila Core encrypted provider registry and model routing | 0cc2276b80eb1b51589b6c1b3340db938b0b778f | Prior exact-head CI #45087112853 PASS on this SHA; now 57 ahead / 10 behind updated #128, sync + new CI pending |
-| [#130](https://github.com/pitgpt/project-galaxy-android/pull/130) | Android provider/model settings, Core chat wiring and encrypted local storage stack | 29f4c9ebe94a0cddc8523f65ac454252b8109416 | Exact-head Android CI #46245391089 PASS (5/5); downstream validation must be repeated after #129 sync |
-| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc | Exact-head Android CI #46250020532 PASS (7/7); downstream validation must be repeated after #129/#130 propagation |
+| [#129](https://github.com/pitgpt/project-galaxy-android/pull/129) | Lila Core encrypted provider registry and model routing | 080eddbe7cdb1973a002bbc52bdb4785ef1f3541 | Exact-head Backend CI #46309976608 PASS (226 passed, 1 warning); 58 ahead / 0 behind current #128 |
+| [#130](https://github.com/pitgpt/project-galaxy-android/pull/130) | Android provider/model settings, Core chat wiring and encrypted local storage stack | 29f4c9ebe94a0cddc8523f65ac454252b8109416 | Prior exact-head Android CI #46245391089 PASS (5/5) on old parent; 79 ahead / 11 behind new #129, sync + exact-head CI pending |
+| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc | Prior exact-head Android CI #46250020532 PASS (7/7) on old ancestry; 163 ahead / 0 behind current #130; revalidate after propagation |
 | [#143](https://github.com/pitgpt/project-galaxy-android/pull/143) | Agentic Runtime architecture and staged implementation plan | 6695505db3349a719150085fc140976188a15e84 | Android CI #1025 success; documentation/design only |
-| [#145](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core-owned versioned identity snapshot, Room identity revision and read-only Galaxy identity screen | 065d2cdb79686d30e201d7d26000cb622754b253 | Backend CI #46254913849 PASS; Android CI #46254913865 PASS (7/7) on its current #132 ancestry; rerun after upstream propagation |
+| [#145](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core-owned versioned identity snapshot, Room identity revision and read-only Galaxy identity screen | 065d2cdb79686d30e201d7d26000cb622754b253 | Prior Backend/Android CI #46254913849 / #46254913865 PASS on old #132 ancestry; 23 ahead / 0 behind current #132; rerun after propagation |
 
 ### Current blockers and caveats
 
@@ -360,3 +360,22 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 - Next safe vertical slice: inspect PR #129 changed paths and overlap with the new #128 tree, then forward-sync #129 with a normal two-parent merge and require exact-head Backend CI. Only after that, propagate #130 → #132 → #145 in order.
 - Canonical identity and ComfyUI E2E in #145 are implemented and exact-head CI-tested on the previous downstream ancestry; they are not yet revalidated on the refreshed #126/#128 ancestry.
 - No physical Android, user-Windows LM Studio, live cloud provider, SDXL GPU inference, Desktop executable, production deployment or main integration is claimed.
+
+
+## Live branch synchronization — 2026-11-30 00:04 MSK
+
+### Exact-head CI and current refs
+
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+- PR #126 HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`: exact-head Backend CI #46293330272 PASS (129 passed, 1 warning).
+- PR #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f`: 28 ahead / 0 behind #126; push and PR Android CI #46298135533 / #46298140866 PASS (3/3 each).
+- PR #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`: 4 ahead / 0 behind #126; exact-head Backend CI #46303867073 PASS (145 passed, 1 warning). Discovery remains a bounded non-generative `/models` probe; runtime contract tests use MockTransport.
+- PR #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`: normal two-parent forward merge, current #128 HEAD first and previous #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` second; **58 ahead / 0 behind** #128. The 10-commit parent-side delta contained only `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; no #129 implementation path overlapped. Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS: **226 passed, 1 existing Starlette/AnyIO deprecation warning**, plus Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke.
+- PR #130 remains at `29f4c9ebe94a0cddc8523f65ac454252b8109416`: **79 ahead / 11 behind** new #129 (merge base old #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f`). Its earlier Android CI #46245391089 is valid for that old HEAD only; forward synchronization and new exact-head Android CI are pending.
+- PR #132 remains 163 ahead / 0 behind its current #130 parent; PR #145 remains 23 ahead / 0 behind its current #132 parent. Both are still stale relative to the new #129 ancestry and need sequential propagation plus exact-head CI before old downstream E2E can be relied on for the refreshed stack.
+- PR #146 HEAD `dfa38d99f14b5713981f46e515e469c3f5d3b56a` remains 32 ahead / 0 behind main. The previously pending exact-head Android CI #46304311064 is now terminal PASS (3/3): backend 22 passed / 1 warning, Android unit tests passed, Debug APK build/upload passed.
+- PR #143 remains 5 ahead / 0 behind main and contains approved Agentic Runtime architecture/plan only.
+
+### Current blocker and boundary
+
+The next P0-C/P0-A vertical slice is PR #130 forward synchronization onto #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`. Preserve its SQLCipher migration/recovery, Keystore fail-closed, WAL, backup exclusions, encrypted media and instrumentation coverage; then require exact-head Android CI. #132 and #145 follow sequentially. All changes remain OPEN / Draft; nothing is integrated into main. No physical Android, user-Windows LM Studio/cloud provider or RTX 5060 Ti SDXL target verification is claimed. No merge, base change, force-push, deployment, release, secret/permission change or user-data operation occurred. Agentic Runtime Phase 1 remains gated behind P0/P1 acceptance.
