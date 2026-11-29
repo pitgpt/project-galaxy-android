@@ -136,7 +136,7 @@ Normal chat turns, avatar events and ComfyUI image-generation jobs do not create
 
 - The generic default prompt in #126 is not the canonical identity contract. PR #145 carries the server-owned `lila.primary` snapshot, digest validation, provider-neutral identity envelope, provenance and Android projection on a separate downstream stack. Its earlier E2E results must be rerun after the relevant ancestry is synchronized.
 - Android authenticated chat consumer is in PR #127. Current #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f` is 28 ahead / 0 behind live #126 HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`; exact-head push and PR Android CI runs #46298135533 and #46298140866 both passed 3/3 jobs.
-- Provider discovery PR #128 is now HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4 ahead / 0 behind live #126, with exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); tests are protocol mocks only. PR #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` is 57 ahead / 10 behind updated #128 and is the next synchronization blocker. #130–#132–#145 remain aligned with immediate parents but inherit the old #128 ancestry.
+- Provider discovery PR #128 is now HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4 ahead / 0 behind live #126, with exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); tests are protocol mocks only. PR #129 is now synchronized at HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`, 58 ahead / 0 behind current #128; exact-head Backend CI #46309976608 passed (226 passed, 1 warning). PR #130 is the next blocker at 79 ahead / 11 behind the new #129 head. #130–#132–#145 remain aligned with immediate parents but inherit the old #128 ancestry.
 
 Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integrated into main and not target-environment verified.
 
@@ -149,3 +149,15 @@ Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integra
 - #129 is 57/10 diverged from updated #128; do not treat its old run as validation against the new parent. Inspect its overlapping registry/egress paths before forward synchronization.
 - #130 → #132 → #145 remain 79/0, 163/0 and 23/0 over their immediate parents respectively, with prior exact-head CI PASS. Their full identity/provider/image E2E must be rerun after the refreshed root is propagated.
 - All implementation remains in OPEN / Draft branches; nothing is integrated into main. No physical-device or user-Windows verification is claimed.
+
+
+## Live P0-C provider registry synchronization — 2026-11-30 00:04 MSK
+
+- PR #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` is a normal two-parent merge: current #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63` first, previous #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` second. Live compare: **58 ahead / 0 behind** #128. The parent delta was limited to two non-overlapping architecture/research documents; provider registry implementation and tests were retained.
+- Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) passed **226 tests**, one existing Starlette/AnyIO deprecation warning, Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke.
+- The owner-managed catalog stores provider endpoint/model/credential payloads under AES-GCM with owner/resource-bound HMAC indexes. Per-conversation selection is encrypted and owner-scoped. The resolver requires an explicit selection when an owner has managed providers; deleted/disabled selections fail closed and are never silently replaced.
+- Outbound provider traffic uses a custom DNS-pinned transport: cloud DNS answers must all be globally routable; local providers are limited to loopback or the explicit `host.docker.internal` gateway and operator-allowed ports; proxy environment and redirects are disabled. The connection-test route is non-generative; the separate chat-test route is explicit, rate-limited and distinguishes safe pre-send connect failures from ambiguous post-send outcomes.
+- Regression coverage includes owner isolation, restart persistence, ciphertext tampering, endpoint validation, mixed public/private DNS rejection, redirect/port controls, provider selection, idempotent replay, no-silent-fallback behavior and local loopback socket execution. This is Draft CI evidence, not live LM Studio/cloud endpoint acceptance.
+- PR #130 is now **79 ahead / 11 behind** #129 (merge base old #129 HEAD); synchronize it next while preserving SQLCipher/Keystore/encrypted-media tests. #132 (163/0 over #130) and #145 (23/0 over #132) remain aligned only with their immediate parents and require sequential propagation plus new exact-head CI.
+
+Status: PR #129 Implemented + exact-head Backend CI-tested in OPEN / Draft; not integrated into main and not target-runtime verified.
