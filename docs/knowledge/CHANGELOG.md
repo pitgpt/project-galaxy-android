@@ -120,3 +120,11 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) passed: **226 passed, 1 existing Starlette/AnyIO deprecation warning**. Docker Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke passed.
 - Updated current branch evidence and blocker state: #130 is now 79 ahead / 11 behind #129 and requires the next forward synchronization; #132 and #145 must be propagated and revalidated afterwards. No live LM Studio/cloud or physical-device acceptance is claimed.
 - Updated the Knowledge Base snapshot on its existing Draft branch. Main remains unchanged; no PR was merged/closed, no base was changed, and no force-push, deployment, release, secret/permission change or user-data operation occurred.
+
+
+## 2026-11-30 00:09 MSK — Knowledge Base exact-head verification
+
+- Refreshed the current snapshot metadata after the P0-C provider-registry update. Existing Knowledge Base PR #146 is at HEAD `3bfa1365aaf27e073005c58838aec86a357f909b`, **37 ahead / 0 behind** unchanged main.
+- Exact-head Android CI [#46310244082](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082) passed **3/3 jobs**: backend 22 passed / 1 warning, Android unit tests passed, Debug APK assembled and uploaded.
+- APK artifact [#15329836932](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082/artifacts/15329836932), 35,629,018 bytes; GitHub archive digest `sha256:c5d06de153bfe958d8ab5b9c5599d0ee84a265ec960882c3ba78478e91777344`. This is a build artifact, not a physical-device test.
+- PR #146 remains OPEN / Draft. Main was not modified and no PR was merged or closed.

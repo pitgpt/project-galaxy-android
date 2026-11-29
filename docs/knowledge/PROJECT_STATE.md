@@ -1,10 +1,10 @@
 # Project State
 
-**Дата снимка:** 2026-11-30 00:04 MSK  
+**Дата снимка:** 2026-11-30 00:09 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-11-30 00:04 MSK.
+**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-11-30 00:09 MSK.
 
 ## Резюме
 
@@ -362,7 +362,7 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 - No physical Android, user-Windows LM Studio, live cloud provider, SDXL GPU inference, Desktop executable, production deployment or main integration is claimed.
 
 
-## Live branch synchronization — 2026-11-30 00:04 MSK
+## Live branch synchronization — 2026-11-30 00:09 MSK
 
 ### Exact-head CI and current refs
 
@@ -373,7 +373,7 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 - PR #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`: normal two-parent forward merge, current #128 HEAD first and previous #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` second; **58 ahead / 0 behind** #128. The 10-commit parent-side delta contained only `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; no #129 implementation path overlapped. Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS: **226 passed, 1 existing Starlette/AnyIO deprecation warning**, plus Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke.
 - PR #130 remains at `29f4c9ebe94a0cddc8523f65ac454252b8109416`: **79 ahead / 11 behind** new #129 (merge base old #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f`). Its earlier Android CI #46245391089 is valid for that old HEAD only; forward synchronization and new exact-head Android CI are pending.
 - PR #132 remains 163 ahead / 0 behind its current #130 parent; PR #145 remains 23 ahead / 0 behind its current #132 parent. Both are still stale relative to the new #129 ancestry and need sequential propagation plus exact-head CI before old downstream E2E can be relied on for the refreshed stack.
-- PR #146 HEAD `dfa38d99f14b5713981f46e515e469c3f5d3b56a` remains 32 ahead / 0 behind main. The previously pending exact-head Android CI #46304311064 is now terminal PASS (3/3): backend 22 passed / 1 warning, Android unit tests passed, Debug APK build/upload passed.
+- PR #146 HEAD `3bfa1365aaf27e073005c58838aec86a357f909b` remains 37 ahead / 0 behind main. Exact-head Android CI #46310244082 is terminal PASS (3/3): backend 22 passed / 1 warning, Android unit tests passed, Debug APK build/upload passed. Artifact #15329836932 is 35,629,018 bytes; GitHub archive digest `sha256:c5d06de153bfe958d8ab5b9c5599d0ee84a265ec960882c3ba78478e91777344`.
 - PR #143 remains 5 ahead / 0 behind main and contains approved Agentic Runtime architecture/plan only.
 
 ### Current blocker and boundary

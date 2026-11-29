@@ -151,3 +151,11 @@ When adding a new subsystem:
 - Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608): PASS — 226 passed, 1 existing deprecation warning; Compose, image build, mounted secret and named-volume checks passed.
 - Secret-log scan: ephemeral CI storage key is masked before export; no provider test credential or unmasked storage-key value was found in the job log.
 - Next source: PR #130 at `29f4c9ebe94a0cddc8523f65ac454252b8109416`, 79 ahead / 11 behind new #129; its old exact-head Android CI does not validate the updated parent. #132 and #145 follow after #130.
+
+
+## Knowledge Base current HEAD — 2026-11-30 00:09 MSK
+
+- Existing Draft PR #146, branch `docs/galaxy-knowledge-base`: HEAD `3bfa1365aaf27e073005c58838aec86a357f909b`; live compare with main `fa790c1cfb30111463d469b00d056f107b448db2`: **37 ahead / 0 behind**.
+- Exact-head Android CI [#46310244082](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082): **3/3 PASS** — backend 22 passed / 1 warning, Android unit tests passed, Debug APK assembled and uploaded.
+- Artifact [#15329836932](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082/artifacts/15329836932): 35,629,018 bytes; GitHub archive digest `sha256:c5d06de153bfe958d8ab5b9c5599d0ee84a265ec960882c3ba78478e91777344`.
+- The artifact is a CI build only; no physical-device validation is implied. PR #146 remains OPEN / Draft and is not integrated into main.
