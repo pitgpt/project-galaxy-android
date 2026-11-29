@@ -98,3 +98,14 @@ Normal chat turns, avatar events and ComfyUI image-generation jobs do not create
 - Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 deprecation warning). The merge tree includes the current #118 documentation ancestry and preserves #119's five non-overlapping adapter/service/test paths.
 - Authenticated API PR #121 is 6 ahead / 6 behind the new #119 base. Reconcile this immediate child before editing its implementation or propagating the stack further.
 - All these changes remain in OPEN / Draft branches. No main integration, physical-device verification or user-Windows verification is claimed.
+
+## Live branch state — 2026-11-29 19:03 MSK
+
+- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 PASS (3/3).
+- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Backend CI #46270245081 PASS.
+- Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 warning).
+- Authenticated API PR #121: HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`, 7 ahead / 0 behind #119; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning). The branch includes the current #119 tree and preserves all five #121-owned backend paths.
+- Durable history/memory PR #125: HEAD `465955cac881e83f7466bff4131b03c70976ef98`, 5 ahead / 7 behind new #121. Its API test fixture overlaps #121's test path and must be merged additively before synchronization.
+- PR #121 is only the authenticated API boundary and per-user limiter. The production app composition root still does not inject a real persistent/model-powered Core service; the endpoint returns 503 when the service is absent. #125/#126 must close persistence and real-provider composition before P0-B can be accepted.
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed exact-head Android CI #46275870423 (3/3) after a targeted unit-job retry. This appended Knowledge Base update is a new HEAD and is not yet CI-tested.
+- These remain Draft-branch implementation/test states only. Nothing is integrated into main or verified on a physical Android/Windows target.

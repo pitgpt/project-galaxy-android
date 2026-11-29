@@ -73,3 +73,14 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Exact-head Lila Core Backend CI #46275718155 passed: 47 tests passed, with one upstream deprecation warning.
 - The immediate child PR #121 is now 6 ahead / 6 behind the new #119 base and remains untouched for the next controlled synchronization.
 - Updated the live topology snapshot and source register. PRs remain OPEN / Draft; main, PR bases, secrets, permissions and user data were not changed.
+
+
+## 2026-11-29 19:03 MSK — authenticated API forward synchronization
+
+- Forward-synchronized existing Draft PR #121 with current #119 using normal two-parent merge commit `4456fc58f86781461f5e7a7b93763577a20a29d6`; live compare is 7 ahead / 0 behind.
+- The merge tree was built from the current #119 tree plus the five #121 backend API/config/security/test paths. The two parent documentation files were retained; no changed source path overlapped.
+- Exact-head Lila Core Backend CI #46282105699 passed: **64 passed**, one existing Starlette/AnyIO deprecation warning.
+- Confirmed the remaining P0-B limitation: #121 exposes an authenticated, rate-limited endpoint but does not create the production Core composition root. The optional service injection means the default application still returns 503 when no service is configured.
+- Recomputed the next edge: #125 is 5 ahead / 7 behind and overlaps #121 in `backend/tests/test_lila_core_api.py`; #125 adds append-turn persistence assertions that must be preserved additively.
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` completed Android CI #46275870423 **3/3 PASS** after a failed-unit-job-only retry for the known Robolectric artifact-fetch signature. This Knowledge Base refresh advances the docs branch and requires new exact-head CI.
+- All PRs remain OPEN / Draft; main, PR bases, secrets, permissions and user data were not changed.

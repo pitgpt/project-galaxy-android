@@ -97,3 +97,13 @@ When adding a new subsystem:
 - PR #121 current head `e33ea90baee5efa523a98cd6b6ec691ba955e2dc` compares 6 ahead / 6 behind the new #119 base. It is the next dependency to reconcile; no descendant was changed.
 - PR #146 previous HEAD `78dc8ccd272e78a4df0cf1610bb55bd5d7431ebc` exact-head Android CI [#46270429013](https://github.com/pitgpt/project-galaxy-android/actions/runs/46270429013) PASS, 3/3. The current refresh will require its own exact-head CI.
 - All product PRs remain Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no target-environment verification is inferred from CI.
+
+## Current branch synchronization evidence — 2026-11-29 19:03 MSK
+
+- PR #121 HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`; live base ref #119 HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`; compare **7 ahead / 0 behind**.
+- The forward-only merge commit preserves the current #119 tree and #121's five backend paths: `config.py`, `main.py`, `security.py`, `test_lila_core_api.py`, and `test_lila_turn_rate_limiter.py`. Parent documentation files `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md` remain present.
+- Exact-head Lila Core Backend CI [#46282105699](https://github.com/pitgpt/project-galaxy-android/actions/runs/46282105699): **PASS — 64 passed, 1 existing Starlette/AnyIO deprecation warning**.
+- #121 implements authenticated route and per-user rate limiting, but its service is still injected optionally. The default app has no production Core composition root; a request without injection fails closed with 503. Do not mark model-powered chat ready.
+- Immediate child #125 is 5 ahead / 7 behind and has an additive overlap in `backend/tests/test_lila_core_api.py`; inspect and merge that test change deliberately before updating its branch.
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed Android CI [#46275870423](https://github.com/pitgpt/project-galaxy-android/actions/runs/46275870423), 3/3 jobs, after retrying only the failed unit-test job. Debug APK artifact #15318347474 was uploaded. New docs HEAD requires new exact-head CI.
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No PR merge, base change, force-push or target-environment verification is claimed.

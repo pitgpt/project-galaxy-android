@@ -1,6 +1,6 @@
 # Features Status
 
-**Срез:** 2026-11-29 17:58 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-11-29 19:03 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Как читать таблицу
 
@@ -40,7 +40,7 @@
 
 ### P0-B — model-powered Core chat and identity
 
-- Core contracts/history/memory/provider routing remain in the open #116–#132 stack; canonical identity and Android projection are in Draft PR #145.
+- Core contracts/history/memory/provider routing remain in the open #116–#132 stack; canonical identity and Android projection are in Draft PR #145. Draft PR #121 now has an authenticated turn API and per-user rate limiter at HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`; exact-head Backend CI #46282105699 passed (64 passed, 1 warning). Its service remains injection-only: without a configured `lila_core_service`, the endpoint returns 503. Do not mark production model-powered chat ready from this API boundary or FakeModelAdapter tests.
 - Current #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253`: Backend CI run #46254913849 PASS (325 passed, 2 skipped, 1 warning); Android CI run #46254913865 PASS (7/7).
 - Server Core owns the immutable `lila.primary` snapshot, SHA-256 revision and provider-neutral prompt. ContextAssembler validates identity before owner-scoped history/memory; provider connection test fails closed before registry access/egress.
 - Android exposes HttpLilaIdentityRepository over the existing authenticated catalog transport, requires agent_id/identity_revision on normal and completed idempotent replay, and persists each assistant message's identity revision in encrypted Room (schema 6→7). Core durable history stores identity revision (SQLite schema 7→8).
@@ -79,3 +79,11 @@ Never advance a feature status just because a branch contains source code. Disti
 - PR #119 is OPEN / Draft at `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 passed (47 passed, 1 warning).
 - PR #121 is the immediate downstream dependency and is currently 6 ahead / 6 behind the new #119 base. It is not synchronized or exact-head revalidated in this run.
 - These are Draft-branch implementation/test states only. Nothing is integrated into main or verified on a physical Android/Windows target by this synchronization.
+
+## Live branch synchronization — 2026-11-29 19:03 MSK
+
+- PR #121 is OPEN / Draft at `4456fc58f86781461f5e7a7b93763577a20a29d6`, **7 ahead / 0 behind** current #119 HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning).
+- The #121 endpoint remains a fail-closed authenticated API slice with an optional injected Core service; the production composition root is still a P0-B blocker.
+- PR #125 is **5 ahead / 7 behind** new #121 and has one overlapping changed path, `backend/tests/test_lila_core_api.py`; its append-turn/persistence fixture additions require an additive merge. No #125 branch change is claimed.
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed Android CI #46275870423 **3/3 jobs** after a failed-job-only retry; the Robolectric artifact-fetch signature was transient on that exact SHA. A new Knowledge Base commit requires new exact-head CI.
+- All work remains OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no physical-device, Windows-user or production verification is inferred.

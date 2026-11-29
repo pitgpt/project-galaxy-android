@@ -1,6 +1,6 @@
 # Project State
 
-**Дата снимка:** 2026-11-29 17:58 MSK  
+**Дата снимка:** 2026-11-29 19:03 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
@@ -250,3 +250,36 @@ This focused update supersedes the earlier #116/#118/#119 topology entries above
 - PR #146's previous HEAD `78dc8ccd272e78a4df0cf1610bb55bd5d7431ebc` passed exact-head Android CI [run #46270429013](https://github.com/pitgpt/project-galaxy-android/actions/runs/46270429013), 3/3 jobs. This refresh is a new documentation commit and remains unverified until its own exact-head workflow completes.
 - Only Draft feature refs and this existing Knowledge Base branch were updated. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No PR was merged/closed/retargeted; no force-push, deletion, deployment, release, secret/permission change or user-data operation occurred.
 - Physical Android/Keystore recovery, user-Windows LM Studio, live cloud-provider acceptance, SDXL GPU inference and a Desktop executable remain external acceptance gates. Agentic Runtime Phase 1 remains gated behind P0/P1.
+
+## Live branch synchronization — 2026-11-29 19:03 MSK
+
+This section supersedes the 17:58 snapshot for the active authenticated-Core dependency edge. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+
+### PR #121 — authenticated turn API synchronized
+
+- Previous #121 HEAD: `e33ea90baee5efa523a98cd6b6ec691ba955e2dc`.
+- Current #119 HEAD / #121 base ref: `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`.
+- New #121 HEAD: `4456fc58f86781461f5e7a7b93763577a20a29d6`; live branch-ref compare: **7 ahead / 0 behind** #119.
+- Forward-only two-parent merge used current #119 tree plus #121's five backend API/config/security/test paths. The two parent documentation additions were preserved; no changed path overlapped.
+- Exact-head Lila Core Backend CI [run #46282105699](https://github.com/pitgpt/project-galaxy-android/actions/runs/46282105699): **PASS**, complete backend regression suite **64 passed**, one existing Starlette/AnyIO deprecation warning.
+- PR #121 remains OPEN / Draft; its base branch was not retargeted.
+
+### Important P0-B limitation
+
+PR #121 adds the authenticated `POST /v1/lila/turns` boundary, JWT-subject ownership, per-user turn rate limiting and sanitized failures. Its `lila_core_service` is still an optional composition-root injection. When the application is created without that injection, the endpoint deliberately returns 503 `Lila Core is not configured`. This is a fail-closed API slice, **not** a production model-powered chat composition root and not an end-to-end product acceptance.
+
+### Immediate downstream PR #125
+
+- PR #125 remains at HEAD `465955cac881e83f7466bff4131b03c70976ef98`; its recorded base is the superseded #121 HEAD.
+- Live compare against new #121: **5 ahead / 7 behind** (diverged).
+- Changed-path review found one intentional overlap: `backend/tests/test_lila_core_api.py`. #125 adds an `append_turn` recorder and persistence assertions to the API fixture; the other #125 paths are separate from #121's config/main/security/limiter changes.
+- No #125 synchronization has been performed. The overlapping test file needs a deliberate additive merge before a two-parent forward commit and exact-head Backend CI.
+
+### Knowledge Base CI
+
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce`, base main `fa790c1cfb30111463d469b00d056f107b448db2`, live compare **28 ahead / 0 behind** before this refresh.
+- Android CI [run #46275870423](https://github.com/pitgpt/project-galaxy-android/actions/runs/46275870423): **PASS, 3/3 jobs** after retrying only the failed Android unit-test job. The initial attempt showed the known Robolectric `MavenArtifactFetcher.java:129` / `IOException` signature tracked in issue #131; the targeted retry completed `testDebugUnitTest` successfully without source or dependency changes. Backend tests, debug APK assembly and artifact upload all passed.
+- Debug APK artifact [#15318347474](https://github.com/pitgpt/project-galaxy-android/actions/runs/46275870423/artifacts/15318347474): 35,628,990 bytes; GitHub digest `sha256:b19f5adacc2434f16f51acd564c757afa82c8f396e54dbabd60da634d455705c`.
+- The workflow exceeded the 30-minute threshold while the targeted unit retry/build were running, but all jobs reached terminal success; no job remains stuck or pending. This document refresh creates a new PR #146 HEAD and therefore requires its own exact-head Android CI.
+
+No PR was merged or closed, no base was changed, and no main, secret, permission, deployment, release or user-data operation occurred.
