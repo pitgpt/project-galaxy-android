@@ -111,3 +111,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Clarified that #128 verifies only the bounded `/models` catalog probe via MockTransport, not a live runtime or chat completion.
 - Recorded #129 as 57 ahead / 10 behind the updated #128 branch; its provider registry/egress changes require review and sequential forward synchronization before #130/#132/#145 are revalidated.
 - All implementation remains in OPEN / Draft branches. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no merge, base change, force-push, deployment, secret/permission change or user-data operation occurred.
+
+
+## 2026-11-30 00:04 MSK — P0-C encrypted provider registry synchronization
+
+- Forward-synchronized existing Draft PR #129 onto current provider-discovery PR #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63` using two-parent merge commit `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; previous #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` is the second parent. Live compare: **58 ahead / 0 behind**.
+- The 10-commit parent-side delta contained only `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; the merge tree preserved all #129 provider registry, routing, egress, encrypted store and test paths.
+- Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) passed: **226 passed, 1 existing Starlette/AnyIO deprecation warning**. Docker Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke passed.
+- Updated current branch evidence and blocker state: #130 is now 79 ahead / 11 behind #129 and requires the next forward synchronization; #132 and #145 must be propagated and revalidated afterwards. No live LM Studio/cloud or physical-device acceptance is claimed.
+- Updated the Knowledge Base snapshot on its existing Draft branch. Main remains unchanged; no PR was merged/closed, no base was changed, and no force-push, deployment, release, secret/permission change or user-data operation occurred.
