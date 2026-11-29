@@ -626,7 +626,9 @@ def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp
     assert assistant.fallback_from_model_id == "primary-model"
     assert assistant.fallback_reason == "primary_connection_unavailable"
     assert assistant.identity_revision == "b" * 64
-    assert run(reopened.reserve_idempotent_turn(**values)) == response
+    assert run(reopened.reserve_idempotent_turn(**values)) == response.model_copy(
+        update={"identity_provenance": "canonical"}
+    )
     other_owner, _ = run(reopened.load_conversation_page(
         principal_id="owner-b", conversation_id="fallback-chat", limit=20
     ))
