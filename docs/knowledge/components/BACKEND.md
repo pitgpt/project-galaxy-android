@@ -61,11 +61,11 @@ Core implementation is being developed under backend/galaxy_backend/lila_core:
 
 PR #116 is the initial foundation; #118–#129 add context, memory, turn service and provider functionality. PR #145 adds the Core-owned versioned identity snapshot, authenticated `GET /v1/lila/identity` and common provider-neutral prompt envelope.
 
-At PR #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04, backend CI #161 passed (320 passed, 2 skipped, 1 deprecation warning) and Android CI #1042 passed 7/7 jobs. The Core-owned versioned identity snapshot is returned by authenticated GET /v1/lila/identity; load_lila_identity_or_503 is reused by context assembly and provider connection chat. The Core resolves and validates identity before reading owner-scoped history/memory or provider configuration/performing egress. Identity failure returns a safe 503 with no generic/provider persona fallback.
+At PR #145 HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c`, Backend CI #168 passed (325 passed, 2 skipped, 1 deprecation warning) and Android CI #1050 passed 7/7 jobs. The Core-owned versioned identity snapshot is returned by authenticated GET /v1/lila/identity; load_lila_identity_or_503 is reused by context assembly and provider connection chat. The Core resolves and validates identity before reading owner-scoped history/memory or provider configuration/performing egress. Identity failure returns a safe 503 with no generic/provider persona fallback.
 
-Android now exposes an authenticated HttpLilaIdentityRepository over the existing provider-catalog transport and validates agent_id / identity_revision on normal and completed idempotent turn responses. The live API 33 E2E confirmed the same revision across Ollama, llama.cpp and explicit fallback in one conversation.
+Server-owned `identity_provenance` classifies new canonical turns and historical legacy idempotent replays without rewriting encrypted cached payloads or inventing a revision. Core SQLite schema 7→8 persists the per-turn identity revision; Android encrypted Room schema 6→7 persists the revision on each assistant message and preserves legacy rows as NULL. The live API 33 E2E confirmed the same revision across Ollama, llama.cpp, explicit fallback, remote history, Room persistence and independent encrypted database reopen.
 
-The PR remains Draft and is not in main. No production deployment is claimed. Per-message identity revision persistence in Room, a dedicated identity-profile UI consumer, physical-device verification and user-Windows LM Studio verification remain open.
+The PR remains Draft and is not in main. No production deployment is claimed. A dedicated identity-profile UI consumer, physical-device verification and user-Windows LM Studio verification remain open.
 
 Do not state these Core capabilities are present in main until integrated.
 
