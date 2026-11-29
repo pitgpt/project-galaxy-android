@@ -1,6 +1,6 @@
 # Project State
 
-**Дата снимка:** 2026-11-29 14:55 MSK  
+**Дата снимка:** 2026-11-29 16:56 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
@@ -53,7 +53,8 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 
 | PR | Направление | HEAD SHA | Проверенный статус на момент снимка |
 |---|---|---|---|
-| [#116](https://github.com/pitgpt/project-galaxy-android/pull/116) | Lila Core foundation: provider-neutral contracts | e330e11911e33168fcd8d152f5e9ac26fdd84e6a | Android CI #1022 success |
+| [#116](https://github.com/pitgpt/project-galaxy-android/pull/116) | Lila Core foundation: provider-neutral contracts | 48bf3daab5a7607cded35b0bd16f7c7fa576af72 | Android CI run #46265042683 PASS (3/3 jobs) |
+| [#118](https://github.com/pitgpt/project-galaxy-android/pull/118) | Bounded context and memory reader contracts | 401b8221e45fd5f454dfbcaf190a060ecbfc6d9a | Backend CI run #44848770732 PASS on pre-sync code HEAD `b195796`; docs-only sync HEAD has no exact-head CI |
 | [#117](https://github.com/pitgpt/project-galaxy-android/pull/117) | Lila Desktop: visual-first product/design foundation | 9dd629fb020f30491278638daebcdf66121b9d53 | Android CI #577 success; Desktop executable not present |
 | [#127](https://github.com/pitgpt/project-galaxy-android/pull/127) | Authenticated Android chat client for Lila Core | 3507a8b35d8006febffd0e72bd81812633dd1ac0 | Android CI #894 success |
 | [#129](https://github.com/pitgpt/project-galaxy-android/pull/129) | Lila Core encrypted provider registry and model routing | 0cc2276b80eb1b51589b6c1b3340db938b0b778f | Lila Core Backend CI #150 success |
@@ -76,7 +77,7 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 
 **Lila Desktop.** Product/technical documents exist in Draft PR #117. No executable Desktop application is claimed. A separate Windows proof of concept and repository boundary remain future work.
 
-### Current exact-head validation — 2026-11-29 14:55 MSK
+### Previous exact-head validation — 2026-11-29 14:55 MSK
 
 - PR #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253`; live base PR #132 HEAD `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; compare **23 ahead / 0 behind**. The merge commit has parents `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` and `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`.
 - Android CI [#46254913865](https://github.com/pitgpt/project-galaxy-android/actions/runs/46254913865): **7/7 jobs PASS** — unit tests, Android instrumentation, backend tests, Windows PowerShell 5.1/7 self-tests, ComfyUI CPU lifecycle, Live Ollama + llama.cpp + ComfyUI Android/Core E2E and APK build. All jobs are terminal; no pending job remains on this HEAD.
@@ -101,7 +102,7 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 - PR #143 remains OPEN / Draft at `6695505db3349a719150085fc140976188a15e84`, 5 ahead / 0 behind main; exact-head Android CI [#46168858468](https://github.com/pitgpt/project-galaxy-android/actions/runs/46168858468) is successful.
 - These results apply to the Draft integration stack only. No merge into main, physical-device verification, live LM Studio on user Windows, SDXL GPU inference or Desktop executable is claimed.
 
-### Current live branch-topology reconciliation — 2026-11-29 14:55 MSK
+### Previous live branch-topology reconciliation — 2026-11-29 14:55 MSK
 
 Compared live branch refs (not only the PR metadata's historical base SHA):
 
@@ -213,3 +214,32 @@ Rechecked live PR HEAD/base SHAs and exact commit comparisons. Main remains `fa7
 | #143 → main | 5 / 0 | Agentic Runtime architecture only |
 
 The active product chain is 0-behind at every edge. The known older divergences (#118, #116, #117, #124) remain recorded and untouched; `mergeable=true` is not treated as proof of ancestry alignment. Repository search under owner `pitgpt` returned no separate Lila Desktop repository.
+
+## Live branch synchronization — 2026-11-29 16:56 MSK
+
+This focused update supersedes the older #116/#118 topology entries above. The main baseline is still `fa790c1cfb30111463d469b00d056f107b448db2`.
+
+### PR #116 — foundation synchronized with main
+
+- Current HEAD: `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; base `main` at `fa790c1cfb30111463d469b00d056f107b448db2`; live compare: **14 ahead / 0 behind**.
+- Forward-only merge commit parents: previous feature HEAD `e330e11911e33168fcd8d152f5e9ac26fdd84e6a` and current main `fa790c1cfb30111463d469b00d056f107b448db2`.
+- Android CI [run #46265042683](https://github.com/pitgpt/project-galaxy-android/actions/runs/46265042683) completed **PASS, 3/3 jobs** on the exact current HEAD: Android unit tests, backend tests and debug APK build.
+- PR remains OPEN / Draft; no merge into main.
+
+### PR #118 — context-memory synchronized with current foundation
+
+- Current HEAD: `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; base branch #116 current HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; live compare: **6 ahead / 0 behind**.
+- Forward-only merge commit parents: previous context-memory HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3` and current foundation HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`.
+- The merge adds only the two non-overlapping parent documentation files `docs/architecture/LILA_CORE_ARCHITECTURE.md` and `docs/research/EMERGENT_FUNCTIONAL_PERSONHOOD.md`; #118's three backend paths remain unchanged.
+- Lila Core Backend CI [run #44848770732](https://github.com/pitgpt/project-galaxy-android/actions/runs/44848770732) passed on the pre-sync code HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`. **The new merge HEAD is NOT exact-head CI verified.**
+- Concrete CI limitation: `.github/workflows/lila-core-backend-ci.yml` runs on PR changes under `backend/**`; `.github/workflows/android-ci.yml` only targets PRs to `main`. This docs-only synchronization therefore triggers neither workflow. Do not treat the parent run as exact-head validation.
+
+### Downstream state
+
+- PR #119 remains at HEAD `2394ee99fa1007dfe28e57d879efc21a01d2a838`, still based on the former #118 HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`.
+- Live compare of #119 against the new #118 HEAD: **7 ahead / 5 behind**. It is now diverged and must be re-evaluated before any further Core work.
+- No descendant branch was modified in this synchronization.
+
+### Scope and acceptance boundary
+
+Only feature-branch ancestry was synchronized. No product source, Android module, user data, main, PR base, secrets, permissions, deployment or release was changed. PRs #116 and #118 remain OPEN / Draft. No physical-device, Windows-user, live cloud-provider or SDXL GPU verification is implied.

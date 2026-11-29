@@ -55,3 +55,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - The Android workflow took approximately 34m22s and the live Android/Core job approximately 32m25s, exceeding the 30-minute threshold but completing successfully; no workflow remains pending or stuck.
 - GitHub reported debug APK artifact #15301435032 (40,294,401 bytes; digest `sha256:f30b7df5695e5323a66a0eb922fdbd7886cd28fc369b8ae45b41cdc3d85f77b8`). The artifact was not downloaded or independently re-hashed.
 - The new UI is Implemented + exact-head CI-tested in Draft PR #145, not merged and not physically verified. Physical Android, user-Windows LM Studio, RTX 5060 Ti SDXL and Desktop executable acceptance remain open.
+
+
+## 2026-11-29 — Lila Core foundation/context branch synchronization
+
+- Synchronized PR #116 forward with current main using merge commit `48bf3daab5a7607cded35b0bd16f7c7fa576af72`; compare 14 ahead / 0 behind.
+- Exact-head Android CI run #46265042683 passed all 3 jobs on #116 HEAD.
+- Synchronized PR #118 forward with #116 using merge commit `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`; compare 6 ahead / 0 behind. The two parent documentation additions do not overlap #118's three backend paths.
+- The previous backend test run #44848770732 passed on pre-sync code HEAD `b195796cd6ca1cb42c217bfaf5dba6aaeb04c3a3`; the new docs-only merge HEAD has no exact-head CI because the current workflow path filters do not trigger for documentation-only changes. It remains NOT VERIFIED at the new SHA.
+- PR #119 is now 7 ahead / 5 behind #118 and is the next dependency to reconcile. No product code, main, PR bases or user data changed.
