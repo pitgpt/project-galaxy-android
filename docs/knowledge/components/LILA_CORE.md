@@ -57,12 +57,13 @@ Canonical identity is owned only by Lila Core:
 
 The snapshot is global. Owner-specific memories, project context, user goals and preferences stay in per-owner storage derived from validated JWT. Identity is digest-validated before owner history/memory is read; failure is explicit and fail-closed.
 
-Draft PR #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04 implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
+Draft PR #145 HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
 
-Exact-head Backend CI #161 passed (320 passed, 2 skipped, 1 warning). Android CI #1042 passed 7/7 jobs. Its API 33 live E2E fetched the canonical snapshot and verified the same revision across Ollama, llama.cpp and explicit fallback in one conversation, including durable fallback disclosure and idempotent replay.
+The Core durable history stores identity revision in SQLite schema 7→8. Android persists each assistant message's revision in encrypted Room history (schema 6→7); additive migration preserves older rows as NULL. Legacy remote rows retain locally stored revisions instead of erasing them.
 
-The Android repository is exposed through GalaxyApplication; the turn result carries identity metadata. Per-message identity revision is not yet persisted in Room, and no dedicated identity-profile UI consumer or physical-device verification is claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
+Exact-head Backend CI #168 passed (325 passed, 2 skipped, 1 warning). Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
 
+The Android repository is exposed through GalaxyApplication. No dedicated identity-profile UI consumer or physical-device verification is claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
 
 ## Model/provider routing
 
