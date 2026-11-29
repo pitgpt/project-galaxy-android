@@ -70,18 +70,17 @@ Credential minting и session lease принадлежат backend, не Android
 
 ### PR #145 — canonical identity projection
 
-PR #145 HEAD c3114feadd7884911fca5cb8c794fb63e5255d04 adds:
+PR #145 HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c` adds:
 - LilaIdentitySnapshot and the read-only LilaIdentityRepository contract;
 - HttpLilaIdentityRepository using the existing authenticated HttpLilaProviderCatalog transport, with no second HTTP client, bundled persona fallback or local identity authority;
-- composition-root exposure through GalaxyApplication;
-- strict validation of the snapshot schema, exact field set, lila.primary ID, supported schema version, bounded values and canonical SHA-256 revision;
-- agentId and identityRevision in LilaTurnResult, required on normal responses and completed idempotent replay.
+- strict validation of snapshot schema, exact field set, lila.primary ID, supported schema version, bounded values and canonical SHA-256 revision;
+- agentId and identityRevision in LilaTurnResult, required on normal responses and completed idempotent replay;
+- encrypted Room persistence of each assistant message's identity revision (Room schema 6→7), preserving legacy rows as NULL;
+- remote-history reconciliation that retains a locally stored revision when a legacy remote row has no revision.
 
-Exact-head Android CI #1042 passed 7/7 jobs. The live API 33 emulator E2E fetched the canonical snapshot, sent a real authenticated turn through Ollama, switched the same conversation to llama.cpp, and asserted the same identity revision across both providers and the explicitly selected fallback. Fallback disclosure was reconstructed from remote history and survived idempotent replay.
+Exact-head Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests and the live API 33 Android/Core E2E. The live E2E fetched the canonical snapshot, sent real authenticated turns through Ollama and llama.cpp, exercised explicit fallback, and asserted the same revision across remote history, Room persistence and independent SQLCipher reopen. The same conversation completed a ComfyUI CPU image job and verified encrypted image readback.
 
-The same test generated a deterministic 64×64 EmptyImage → SaveImage ComfyUI CPU result in that conversation and verified SQLCipher/WAL integrity, independent Room/SQLCipher reopen and encrypted media readback. This is emulator CI, not a physical Android device or SDXL/GPU test.
-
-The identity revision is carried in the turn result but is not yet stored as per-message Room metadata; no dedicated identity-profile UI consumer is claimed. PR #145 remains Draft and is not in main.
+This is Draft-stack emulator CI, not a physical Android device. No dedicated identity-profile UI consumer, live LM Studio on the user's Windows machine, SDXL GPU inference or Desktop executable is claimed. PR #145 remains Draft and is not in main.
 
 
 ## Обязательные правила
