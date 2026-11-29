@@ -1,6 +1,6 @@
 # ADR-0001: Canonical Lila identity owned by Lila Core
 
-**Status:** accepted architectural direction; implementation slice not yet verified  
+**Status:** accepted; implemented and exact-head CI-tested in Draft PR #145; not merged into main  
 **Date:** 2026-11-28  
 **Related:** docs/architecture/LILA_CORE_ARCHITECTURE.md, Draft PR #143, Draft PR #145
 
@@ -35,7 +35,22 @@ Clients may cache a verified snapshot for display/offline rendering, but must no
 
 ## Implementation and verification state
 
-Draft PR #145 implements the accepted decision at HEAD c3114feadd7884911fca5cb8c794fb63e5255d04:
+Draft PR #145 implements the accepted decision at HEAD `941ca2d42ada829a3fe54d2836dbbb61d5c2f87c`:
+- immutable server-owned lila.primary snapshot with schema version and SHA-256 revision;
+- authenticated GET /v1/lila/identity and fail-closed Core context/provider paths;
+- one Core-authored provider-neutral prompt envelope for OpenAI-compatible and Ollama adapters;
+- server-owned canonical/legacy provenance for idempotent replay without rewriting historical encrypted payloads;
+- durable Core SQLite identity revision (schema 7→8);
+- Android remote snapshot repository and strict agent_id / identity_revision validation;
+- encrypted Room per-assistant-message identity revision (schema 6→7), additive legacy NULL migration and remote-history reconciliation.
+
+Exact-head Backend CI #168 passed (325 passed, 2 skipped, 1 warning). Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests and live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, remote history, Room persistence, independent SQLCipher/WAL reopen and same-conversation ComfyUI CPU image persistence.
+
+Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified. A dedicated identity-profile UI consumer is not claimed.
+
+Acceptance still requires physical-device validation, user-Windows LM Studio and SDXL GPU tests. The PR remains OPEN / Draft.
+
+
 - immutable server-owned lila.primary snapshot with schema version and SHA-256 revision;
 - authenticated GET /v1/lila/identity and fail-closed Core context/provider paths;
 - one Core-authored provider-neutral prompt envelope for OpenAI-compatible and Ollama adapters;
