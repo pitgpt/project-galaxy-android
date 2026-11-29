@@ -178,6 +178,7 @@ fun GalaxyHome() {
     var reloadKey by remember { mutableStateOf(0) }
     var showChat by remember { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
+    var showLilaIdentity by remember { mutableStateOf(false) }
     var showProviders by remember { mutableStateOf(false) }
     var showMemory by remember { mutableStateOf(false) }
     var showComfyUiSettings by remember { mutableStateOf(false) }
@@ -446,6 +447,11 @@ fun GalaxyHome() {
                 }
             }
         )
+    } else if (showLilaIdentity) {
+        LilaIdentityScreen(
+            repository = app.lilaIdentityRepository,
+            onBack = { showLilaIdentity = false }
+        )
     } else if (showProfile) {
         CharacterProfileScreen(
             profile = profile,
@@ -619,6 +625,7 @@ fun GalaxyHome() {
             onRetry = { reloadKey += 1 },
             onOpenChat = { showChat = true },
             onOpenProfile = { showProfile = true },
+            onOpenLilaIdentity = { showLilaIdentity = true },
             onOpenCharacters = { showCharacters = true },
             onOpenProviders = { showProviders = true },
             onOpenMemory = { showMemory = true },
@@ -638,6 +645,7 @@ private fun HomeScreen(
     onRetry: () -> Unit,
     onOpenChat: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenLilaIdentity: () -> Unit,
     onOpenCharacters: () -> Unit,
     onOpenProviders: () -> Unit,
     onOpenMemory: () -> Unit,
@@ -732,6 +740,15 @@ private fun HomeScreen(
             ) {
                 Text("ПРОФИЛЬ ПЕРСОНАЖА", fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = onOpenLilaIdentity,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF28375D)),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Text("ЛИЧНОСТЬ ЛИЛЫ · LILA CORE", fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(10.dp))
             Button(
@@ -1463,7 +1480,7 @@ private fun CharacterProfileScreen(
                 Text("Профиль пока недоступен. Вернись назад и повтори загрузку.",
                     color = Color(0xFFFF9B9B), fontSize = 14.sp)
             } else {
-                Text("Эти настройки принадлежат персонажу и сохраняются локально.",
+                Text("Это локальный профиль оформления Galaxy. Он не меняет каноническую личность Lila Core и не передаётся модели.",
                     color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
                 OutlinedTextField(
                     value = displayName,
@@ -1522,7 +1539,7 @@ private fun CharacterProfileScreen(
                     value = personaDefinition,
                     onValueChange = { personaDefinition = it; error = null },
                     modifier = Modifier.fillMaxWidth().weight(1f),
-                    label = { Text("Личность и инструкции персонажа") },
+                    label = { Text("Локальная заметка профиля") },
                     minLines = 5,
                     colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
                         focusedTextColor = Color.White, unfocusedTextColor = Color.White,
@@ -1539,7 +1556,7 @@ private fun CharacterProfileScreen(
                         if (name.isEmpty()) {
                             error = "Укажи имя персонажа."
                         } else if (persona.isEmpty()) {
-                            error = "Опиши личность и инструкции персонажа."
+                            error = "Добавь локальную заметку профиля."
                         } else {
                             onSave(profile.copy(
                                 displayName = name,
@@ -1707,7 +1724,7 @@ private fun CharacterEditorScreen(
                 Text(title, color = Color.White, fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
             }
-            Text("Имя и описание будут видны в списке. Инструкции задают основу личности персонажа.",
+            Text("Имя, описание и аватар используются для локального оформления. Заметка профиля не изменяет каноническую личность Lila Core и не передаётся модели.",
                 color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
             OutlinedTextField(
                 value = displayName,
@@ -1783,7 +1800,7 @@ private fun CharacterEditorScreen(
                 value = personaDefinition,
                 onValueChange = { personaDefinition = it; error = null },
                 modifier = Modifier.fillMaxWidth().weight(1f),
-                label = { Text("Личность и инструкции персонажа") },
+                label = { Text("Локальная заметка профиля") },
                 minLines = 3,
                 colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White, unfocusedTextColor = Color.White,
@@ -1798,7 +1815,7 @@ private fun CharacterEditorScreen(
                     val name = displayName.trim()
                     val persona = personaDefinition.trim()
                     if (name.isEmpty()) error = "Укажи имя персонажа."
-                    else if (persona.isEmpty()) error = "Опиши личность и инструкции персонажа."
+                    else if (persona.isEmpty()) error = "Добавь локальную заметку профиля."
                     else onSave(
                         (initialProfile ?: CharacterProfile(
                             id = "",
