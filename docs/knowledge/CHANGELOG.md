@@ -35,3 +35,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Android CI #1050 passed 7/7 jobs, including 66 instrumentation tests, Live API 33 Android/Core E2E with Ollama and llama.cpp, explicit fallback, same-conversation ComfyUI CPU job, SQLCipher/WAL reopen and encrypted image readback.
 - The Live Android/Core E2E took 33m17s and the full Android workflow 34m55s, exceeding the 30-minute threshold but completing successfully; no job remains pending.
 - Updated P0-A/P0-B/P0-C/P1 acceptance state. Physical Android, Windows LM Studio, SDXL GPU and Desktop executable remain unverified; PRs are Draft and main is unchanged.
+
+
+## 2026-11-29 — live branch-topology reconciliation
+
+- Refreshed `PROJECT_STATE.md` from the current GitHub PR heads, base refs, compare results and exact-head workflow runs.
+- Corrected the stale #124 comparison: current #124 → #123 is 5 ahead / 8 behind, not 5 / 0. Recorded #118 → #116 at 5 / 2 and #116/#117 → main at 13 / 1 and 6 / 1.
+- Recorded that #124 is an older, partially superseded SQLCipher migration-test branch; no branch synchronization or PR retargeting was performed.
+- Verified terminal exact-head success for the reviewed P0/Core/SQLCipher dependency heads and updated PR #146's description with the current evidence.
+- PR #146 remains Draft; no product code, main, user data or repository settings changed.
