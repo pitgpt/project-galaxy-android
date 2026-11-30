@@ -128,3 +128,14 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Exact-head Android CI [#46310244082](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082) passed **3/3 jobs**: backend 22 passed / 1 warning, Android unit tests passed, Debug APK assembled and uploaded.
 - APK artifact [#15329836932](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082/artifacts/15329836932), 35,629,018 bytes; GitHub archive digest `sha256:c5d06de153bfe958d8ab5b9c5599d0ee84a265ec960882c3ba78478e91777344`. This is a build artifact, not a physical-device test.
 - PR #146 remains OPEN / Draft. Main was not modified and no PR was merged or closed.
+
+
+## 2026-11-30 04:03 MSK — P0-B identity synchronization and exact-head CI
+
+- Forward-synchronized existing Draft PR #145 with current ComfyUI integration PR #132 at merge commit `ea0859f61892ebee09c9e92176888434d49616bb`; current #132 head is the first parent and prior #145 head is the second parent. Live compare: 24 ahead / 0 behind.
+- Exact-head Backend CI #46326872686 passed. Exact-head Android CI #46326872679 passed 7/7 jobs in 22m31s, below the 30-minute delay threshold.
+- The live API 33 E2E on the synchronized head exercised native Ollama, OpenAI-compatible llama.cpp, explicit fallback disclosure, canonical identity revision through remote history and encrypted Room, independent SQLCipher reopen, and same-conversation ComfyUI CPU image history.
+- Updated the current state, feature matrix, Lila Core, Android, image-generation, source-register and canonical identity ADR records. The knowledge-base refresh is a separate Draft-branch documentation update; it does not change product code or main.
+- APK artifact #15337176281: 40,294,188 bytes; archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`. Not downloaded or independently re-hashed locally.
+- Remaining target gates: physical Android SQLCipher/Keystore/backup acceptance, live LM Studio and cloud-provider validation on Windows/runtime, SDXL GPU inference on RTX 5060 Ti, and a separate Desktop executable. Agentic Runtime Phase 1 remains gated.
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; all PRs remain OPEN / Draft; no merge, base change, deployment, release, secret/permission change, force-push or user-data operation occurred.
