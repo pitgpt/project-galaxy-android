@@ -1,6 +1,6 @@
 # ADR-0001: Canonical Lila identity owned by Lila Core
 
-**Status:** accepted; implemented and exact-head CI-tested in Draft PR #145; not merged into main  
+**Status:** accepted; implemented and exact-head CI-tested in Draft PR #145 at HEAD `ea0859f61892ebee09c9e92176888434d49616bb`; not merged into main  
 **Date:** 2026-11-28  
 **Related:** docs/architecture/LILA_CORE_ARCHITECTURE.md, Draft PR #143, Draft PR #145
 
@@ -35,7 +35,7 @@ Clients may cache a verified snapshot for display/offline rendering, but must no
 
 ## Implementation and verification state
 
-Draft PR #145 implements the accepted decision at HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265`:
+Draft PR #145 implements the accepted decision at HEAD `ea0859f61892ebee09c9e92176888434d49616bb`:
 - immutable server-owned lila.primary snapshot with schema version and SHA-256 revision;
 - authenticated GET /v1/lila/identity and fail-closed Core context/provider paths;
 - one Core-authored provider-neutral prompt envelope for OpenAI-compatible and Ollama adapters;
@@ -44,8 +44,16 @@ Draft PR #145 implements the accepted decision at HEAD `47ecaf36fe0fd0698be40f71
 - Android remote snapshot repository and strict agent_id / identity_revision validation;
 - encrypted Room per-assistant-message identity revision (schema 6→7), additive legacy NULL migration and remote-history reconciliation.
 
-Exact-head Backend CI #170 passed (325 passed, 2 skipped, 1 warning). Android CI #1060 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, remote history, Room persistence, independent SQLCipher/WAL reopen and same-conversation ComfyUI CPU image persistence.
+Exact-head Backend CI #46326872686 passed. Android CI #46326872679 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The E2E confirmed the same identity revision across Ollama, llama.cpp and explicit fallback in one conversation, remote history, Room persistence, independent SQLCipher/WAL reopen and same-conversation ComfyUI CPU image persistence.
 
 GalaxyHome now exposes a read-only identity-profile consumer backed by the authenticated Core repository; two Compose tests cover rendering and fail-closed error/redaction/retry. Status: Implemented + exact-head CI-tested in Draft PR #145; not merged into main; not physical-device verified.
 
 Acceptance still requires physical-device validation, user-Windows LM Studio and SDXL GPU tests. The PR remains OPEN / Draft.
+
+
+## Latest verification — 2026-11-30 04:03 MSK
+
+- Current Draft PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, 24 ahead / 0 behind current #132 head `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Exact-head Backend CI #46326872686 PASS; exact-head Android CI #46326872679 PASS 7/7, including identity UI instrumentation and live Android/Core E2E with Ollama, llama.cpp, explicit fallback and ComfyUI CPU image history.
+- The Android CI run lasted 22m31s and completed below the 30-minute delay threshold.
+- Status remains Implemented + exact-head CI-tested in OPEN / Draft #145; not merged into main and not physical-device verified. Live LM Studio on user Windows, live cloud provider, SDXL GPU and Desktop executable remain unverified.
