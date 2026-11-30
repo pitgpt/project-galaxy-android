@@ -1,6 +1,6 @@
 # Features Status
 
-**Срез:** 2026-11-29 23:00 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-11-30 04:03 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Как читать таблицу
 
@@ -22,11 +22,11 @@
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
 | Lila Core contracts | Отсутствуют в main baseline | Foundation PR #116; Android chat #127 | Полный authenticated turn flow |
 | Context / history / memory | В main только локальные Room memory records и чат | Core context/memory/history slices #118–#126 | Cross-owner isolation, persistence, retention/export/delete |
-| Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; exact-head Backend CI #46309976608 PASS (226 passed, 1 warning); encrypted owner-scoped registry/routing and DNS-pinned egress implemented/tested in Draft | #130 forward sync + exact-head Android CI; live LM Studio/Ollama/llama.cpp and cloud-provider acceptance |
-| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD 065d2cdb — Core snapshot, server provenance, durable Core/Room identity revisions и read-only identity screen в GalaxyHome; Backend CI run #46254913849 PASS, Android CI run #46254913865 7/7 PASS | Физический Android и целевая среда |
-| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132/#145; Android CI run #46254913865 PASS: same-conversation ComfyUI v0.46.0 CPU job, encrypted result, SQLCipher reopen; Backend CI run #46254913849 covers cancellation/recovery/idempotency | SDXL GPU inference on RTX 5060 Ti and physical-device image acceptance |
+| Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
+| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`; Backend CI #46326872686 PASS, Android CI #46326872679 PASS 7/7 | Physical Android acceptance; same identity revision already exercised across Ollama, llama.cpp, explicit fallback, remote history and encrypted Room in API 33 E2E |
+| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...` and #145 HEAD `ea0859f...`; Android CI #46320982330 PASS 6/6 and #46326872679 PASS 7/7 | CPU lifecycle and same-conversation encrypted history pass; SDXL GPU on RTX 5060 Ti and physical Android remain open |
 | Agentic Runtime | В main отсутствует | Approved design and staged plan in #143 / issue #144 | Не начинать execution implementation до P0-A/B/C и P1 prerequisites |
-| Lila Desktop | В main отсутствует | Product/technical foundation docs in #117 | Windows overlay proof-of-concept; separate executable repo/app |
+| Lila Desktop | В main отсутствует | Draft #117 documentation/foundation only; no separate `pitgpt` Desktop repository found in current repository search | Separate Windows executable and overlay proof-of-concept after Core MVP; no Desktop product code added |
 | Personality evolution / integrity monitor | Исследовательское направление описано в PR #116 research doc | Концептуальная гипотеза, не функция | Разработать testable functional self-model and audit model only after Core identity/memory |
 
 ## Подробные блокеры
@@ -34,32 +34,30 @@
 ### P0-A — secure local data
 
 - Main: Room schema v2 без SQLCipher.
-- Draft stack #130/#132/#145: SQLCipher, Android Keystore database key, plaintext migration/recovery, WAL, backup exclusions and AES-GCM media.
-- Exact-head Android CI run #46254913865 passed 7/7 jobs, including Android instrumentation and live API 33 E2E; the live path verified PRAGMA integrity_check, WAL mode, independent Room/SQLCipher reopen, Keystore unwrap and encrypted image readback.
-- Gate remains open for physical-device migration/recovery, backup/restore and hardware Keystore invalidation. Do not mark Integrated or Verified from emulator CI.
+- Draft stack #130/#132/#145: SQLCipher, Android Keystore database key, WAL, fail-closed missing-key handling, plaintext migration/recovery, backup exclusions and AES-GCM media.
+- Current exact-head Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679) passed 7/7 on #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, including Android instrumentation and live API 33 E2E.
+- Gate remains open for physical-device migration/recovery, backup/restore, hardware Keystore invalidation and power-loss acceptance. Emulator CI does not close these gates.
 
 ### P0-B — model-powered Core chat and identity
 
-- Core contracts/history/memory/provider routing remain in the open #116–#132 stack; canonical identity and Android projection are in Draft PR #145. Draft PR #121 now has an authenticated turn API and per-user rate limiter at HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`; exact-head Backend CI #46282105699 passed (64 passed, 1 warning). Its service remains injection-only: without a configured `lila_core_service`, the endpoint returns 503. Do not mark production model-powered chat ready from this API boundary or FakeModelAdapter tests.
-- Current #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253`: Backend CI run #46254913849 PASS (325 passed, 2 skipped, 1 warning); Android CI run #46254913865 PASS (7/7).
-- Server Core owns the immutable `lila.primary` snapshot, SHA-256 revision and provider-neutral prompt. ContextAssembler validates identity before owner-scoped history/memory; provider connection test fails closed before registry access/egress.
-- Android exposes HttpLilaIdentityRepository over the existing authenticated catalog transport, requires agent_id/identity_revision on normal and completed idempotent replay, and persists each assistant message's identity revision in encrypted Room (schema 6→7). Core durable history stores identity revision (SQLite schema 7→8).
-- Server-owned `identity_provenance` distinguishes canonical responses from historical legacy responses without rewriting encrypted cached payloads or inventing a revision.
-- Live API 33 E2E verified the same identity revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence and independent encrypted database reopen. GalaxyHome now exposes a read-only Core identity screen; two Compose tests cover rendering and fail-closed error/redaction/retry. Physical-device acceptance remains open.
+- Current #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`: Backend CI #46326872686 PASS; Android CI #46326872679 PASS 7/7. Both runs are tied to the exact HEAD.
+- Core owns the immutable `lila.primary` snapshot, SHA-256 revision, authenticated identity endpoint and provider-neutral prompt envelope. Context assembly validates identity before owner-scoped history/memory. Android uses the authenticated identity repository and persists the revision in encrypted Room.
+- Live API 33 E2E exercised authenticated turns through native Ollama and OpenAI-compatible llama.cpp, explicit fallback disclosure, identity revision across remote history/Room and independent SQLCipher reopen, plus same-conversation ComfyUI CPU history.
+- Idempotency status exposes `pending` and `outcome_unknown`; an ambiguous reservation remains locked to prevent duplicate billable generation. Android displays the unresolved outcome and does not silently retry. Automated resolution of an ambiguous provider outcome is not implemented.
+- Physical-device acceptance remains open; PR #145 is OPEN / Draft and not integrated into main.
 
 ### P0-C — providers and model routing
 
-- Backend provider registry and routing: #129; Android provider settings and per-conversation selection: #130.
-- Live authenticated E2E on #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253` (Backend CI run #46254913849 and Android CI run #46254913865 PASS) exercised native Ollama and llama.cpp OpenAI-compatible discovery/chat, including explicit fallback and provider disclosure.
-- LM Studio uses the shared generic OpenAI-compatible adapter; tests cover local runtime discovery/chat contracts. The Windows live harness exists, but no live run on the user's Windows machine or live cloud-provider acceptance is claimed.
+- Backend encrypted provider registry, DNS-pinned egress and model routing: #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; exact-head Backend CI #46309976608 PASS (226 tests, 1 existing deprecation warning).
+- Android provider settings, connection probe/test and per-conversation model selection: #130 HEAD `8867113c754c9b02187e56339608a66206ac832c`; exact-head Android CI #46314989108 and #46314995483 PASS (5/5 jobs each).
+- Live API 33 E2E on #145 verified native Ollama and OpenAI-compatible llama.cpp, explicit fallback disclosure and history persistence. LM Studio has shared OpenAI-compatible adapter/profile contract tests, but no live process on the user's Windows machine; no live cloud-provider endpoint is verified.
 
 ### P1 — image generation in active conversation
 
 - #132 provides ComfyUI runtime, durable request/job records, Room/SQLCipher metadata, encrypted media and same-conversation UI.
-- Android CI run #46254913865 on #145 HEAD passed the live API 33 Android/Core/ComfyUI v0.46.0 CPU E2E. The same conversation received a deterministic EmptyImage → SaveImage job at 64×64.
-- The live test verified job/result history, PNG signature/dimensions/SHA-256, SQLCipher integrity/WAL, independent database reopen and AES-GCM media readback.
-- Backend CI run #46254913849 passed targeted regression coverage for queued-only cancellation, ambiguous submission non-retry, duplicate idempotency, service-restart recovery and encrypted result history.
-- This is not SDXL inference or GPU verification. Gate: execute the existing `lila.sdxl.v1` workflow with a real checkpoint on the user's RTX 5060 Ti and validate the full display/history flow on a physical Android device.
+- Exact-head Android CI #46320982330 passed 6/6 on #132 HEAD `f0fb9f74...`; refreshed #145 HEAD `ea0859f...` also passed Android CI #46326872679 7/7, including authenticated ComfyUI v0.46.0 CPU lifecycle and live Android/Core E2E.
+- The deterministic EmptyImage→SaveImage CPU path verifies job/result history, PNG metadata, encrypted media and independent database reopen. It does not prove SDXL inference or GPU performance.
+- Physical Android image acceptance and SDXL inference on RTX 5060 Ti remain open.
 
 ## Agentic Runtime
 
@@ -152,3 +150,12 @@ Never advance a feature status just because a branch contains source code. Disti
 - Tests include owner isolation, restart persistence, ciphertext tamper rejection, rate limiting, selection restoration, disabled/deleted provider behavior, idempotent replay, ambiguous outcome handling, a real loopback socket smoke and native Ollama adapter contracts. They do **not** establish a live LM Studio process, user Windows endpoint or cloud-provider acceptance.
 - PR #130 is now 79 ahead / 11 behind #129 and is the next blocker. Its previous Android CI remains historical for its old ancestry. #132 and #145 are aligned with their immediate parents but must inherit the new #129 root and rerun exact-head Android/Backend E2E before their earlier identity/ComfyUI evidence can be reused.
 - The older #145 Live API 33 E2E remains evidence for its prior SHA only; it is not acceptance of the refreshed ancestry. No P0/P1 status is promoted to Integrated or Verified. Agentic Runtime Phase 1 remains gated.
+
+
+## Live branch synchronization — 2026-11-30 04:03 MSK
+
+- #130 HEAD `8867113c754c9b02187e56339608a66206ac832c`: exact-head Android runs #46314989108 and #46314995483 PASS 5/5 each; 80 ahead / 0 behind #129.
+- #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`: exact-head Android CI #46320982330 PASS 6/6; 164 ahead / 0 behind #130.
+- #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`: Backend CI #46326872686 PASS; Android CI #46326872679 PASS 7/7; 24 ahead / 0 behind #132. Android run duration 22m31s, below the 30-minute threshold.
+- #146 current HEAD `28aec0e7c75ab6fec684b175538eea237aa60cc2`: exact-head Android CI #46310601661 PASS 3/3; 38 ahead / 0 behind main.
+- All active product branches remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No merge or integration into main is claimed. Agentic Runtime Phase 1 remains gated behind P0/P1 acceptance.
