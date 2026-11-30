@@ -15,7 +15,8 @@ data class ConversationMessageEntity(
     val characterId: String,
     val role: String,
     val content: String,
-    val createdAtEpochMillis: Long
+    val createdAtEpochMillis: Long,
+    val identityRevision: String? = null
 )
 
 fun ConversationMessageEntity.toDomain() = ConversationMessage(
@@ -23,7 +24,8 @@ fun ConversationMessageEntity.toDomain() = ConversationMessage(
     characterId = characterId,
     role = MessageRole.valueOf(role),
     content = content,
-    createdAtEpochMillis = createdAtEpochMillis
+    createdAtEpochMillis = createdAtEpochMillis,
+    identityRevision = identityRevision
 )
 
 fun ConversationMessage.toEntity() = ConversationMessageEntity(
@@ -31,5 +33,6 @@ fun ConversationMessage.toEntity() = ConversationMessageEntity(
     characterId = characterId,
     role = role.name,
     content = content,
-    createdAtEpochMillis = createdAtEpochMillis
+    createdAtEpochMillis = createdAtEpochMillis,
+    identityRevision = identityRevision
 )

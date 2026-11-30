@@ -54,6 +54,7 @@ class CoreTurnService:
                 assistant_message=response.text,
                 provider_id=response.provider_id,
                 model_id=response.model_id,
+                identity_revision=response.identity_revision,
                 fallback_from_provider_id=response.fallback_from_provider_id,
                 fallback_from_model_id=response.fallback_from_model_id,
                 fallback_reason=response.fallback_reason,
@@ -147,4 +148,21 @@ class CoreTurnService:
             raise ModelAdapterContractError(
                 "The model adapter returned a response for a different conversation."
             )
-        return response
+        if response.identity_provenance is not None:
+            raise ModelAdapterContractError(
+                "The model adapter cannot supply Core identity provenance."
+            )
+        if response.agent_id not in (None, context.identity.agent_id) or response.identity_revision not in (
+            None,
+            context.identity.identity_revision,
+        ):
+            raise ModelAdapterContractError(
+                "The model adapter returned mismatched Core identity metadata."
+            )
+        return response.model_copy(
+            update={
+                "agent_id": context.identity.agent_id,
+                "identity_revision": context.identity.identity_revision,
+                "identity_provenance": "canonical",
+            }
+        )

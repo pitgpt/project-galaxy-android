@@ -4,6 +4,7 @@ from pydantic import ValidationError
 from galaxy_backend.lila_core.context import ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnRequest
 from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 
 
 class FakeHistoryReader:
@@ -49,7 +50,7 @@ async def test_context_assembly_scopes_reads_to_authenticated_principal():
     memories = FakeMemoryReader(
         [MemorySnippet(memory_id="memory-1", content="Пользователь предпочитает русский язык.")]
     )
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
     request = CoreTurnRequest(conversation_id="conversation-42", message="Продолжим?")
 
     result = await assembler.assemble(request, principal_id="jwt-subject-7")
@@ -69,6 +70,8 @@ async def test_context_assembly_scopes_reads_to_authenticated_principal():
         }
     ]
     assert result.conversation_id == "conversation-42"
+    assert result.identity.agent_id == PRIMARY_IDENTITY.agent_id
+    assert result.identity.identity_revision == PRIMARY_IDENTITY.identity_revision
 
 
 @pytest.mark.asyncio
@@ -82,7 +85,7 @@ async def test_context_keeps_memory_separate_and_appends_current_message():
     memories = FakeMemoryReader(
         [MemorySnippet(memory_id="m-1", content="Любит обсуждать Project Galaxy.")]
     )
-    result = await ContextAssembler(history, memories).assemble(
+    result = await ContextAssembler(history, memories, CanonicalIdentityRepository()).assemble(
         CoreTurnRequest(conversation_id="conv-1", message="Вернёмся к проекту."),
         principal_id="user-1",
     )
@@ -119,6 +122,7 @@ async def test_context_clamps_over_returned_history_and_memory_results():
     result = await ContextAssembler(
         history,
         memories,
+        CanonicalIdentityRepository(),
         history_limit=2,
         memory_limit=1,
     ).assemble(
@@ -141,6 +145,7 @@ async def test_zero_memory_limit_skips_memory_lookup():
     result = await ContextAssembler(
         history,
         memories,
+        CanonicalIdentityRepository(),
         history_limit=0,
         memory_limit=0,
     ).assemble(
@@ -158,7 +163,7 @@ async def test_zero_memory_limit_skips_memory_lookup():
 async def test_blank_authenticated_principal_is_rejected_before_storage_access():
     history = FakeHistoryReader()
     memories = FakeMemoryReader()
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
 
     with pytest.raises(ValueError, match="authenticated subject"):
         await assembler.assemble(
@@ -175,7 +180,7 @@ async def test_history_failure_aborts_context_assembly_before_memory_search():
     history_error = RuntimeError("history unavailable")
     history = FakeHistoryReader(error=history_error)
     memories = FakeMemoryReader()
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
 
     with pytest.raises(RuntimeError, match="history unavailable"):
         await assembler.assemble(
@@ -200,6 +205,27 @@ def test_context_limits_are_bounded(history_limit, memory_limit):
         ContextAssembler(
             FakeHistoryReader(),
             FakeMemoryReader(),
+            CanonicalIdentityRepository(),
             history_limit=history_limit,
             memory_limit=memory_limit,
         )
+
+
+@pytest.mark.asyncio
+async def test_identity_failure_aborts_before_owner_history_or_memory_reads():
+    class FailingIdentityRepository:
+        def get_primary_identity(self):
+            raise RuntimeError("private identity source failure")
+
+    history = FakeHistoryReader()
+    memories = FakeMemoryReader()
+    assembler = ContextAssembler(history, memories, FailingIdentityRepository())
+
+    with pytest.raises(RuntimeError, match="private identity source failure"):
+        await assembler.assemble(
+            CoreTurnRequest(conversation_id="conv-1", message="Привет"),
+            principal_id="user-1",
+        )
+
+    assert history.calls == []
+    assert memories.calls == []

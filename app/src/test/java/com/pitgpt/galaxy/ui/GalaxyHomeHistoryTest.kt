@@ -156,6 +156,39 @@ class GalaxyHomeHistoryTest {
         assertEquals(null, conversationMessageMemoryContent(oversizedMessage, "Лила"))
     }
 
+    @Test
+    fun mergePreservesLocalIdentityRevisionForLegacyHistoryAndUsesRemoteRevisionWhenPresent() {
+        val characterId = "owner:partition:galaxy.default"
+        val conversationId = "00000000-0000-4000-8000-000000000406"
+        val localRevision = "a".repeat(64)
+        val remoteRevision = "b".repeat(64)
+        val local = listOf(
+            ConversationMessage(
+                id = "local-legacy-assistant",
+                characterId = characterId,
+                role = MessageRole.CHARACTER,
+                content = "legacy answer",
+                createdAtEpochMillis = 1_001L,
+                identityRevision = localRevision
+            )
+        )
+        val remote = listOf(
+            LilaHistoryMessage(1, "assistant", "legacy answer", 1_001L),
+            LilaHistoryMessage(
+                sequence = 2,
+                role = "assistant",
+                content = "new answer",
+                createdAtEpochMillis = 1_002L,
+                identityRevision = remoteRevision
+            )
+        )
+
+        val merged = mergeRemoteHistory(characterId, conversationId, local, remote)
+
+        assertEquals(localRevision, merged[0].identityRevision)
+        assertEquals(remoteRevision, merged[1].identityRevision)
+    }
+
     private fun imageJob(
         jobId: String,
         state: String,
@@ -309,7 +342,8 @@ class GalaxyHomeHistoryTest {
             fallbackUsed = true,
             fallbackFromProviderId = "primary-provider",
             fallbackFromModelId = "primary-model",
-            fallbackReason = "primary_connection_unavailable"
+            fallbackReason = "primary_connection_unavailable",
+            identityRevision = "c".repeat(64)
         )
         val noticeText = lilaFallbackNoticeText(
             fallbackUsed = fallback.fallbackUsed,
@@ -340,6 +374,7 @@ class GalaxyHomeHistoryTest {
         assertEquals(3, merged.size)
         assertEquals(MessageRole.CHARACTER, merged[1].role)
         assertEquals("Ответ резервной модели", merged[1].content)
+        assertEquals(fallback.identityRevision, merged[1].identityRevision)
         assertEquals(MessageRole.SYSTEM, merged[2].role)
         assertEquals("local-fallback-notice", merged[2].id)
         assertEquals(noticeText, merged[2].content)

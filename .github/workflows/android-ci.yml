@@ -130,7 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      RUN_LILA_ANDROID_E2E: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/feature/galaxy-lila-comfyui-full-integration') || (github.event_name == 'pull_request' && github.head_ref == 'feature/galaxy-lila-comfyui-full-integration') }}
+      # Run the full vertical E2E on the integration branch and PRs stacked directly on it.
+      RUN_LILA_ANDROID_E2E: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/feature/galaxy-lila-comfyui-full-integration') || (github.event_name == 'pull_request' && (github.head_ref == 'feature/galaxy-lila-comfyui-full-integration' || github.base_ref == 'feature/galaxy-lila-comfyui-full-integration')) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

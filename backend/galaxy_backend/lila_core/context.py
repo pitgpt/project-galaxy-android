@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contracts import CoreTurnRequest
+from .identity import CanonicalIdentityRepository, IdentityRepository, IdentitySnapshot
 from .memory import (
     ConversationHistoryReader,
     ConversationMessage,
@@ -19,6 +20,7 @@ class AssembledContext(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     conversation_id: str = Field(min_length=1, max_length=128)
+    identity: IdentitySnapshot
     messages: tuple[ConversationMessage, ...]
     relevant_memories: tuple[MemorySnippet, ...] = ()
 
@@ -30,6 +32,7 @@ class ContextAssembler:
         self,
         history_reader: ConversationHistoryReader,
         memory_reader: MemoryReader,
+        identity_repository: IdentityRepository,
         *,
         history_limit: int = 20,
         memory_limit: int = 8,
@@ -41,6 +44,7 @@ class ContextAssembler:
 
         self._history_reader = history_reader
         self._memory_reader = memory_reader
+        self._identity_repository = identity_repository
         self._history_limit = history_limit
         self._memory_limit = memory_limit
 
@@ -59,6 +63,12 @@ class ContextAssembler:
             raise ValueError("principal_id must be a non-empty authenticated subject")
         if len(principal_id) > 256:
             raise ValueError("principal_id exceeds the supported length")
+
+        # Identity is resolved and digest-validated before any owner data is read.
+        # Failure is fail-closed: no generic/provider persona is substituted.
+        identity = IdentitySnapshot.model_validate(
+            self._identity_repository.get_primary_identity()
+        )
 
         history: tuple[ConversationMessage, ...] = ()
         if self._history_limit:
@@ -94,6 +104,7 @@ class ContextAssembler:
         )
         return AssembledContext(
             conversation_id=request.conversation_id,
+            identity=identity,
             messages=history + (current_message,),
             relevant_memories=memories,
         )

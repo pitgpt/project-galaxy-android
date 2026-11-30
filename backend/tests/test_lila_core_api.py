@@ -11,6 +11,7 @@ from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.context import ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -58,6 +59,7 @@ class RecordingHistoryReader:
         self.calls = []
         self.appended_turns = []
         self.model_identities = []
+        self.identity_revisions = []
 
     async def load_recent_messages(self, *, principal_id, conversation_id, limit):
         self.calls.append((principal_id, conversation_id, limit))
@@ -70,11 +72,12 @@ class RecordingHistoryReader:
 
     async def append_turn(
         self, *, principal_id, conversation_id, user_message, assistant_message,
-        provider_id=None, model_id=None, fallback_from_provider_id=None,
-        fallback_from_model_id=None, fallback_reason=None
+        provider_id=None, model_id=None, identity_revision=None,
+        fallback_from_provider_id=None, fallback_from_model_id=None, fallback_reason=None
     ):
         self.appended_turns.append((principal_id, conversation_id, user_message, assistant_message))
         self.model_identities.append((provider_id, model_id))
+        self.identity_revisions.append(identity_revision)
 
 
 class RecordingMemoryReader:
@@ -151,7 +154,7 @@ def build_service(*, adapter=None):
     history = RecordingHistoryReader()
     memories = RecordingMemoryReader()
     model = adapter or RecordingModelAdapter()
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
     service = CoreTurnService(assembler, model, history)
     return service, history, memories, model
 
@@ -162,6 +165,7 @@ def make_client(
     history_reader=None,
     provider_adapter=None,
     lila_store=None,
+    identity_repository=None,
 ):
     app = create_app(
         settings=make_settings(),
@@ -172,6 +176,7 @@ def make_client(
         lila_history_reader=history_reader,
         lila_provider_adapter=provider_adapter,
         lila_store=lila_store,
+        lila_identity_repository=identity_repository,
     )
     return TestClient(app)
 
@@ -227,7 +232,11 @@ def test_lila_turn_uses_jwt_subject_and_returns_typed_avatar_events():
     assert body["emotion"] == "happy"
     assert body["provider_id"] == "test-provider"
     assert body["model_id"] == "test-model"
+    assert body["agent_id"] == PRIMARY_IDENTITY.agent_id
+    assert body["identity_revision"] == PRIMARY_IDENTITY.identity_revision
+    assert body["identity_provenance"] == "canonical"
     assert history.model_identities == [("test-provider", "test-model")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
     assert body["avatar_events"][0]["type"] == "avatar.emotion"
     assert limiter.calls == ["user-a"]
     assert history.calls == [("user-a", "conversation-1", 20)]
@@ -419,7 +428,7 @@ def test_production_requires_shared_redis_for_lila_turn_limits():
 def build_persistent_service(database_path, *, adapter=None):
     store = SqliteLilaStore(database_path, STORE_KEY)
     model = adapter or RecordingModelAdapter()
-    service = CoreTurnService(ContextAssembler(store, store), model, store)
+    service = CoreTurnService(ContextAssembler(store, store, CanonicalIdentityRepository()), model, store)
     return service, store, model
 
 
@@ -431,11 +440,18 @@ def test_idempotency_replays_the_committed_response_without_calling_model_twice(
         "Idempotency-Key": key,
     }
 
-    with make_client(service) as client:
+    with make_client(service, lila_store=store) as client:
         first = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
         replay = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
+        status = client.get(
+            f"/v1/lila/conversations/conversation-1/turns/{key}",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
 
     assert first.status_code == replay.status_code == 200
+    assert status.status_code == 200
+    assert first.json()["identity_provenance"] == "canonical"
+    assert status.json()["response"]["identity_provenance"] == "canonical"
     assert first.json() == replay.json()
     assert len(adapter.contexts) == 1
     history = asyncio.run(store.load_recent_messages(
@@ -610,6 +626,7 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
             fallback_from_provider_id="primary-provider" if index == 2 else None,
             fallback_from_model_id="primary-model" if index == 2 else None,
             fallback_reason="primary_connection_unavailable" if index == 2 else None,
+            identity_revision=f"{index + 1:064x}",
         ))
     asyncio.run(store.append_turn(
         principal_id="user-b",
@@ -655,6 +672,8 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
     assert first.json()["messages"][1]["fallback_from_model_id"] == "primary-model"
     assert first.json()["messages"][1]["fallback_reason"] == "primary_connection_unavailable"
     assert first.json()["messages"][0]["fallback_used"] is False
+    assert first.json()["messages"][0]["identity_revision"] is None
+    assert first.json()["messages"][1]["identity_revision"] == f"{3:064x}"
     assert first.json()["next_before_sequence"] == 5
     assert [item["content"] for item in second.json()["messages"]] == [
         "user-1", "assistant-1"
@@ -667,6 +686,7 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
     assert [item["content"] for item in other_owner.json()["messages"]] == [
         "owner-b-private", "owner-b-answer"
     ]
+    assert all(item["identity_revision"] is None for item in other_owner.json()["messages"])
     assert "owner-b-private" not in [
         item["content"]
         for page in (first.json(), second.json(), third.json())
@@ -977,3 +997,63 @@ def test_lila_memory_search_without_query_lists_recent_owner_scoped_memories(tmp
     assert [item["memory_id"] for item in recent_b.json()["memories"]] == [
         "owner-b-only"
     ]
+
+
+
+def test_lila_identity_endpoint_requires_bearer_authentication():
+    with make_client() as client:
+        response = client.get("/v1/lila/identity")
+
+    assert response.status_code == 401
+
+
+def test_lila_identity_is_identical_for_authenticated_owners_and_excludes_user_preferences():
+    with make_client() as client:
+        owner_a = client.get(
+            "/v1/lila/identity",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        owner_b = client.get(
+            "/v1/lila/identity",
+            headers={"Authorization": "Bearer user-b-token"},
+        )
+
+    assert owner_a.status_code == owner_b.status_code == 200
+    assert owner_a.json() == owner_b.json()
+    assert owner_a.headers["cache-control"] == "no-store"
+    assert owner_a.json()["agent_id"] == "lila.primary"
+    assert owner_a.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision
+    assert len(owner_a.json()["identity_revision"]) == 64
+    assert "principal_id" not in owner_a.json()
+    assert "long_term_goals" not in owner_a.json()
+    assert "decision_preferences" not in owner_a.json()
+
+
+def test_lila_identity_endpoint_fails_closed_without_generic_or_bundled_fallback():
+    class FailingIdentityRepository:
+        def get_primary_identity(self):
+            raise RuntimeError("private identity storage detail")
+
+    with make_client(identity_repository=FailingIdentityRepository()) as client:
+        response = client.get(
+            "/v1/lila/identity",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Lila identity is temporarily unavailable"
+    assert "private identity storage detail" not in response.text
+
+
+def test_lila_turn_response_contains_core_owned_identity_revision():
+    service, _, _, _ = build_service()
+    with make_client(service=service) as client:
+        response = client.post(
+            "/v1/lila/turns",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"conversation_id": "identity-chat", "message": "Привет"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["agent_id"] == "lila.primary"
+    assert response.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision

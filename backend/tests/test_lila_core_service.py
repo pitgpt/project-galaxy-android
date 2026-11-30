@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from galaxy_backend.lila_core.context import AssembledContext, ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnRequest, CoreTurnResponse
 from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 from galaxy_backend.lila_core.adapters import (
     ModelProviderConnectionUnavailable,
     ModelProviderRejected,
@@ -21,6 +22,7 @@ class FakeHistoryReader:
         self.calls = []
         self.appended_turns = []
         self.model_identities = []
+        self.identity_revisions = []
         self.reservations = set()
 
     async def reserve_idempotent_turn(
@@ -44,6 +46,7 @@ class FakeHistoryReader:
             assistant_message=assistant_message,
             provider_id=response.provider_id,
             model_id=response.model_id,
+            identity_revision=response.identity_revision,
             fallback_from_provider_id=response.fallback_from_provider_id,
             fallback_from_model_id=response.fallback_from_model_id,
             fallback_reason=response.fallback_reason,
@@ -62,11 +65,12 @@ class FakeHistoryReader:
 
     async def append_turn(
         self, *, principal_id, conversation_id, user_message, assistant_message,
-        provider_id=None, model_id=None, fallback_from_provider_id=None,
-        fallback_from_model_id=None, fallback_reason=None
+        provider_id=None, model_id=None, identity_revision=None,
+        fallback_from_provider_id=None, fallback_from_model_id=None, fallback_reason=None
     ):
         self.appended_turns.append((principal_id, conversation_id, user_message, assistant_message))
         self.model_identities.append((provider_id, model_id))
+        self.identity_revisions.append(identity_revision)
         if self.append_error is not None:
             raise self.append_error
 
@@ -107,7 +111,7 @@ def build_service(*, history=None, memories=None, adapter=None):
         [MemorySnippet(memory_id="memory-1", content="Важное воспоминание")]
     )
     adapter = adapter or FakeModelAdapter()
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
     return CoreTurnService(assembler, adapter, history), history, memories, adapter
 
 
@@ -123,11 +127,15 @@ async def test_service_passes_authenticated_bounded_context_to_adapter():
 
     assert response.conversation_id == request.conversation_id
     assert response.text == "Ответ Лилы"
+    assert response.agent_id == PRIMARY_IDENTITY.agent_id
+    assert response.identity_revision == PRIMARY_IDENTITY.identity_revision
+    assert response.identity_provenance == "canonical"
     assert history.appended_turns == [
         ("jwt-subject-1", "conversation-1", "Продолжим разговор?", "Ответ Лилы")
     ]
     assert history.calls == [("jwt-subject-1", "conversation-1", 20)]
     assert history.model_identities == [(None, None)]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
     assert memories.calls == [("jwt-subject-1", "Продолжим разговор?", 8)]
     assert len(adapter.contexts) == 1
     context = adapter.contexts[0]
@@ -157,6 +165,7 @@ async def test_service_persists_provider_and_model_identity_with_the_assistant_t
     )
 
     assert history.model_identities == [("cloud-primary", "model-a")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
 
 
 @pytest.mark.asyncio
@@ -307,6 +316,7 @@ async def test_pre_send_connection_failure_releases_reservation_and_allows_safe_
     assert adapter.calls == 2
     assert history.reservations == set()
     assert history.model_identities == [("cloud-primary", "model-a")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
 
 
 @pytest.mark.asyncio
@@ -327,3 +337,53 @@ async def test_ambiguous_provider_failure_keeps_idempotency_reservation():
     assert history.reservations == {
         ("user-1", "conversation-1", "00000000-0000-4000-8000-000000000127")
     }
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_provider_attempt_to_spoof_core_identity_revision():
+    forged_response = CoreTurnResponse(
+        conversation_id="conversation-1",
+        text="Ответ",
+        agent_id="lila.primary",
+        identity_revision="0" * 64,
+    )
+    service, _, _, _ = build_service(adapter=FakeModelAdapter(response=forged_response))
+
+    with pytest.raises(ModelAdapterContractError, match="mismatched Core identity metadata"):
+        await service.handle(
+            CoreTurnRequest(conversation_id="conversation-1", message="Привет"),
+            principal_id="jwt-subject-1",
+        )
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_provider_attempt_to_spoof_core_identity_provenance():
+    forged_response = CoreTurnResponse(
+        conversation_id="conversation-1",
+        text="Ответ",
+        identity_provenance="legacy_unattributed",
+    )
+    service, _, _, _ = build_service(adapter=FakeModelAdapter(response=forged_response))
+
+    with pytest.raises(ModelAdapterContractError, match="cannot supply Core identity provenance"):
+        await service.handle(
+            CoreTurnRequest(conversation_id="conversation-1", message="Привет"),
+            principal_id="jwt-subject-1",
+        )
+
+
+def test_core_turn_response_rejects_inconsistent_identity_provenance():
+    with pytest.raises(ValidationError, match="canonical identity provenance"):
+        CoreTurnResponse(
+            conversation_id="conversation-1",
+            text="Ответ",
+            identity_provenance="canonical",
+        )
+    with pytest.raises(ValidationError, match="legacy identity provenance"):
+        CoreTurnResponse(
+            conversation_id="conversation-1",
+            text="Ответ",
+            agent_id="lila.primary",
+            identity_revision="a" * 64,
+            identity_provenance="legacy_unattributed",
+        )

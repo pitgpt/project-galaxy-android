@@ -13,11 +13,19 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 
+enum class LilaIdentityProvenance {
+    CANONICAL,
+    LEGACY_UNATTRIBUTED
+}
+
 data class LilaTurnResult(
     val conversationId: String,
     val text: String,
     val providerId: String?,
     val modelId: String?,
+    val agentId: String?,
+    val identityRevision: String?,
+    val identityProvenance: LilaIdentityProvenance,
     val fallbackUsed: Boolean = false,
     val fallbackFromProviderId: String? = null,
     val fallbackFromModelId: String? = null,
@@ -40,7 +48,8 @@ data class LilaHistoryMessage(
     val fallbackUsed: Boolean = false,
     val fallbackFromProviderId: String? = null,
     val fallbackFromModelId: String? = null,
-    val fallbackReason: String? = null
+    val fallbackReason: String? = null,
+    val identityRevision: String? = null
 ) {
     val displayModelLabel: String?
         get() = listOfNotNull(providerId, modelId)
@@ -227,6 +236,7 @@ class HttpLilaTurnProvider(
                     throw GalaxyApiException(null, "Сервис Lila вернул пустой или слишком длинный ответ.")
                 }
 
+                val identity = parseIdentityMetadata(payload)
                 val providerId = optionalString(payload, "provider_id", 64)
                 val modelId = optionalString(payload, "model_id", 256)
                 val fallback = parseFallbackDisclosure(payload, "assistant", providerId, modelId)
@@ -235,6 +245,9 @@ class HttpLilaTurnProvider(
                     text = assistantText,
                     providerId = providerId,
                     modelId = modelId,
+                    agentId = identity.agentId,
+                    identityRevision = identity.identityRevision,
+                    identityProvenance = identity.provenance,
                     fallbackUsed = fallback.used,
                     fallbackFromProviderId = fallback.fromProviderId,
                     fallbackFromModelId = fallback.fromModelId,
@@ -353,6 +366,7 @@ class HttpLilaTurnProvider(
                     ) {
                         return null
                     }
+                    val identity = parseIdentityMetadata(response)
                     val providerId = optionalString(response, "provider_id", 64)
                     val modelId = optionalString(response, "model_id", 256)
                     val fallback = parseFallbackDisclosure(response, "assistant", providerId, modelId)
@@ -363,6 +377,9 @@ class HttpLilaTurnProvider(
                             text = assistantText,
                             providerId = providerId,
                             modelId = modelId,
+                            agentId = identity.agentId,
+                                    identityRevision = identity.identityRevision,
+                            identityProvenance = identity.provenance,
                             fallbackUsed = fallback.used,
                             fallbackFromProviderId = fallback.fromProviderId,
                             fallbackFromModelId = fallback.fromModelId,
@@ -529,6 +546,7 @@ class HttpLilaTurnProvider(
                 val providerId = optionalString(item, "provider_id", 64)
                 val modelId = optionalString(item, "model_id", 256)
                 val fallback = parseFallbackDisclosure(item, role, providerId, modelId)
+                val identityRevision = parseHistoryIdentityRevision(item, role)
                 if (sequence <= previousSequence ||
                     role !in setOf("user", "assistant") ||
                     content.isBlank() || content.length > MAX_ASSISTANT_TEXT_CHARS ||
@@ -547,7 +565,8 @@ class HttpLilaTurnProvider(
                     fallbackUsed = fallback.used,
                     fallbackFromProviderId = fallback.fromProviderId,
                     fallbackFromModelId = fallback.fromModelId,
-                    fallbackReason = fallback.reason
+                    fallbackReason = fallback.reason,
+                    identityRevision = identityRevision
                 )
                 previousSequence = sequence
             }
@@ -579,6 +598,56 @@ class HttpLilaTurnProvider(
         val messages: List<LilaHistoryMessage>,
         val nextBeforeSequence: Long?
     )
+
+    private data class IdentityMetadata(
+        val agentId: String?,
+        val identityRevision: String?,
+        val provenance: LilaIdentityProvenance
+    )
+
+    private fun parseHistoryIdentityRevision(payload: JSONObject, role: String): String? {
+        if (payload.isNull("identity_revision")) return null
+        val revision = payload.opt("identity_revision") as? String
+        if (
+            role != "assistant" ||
+            revision == null ||
+            !revision.matches(Regex("^[a-f0-9]{64}$"))
+        ) {
+            throw GalaxyApiException(null, "Сервис Lila вернул некорректную revision истории.")
+        }
+        return revision
+    }
+
+    private fun parseIdentityMetadata(payload: JSONObject): IdentityMetadata {
+        fun readIdentityString(key: String, maxLength: Int): String? {
+            if (!payload.has(key) || payload.isNull(key)) return null
+            val value = payload.opt(key) as? String
+                ?: throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+            if (value.isBlank() || value.length > maxLength) {
+                throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+            }
+            return value
+        }
+
+        val agentId = readIdentityString("agent_id", 64)
+        val identityRevision = readIdentityString("identity_revision", 64)
+        val provenance = readIdentityString("identity_provenance", 32)
+        if (provenance == "legacy_unattributed") {
+            if (agentId != null || identityRevision != null) {
+                throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+            }
+            return IdentityMetadata(null, null, LilaIdentityProvenance.LEGACY_UNATTRIBUTED)
+        }
+        if (
+            (provenance != null && provenance != "canonical") ||
+            agentId != "lila.primary" ||
+            identityRevision == null ||
+            !identityRevision.matches(Regex("^[a-f0-9]{64}$"))
+        ) {
+            throw GalaxyApiException(null, "Сервис Lila вернул некорректную идентичность.")
+        }
+        return IdentityMetadata(agentId, identityRevision, LilaIdentityProvenance.CANONICAL)
+    }
 
     private data class FallbackDisclosure(
         val used: Boolean,

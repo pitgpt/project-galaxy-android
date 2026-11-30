@@ -11,6 +11,7 @@ from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.adapters import ModelProviderConnectionUnavailable
 from galaxy_backend.lila_core.context import AssembledContext
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
+from galaxy_backend.lila_core.identity import PRIMARY_IDENTITY
 from galaxy_backend.lila_core.memory import MemorySnippet
 from galaxy_backend.lila_core.openai_compatible import ModelProviderUnavailable
 from galaxy_backend.lila_core.provider_routing import (
@@ -194,10 +195,12 @@ def test_schema_v4_migration_preserves_history_and_adds_provider_catalog(tmp_pat
     ]
     assert memories[0].content == "memory survives"
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     assert database.execute(
         "SELECT COUNT(*) FROM lila_providers"
     ).fetchone()[0] == 1
+    columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
+    assert "identity_revision" in columns
     database.close()
 
 
@@ -236,6 +239,11 @@ class FakeHttpClient:
         pass
 
 
+class FailingIdentityRepository:
+    def get_primary_identity(self):
+        raise RuntimeError("private identity repository diagnostic")
+
+
 class RecordingLimiter:
     def __init__(self, error=None):
         self.error = error
@@ -261,7 +269,7 @@ def make_settings(local_ports=DEFAULT_LOCAL_PROVIDER_PORTS):
     )
 
 
-def make_client(tmp_path, limiter=None, provider_http_client_factory=None, settings=None):
+def make_client(tmp_path, limiter=None, provider_http_client_factory=None, settings=None, identity_repository=None):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     app = create_app(
         settings=settings or make_settings(),
@@ -271,6 +279,7 @@ def make_client(tmp_path, limiter=None, provider_http_client_factory=None, setti
         lila_provider_registry=store,
         lila_provider_http_client_factory=provider_http_client_factory,
         lila_store=store,
+        lila_identity_repository=identity_repository,
     )
     return TestClient(app), store
 
@@ -710,7 +719,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
     assert providers[0]["provider_id"] == "cloud-main"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_conversation_models'"
     ).fetchone()[0] == 1
@@ -719,6 +728,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
         "fallback_from_provider_id",
         "fallback_from_model_id",
         "fallback_reason",
+        "identity_revision",
     }.issubset(columns)
     database.close()
 
@@ -1141,6 +1151,9 @@ def test_provider_chat_test_runs_one_completion_without_persisting_history(tmp_p
         payload = json.loads(request.content)
         assert payload["model"] == "model-a"
         assert payload["stream"] is False
+        assert payload["messages"][0]["role"] == "system"
+        assert PRIMARY_IDENTITY.persona in payload["messages"][0]["content"]
+        assert PRIMARY_IDENTITY.identity_revision in payload["messages"][0]["content"]
         assert payload["messages"][-1] == {
             "role": "user",
             "content": "Reply with exactly: LILA_OK",
@@ -1183,6 +1196,42 @@ def test_provider_chat_test_runs_one_completion_without_persisting_history(tmp_p
         limit=10,
     ))
     assert not history
+
+
+def test_provider_chat_test_fails_closed_before_provider_egress_when_identity_is_unavailable(tmp_path):
+    outbound = []
+    factory_calls = []
+
+    async def handler(request):
+        outbound.append(request)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "unexpected"}}]},
+        )
+
+    client, _ = make_client(
+        tmp_path,
+        provider_http_client_factory=make_provider_http_client_factory(handler, factory_calls),
+        identity_repository=FailingIdentityRepository(),
+    )
+    with client:
+        created = client.post(
+            "/v1/lila/providers",
+            headers=auth(),
+            json=create_payload(),
+        )
+        tested = client.post(
+            "/v1/lila/providers/cloud-main/test-chat",
+            headers=auth(),
+        )
+
+    assert created.status_code == 200
+    assert tested.status_code == 503
+    assert tested.json() == {"detail": "Lila identity is temporarily unavailable"}
+    assert "private identity repository diagnostic" not in tested.text
+    assert "provider-secret-value" not in tested.text
+    assert outbound == []
+    assert factory_calls == []
 
 
 def test_provider_chat_test_refuses_disabled_provider_without_egress(tmp_path):
@@ -1521,6 +1570,8 @@ def test_turn_result_status_is_owner_and_conversation_scoped_and_replays_complet
         )
         response = CoreTurnResponse(
             conversation_id="conversation-status",
+            agent_id=PRIMARY_IDENTITY.agent_id,
+            identity_revision=PRIMARY_IDENTITY.identity_revision,
             text="Ответ, сохранённый до потери HTTP-соединения",
             provider_id="cloud-primary",
             model_id="model-a",
@@ -1549,6 +1600,9 @@ def test_turn_result_status_is_owner_and_conversation_scoped_and_replays_complet
         "status": "completed",
         "response": {
             "conversation_id": "conversation-status",
+            "agent_id": PRIMARY_IDENTITY.agent_id,
+            "identity_revision": PRIMARY_IDENTITY.identity_revision,
+            "identity_provenance": "canonical",
             "text": "Ответ, сохранённый до потери HTTP-соединения",
             "emotion": "neutral",
             "avatar_events": [],
@@ -1576,6 +1630,8 @@ def test_turn_result_status_survives_store_recreation(tmp_path):
     assert run(first.reserve_idempotent_turn(**values)) is None
     response = CoreTurnResponse(
         conversation_id="conversation-restart",
+        agent_id=PRIMARY_IDENTITY.agent_id,
+        identity_revision=PRIMARY_IDENTITY.identity_revision,
         text="durable response",
         provider_id="local-ollama",
         model_id="qwen-local",
@@ -1594,7 +1650,9 @@ def test_turn_result_status_survives_store_recreation(tmp_path):
     ))
 
     assert status == "completed"
-    assert recovered == response
+    assert recovered == response.model_copy(
+        update={"identity_provenance": "canonical"}
+    )
 
 
 
@@ -1970,7 +2028,7 @@ def _fallback_resolver(records, selection, handler):
 
 
 def _fallback_context():
-    return AssembledContext(conversation_id="conversation-1", messages=())
+    return AssembledContext(identity=PRIMARY_IDENTITY, conversation_id="conversation-1", messages=())
 
 
 def test_explicit_fallback_runs_only_after_pre_send_connection_failure():
@@ -2196,12 +2254,13 @@ def test_schema_v6_migration_adds_fallback_history_columns_without_data_loss(tmp
     run(migrated.initialize())
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert {
         "fallback_from_provider_id",
         "fallback_from_model_id",
         "fallback_reason",
+        "identity_revision",
     }.issubset(columns)
     row = database.execute(
         "SELECT provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason "
