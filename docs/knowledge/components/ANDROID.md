@@ -93,3 +93,11 @@ This is Draft-stack emulator CI, not a physical Android device. The UI consumer 
 4. Локальная история и Core history должны иметь явные правила синхронизации, conflict handling и owner scope.
 5. Все изменения Room schema сопровождаются migration tests и recovery tests.
 6. В документах различать JVM unit tests, emulator instrumentation и физическое устройство.
+
+
+## Latest exact-head verification — 2026-11-30 04:03 MSK
+
+- Current identity/client integration HEAD: PR #145 `ea0859f61892ebee09c9e92176888434d49616bb`; compare with #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`: 24 ahead / 0 behind.
+- Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679) passed 7/7 jobs, including instrumentation, live Android/Core E2E, ComfyUI CPU lifecycle and APK build. Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686) passed on the same HEAD.
+- Debug APK artifact [#15337176281](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679/artifacts/15337176281): 40,294,188 bytes; GitHub archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`; expires 2026-12-14 00:28:30 UTC.
+- This remains Draft-stack emulator CI, not a physical Android verification. SQLCipher migration/recovery, hardware Keystore, backup/restore, live LM Studio on user Windows, cloud provider, SDXL GPU and Desktop executable acceptance remain open.
