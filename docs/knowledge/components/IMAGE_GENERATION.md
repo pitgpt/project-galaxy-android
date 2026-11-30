@@ -56,9 +56,17 @@ The remaining environment acceptance gates are SDXL on the user's Windows/RTX 50
 
 ## Acceptance gates
 
-1. Exact-head CI on PR #145 HEAD `941ca2d`: PASS — Backend #168 (325 passed, 2 skipped) and Android #1050 (7/7 jobs).
-2. Android live E2E against Core and ComfyUI: PASS on API 33 emulator; CPU EmptyImage 64×64 only.
-3. Request submission, idempotent replay and same-conversation history: covered by live E2E. Queued-only cancellation, duplicate idempotency, ambiguous post-send non-retry and service-restart recovery: covered by passing backend regression tests in #168; physical-device lifecycle acceptance remains open.
+1. Exact-head CI on PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`: Backend #46326872686 PASS and Android #46326872679 PASS (7/7 jobs).
+2. Android live E2E against Core and ComfyUI: PASS on API 33 emulator at #145 exact HEAD `ea0859f...`; authenticated ComfyUI v0.46.0 CPU EmptyImage→SaveImage only.
+3. Request submission, idempotent replay and same-conversation history: covered by live E2E. Queued-only cancellation, duplicate idempotency, ambiguous post-send non-retry and service-restart recovery: covered by current backend regression coverage. Physical-device lifecycle acceptance remains open.
 4. SQLCipher integrity/WAL, per-message identity revision, independent database reopen and encrypted media readback: PASS in emulator E2E. Physical migration and backup/restore remain open.
 5. Physical Android device flow: OPEN.
 6. SDXL inference with a real checkpoint on RTX 5060 Ti: OPEN.
+
+
+## Exact-head image-generation validation — 2026-11-30 04:03 MSK
+
+- Current integration head PR #145: `ea0859f61892ebee09c9e92176888434d49616bb`; current ComfyUI parent #132: `f0fb9f74a7cc64759e54190c272946d3ad795e21`; live compare 24 ahead / 0 behind.
+- Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679) passed 7/7 jobs, including the authenticated ComfyUI CPU lifecycle and Live Ollama + llama.cpp + ComfyUI Android/Core E2E. Parent #132 Android CI [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) passed 6/6 on its exact head.
+- The E2E confirms same-conversation job/result correlation, encrypted result history, SQLCipher/WAL reopen and identity revision persistence on the current synchronized Draft stack. It uses deterministic CPU EmptyImage→SaveImage; no SDXL checkpoint inference, RTX 5060 Ti GPU performance or physical-device display is claimed.
+- Status: Implemented + exact-head CI-tested in OPEN / Draft #132/#145; not integrated into main; not target-device verified.
