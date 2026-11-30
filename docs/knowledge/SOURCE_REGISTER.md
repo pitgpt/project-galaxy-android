@@ -159,3 +159,13 @@ When adding a new subsystem:
 - Exact-head Android CI [#46310244082](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082): **3/3 PASS** — backend 22 passed / 1 warning, Android unit tests passed, Debug APK assembled and uploaded.
 - Artifact [#15329836932](https://github.com/pitgpt/project-galaxy-android/actions/runs/46310244082/artifacts/15329836932): 35,629,018 bytes; GitHub archive digest `sha256:c5d06de153bfe958d8ab5b9c5599d0ee84a265ec960882c3ba78478e91777344`.
 - The artifact is a CI build only; no physical-device validation is implied. PR #146 remains OPEN / Draft and is not integrated into main.
+
+
+## 2026-11-30 04:03 MSK — P0-B identity synchronization and exact-head evidence
+
+- PR #145: [Core-owned versioned Lila identity](https://github.com/pitgpt/project-galaxy-android/pull/145), branch `feature/lila-core-identity-snapshot`, HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, base #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`; live compare 24 ahead / 0 behind.
+- Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686): PASS on exact HEAD.
+- Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679): PASS 7/7 on exact HEAD; Android run duration 22m31s. Jobs include backend tests, Android unit/instrumentation, Windows PowerShell 5.1/7 self-tests, authenticated ComfyUI CPU lifecycle, live Ollama + llama.cpp + ComfyUI Android/Core E2E and Debug APK build.
+- APK artifact [#15337176281](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679/artifacts/15337176281): 40,294,188 bytes; archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`; expires 2026-12-14 00:28:30 UTC.
+- Current stack edges: #130→#129 80/0; #132→#130 164/0; #145→#132 24/0. PR #146 before this refresh was HEAD `28aec0e7c75ab6fec684b175538eea237aa60cc2`, 38/0 over main, with exact-head Android CI #46310601661 PASS 3/3.
+- Evidence boundary: Draft/emulator CI only. No physical Android, user-Windows LM Studio, live cloud provider, SDXL GPU or Desktop executable verification. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
