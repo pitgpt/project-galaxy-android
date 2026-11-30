@@ -57,11 +57,11 @@ Canonical identity is owned only by Lila Core:
 
 The snapshot is global. Owner-specific memories, project context, user goals and preferences stay in per-owner storage derived from validated JWT. Identity is digest-validated before owner history/memory is read; failure is explicit and fail-closed.
 
-Draft PR #145 HEAD `065d2cdb79686d30e201d7d26000cb622754b253` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
+Draft PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
 
 The Core durable history stores identity revision in SQLite schema 7→8. Android persists each assistant message's revision in encrypted Room history (schema 6→7); additive migration preserves older rows as NULL. Legacy remote rows retain locally stored revisions instead of erasing them.
 
-Exact-head Backend CI run #46254913849 passed (325 passed, 2 skipped, 1 warning). Android CI run #46254913865 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
+Exact-head Backend CI run #46326872686 passed. Android CI run #46326872679 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
 
 The Android repository is exposed through GalaxyApplication. GalaxyHome now offers a read-only identity-profile screen backed by that repository; failed reads are visible/retryable and never substitute a local profile. Two Compose tests cover rendering and fail-closed error/redaction/retry. Physical-device verification is not claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
 
@@ -161,3 +161,14 @@ Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integra
 - PR #130 is now **79 ahead / 11 behind** #129 (merge base old #129 HEAD); synchronize it next while preserving SQLCipher/Keystore/encrypted-media tests. #132 (163/0 over #130) and #145 (23/0 over #132) remain aligned only with their immediate parents and require sequential propagation plus new exact-head CI.
 
 Status: PR #129 Implemented + exact-head Backend CI-tested in OPEN / Draft; not integrated into main and not target-runtime verified.
+
+
+## Live exact-head validation — 2026-11-30 04:03 MSK
+
+- PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, branch `feature/lila-core-identity-snapshot`, is 24 ahead / 0 behind current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. The merge base equals the current #132 head.
+- Exact-head Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686): PASS.
+- Exact-head Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679): PASS, 7/7 jobs — backend tests, Android unit tests, instrumentation, Windows PowerShell 5.1/7 self-tests, authenticated ComfyUI CPU lifecycle, live Ollama + llama.cpp + ComfyUI Android/Core E2E, and Debug APK build.
+- The Android workflow ran from 00:06:05Z to 00:28:36Z (22m31s), below the 30-minute delay threshold. No job remains queued or in progress.
+- Live API 33 E2E is CI/emulator evidence only. It is not physical Android, user-Windows LM Studio, live cloud-provider, SDXL GPU or Desktop executable verification.
+- Ambiguous provider outcomes remain at-most-once: the status API exposes `outcome_unknown`, the reservation is not automatically released, and Android surfaces the warning instead of retrying a potentially billable generation.
+- PR #145 remains OPEN / Draft, not merged. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
