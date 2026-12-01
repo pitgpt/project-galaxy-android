@@ -1,6 +1,10 @@
 # Features Status
 
-**Срез:** 2026-11-30 04:03 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-12-01 04:03 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+
+## Текущий выбор Android chat integration — 2026-12-01
+
+PR #130 — каноническая Android chat/provider ветка активной цепочки #129→#130→#132→#145. PR #127 остаётся параллельной OPEN/Draft веткой и не должен автоматически сливаться или стековаться в #130: live compare показывает 116 ahead / 2 behind, а общие исходники/тесты в #130 содержат более позднюю provider/storage и pending-turn reconciliation реализацию. Сравнение зафиксировано в issue #144 comment [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835). Это выбор ветки для дальнейшей интеграции, а не merge/close PR.
 
 ## Как читать таблицу
 
@@ -20,11 +24,11 @@
 | Room/SQLCipher | В main Room не зашифрована | Encryption, migration/recovery, zeroizing helper в #130 и последующих ветках | Exact-head instrumentation, backup/restore и device validation |
 | FastAPI / Realtime credentials | Реализованы JWT validation, ephemeral token issuance, quota/session boundaries | Core API развивается рядом, оставаясь отдельной областью | Deployment, production identity provider, HTTPS, observability |
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
-| Lila Core contracts | Отсутствуют в main baseline | Foundation PR #116; Android chat #127 | Полный authenticated turn flow |
+| Lila Core contracts | Отсутствуют в main baseline | Foundation #116; parallel chat #127; canonical Android chat/provider stack #130 | Полный authenticated turn flow и target-device acceptance |
 | Context / history / memory | В main только локальные Room memory records и чат | Core context/memory/history slices #118–#126 | Cross-owner isolation, persistence, retention/export/delete |
 | Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
 | Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`; Backend CI #46326872686 PASS, Android CI #46326872679 PASS 7/7 | Physical Android acceptance; same identity revision already exercised across Ollama, llama.cpp, explicit fallback, remote history and encrypted Room in API 33 E2E |
-| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...` and #145 HEAD `ea0859f...`; Android CI #46320982330 PASS 6/6 and #46326872679 PASS 7/7 | CPU lifecycle and same-conversation encrypted history pass; SDXL GPU on RTX 5060 Ti and physical Android remain open |
+| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...` and #145 HEAD `ea0859f...`; Android CI #46320982330 PASS 7/7 and #46326872679 PASS 7/7 | CPU lifecycle and same-conversation encrypted history pass; SDXL GPU on RTX 5060 Ti and physical Android remain open |
 | Agentic Runtime | В main отсутствует | Approved design and staged plan in #143 / issue #144 | Не начинать execution implementation до P0-A/B/C и P1 prerequisites |
 | Lila Desktop | В main отсутствует | Draft #117 documentation/foundation only; no separate `pitgpt` Desktop repository found in current repository search | Separate Windows executable and overlay proof-of-concept after Core MVP; no Desktop product code added |
 | Personality evolution / integrity monitor | Исследовательское направление описано в PR #116 research doc | Концептуальная гипотеза, не функция | Разработать testable functional self-model and audit model only after Core identity/memory |

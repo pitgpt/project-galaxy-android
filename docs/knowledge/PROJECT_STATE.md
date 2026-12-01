@@ -1,16 +1,26 @@
 # Project State
 
-**Дата снимка:** 2026-11-30 04:03 MSK  
+**Дата снимка:** 2026-12-01 04:03 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-11-30 00:09 MSK.
+**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 04:03 MSK; границы аудита и текущие блокеры приведены ниже.
 
 ## Резюме
 
 Project Galaxy — Android companion platform. В main существует базовая Android-реализация и FastAPI backend для аутентифицированной выдачи короткоживущих Realtime credentials и управления сессиями.
 
 Большая часть следующего поколения Lila Core — provider-neutral turn processing, долговременная owner-scoped history/memory, registry локальных/облачных провайдеров, Core identity snapshot и ComfyUI integration — развивается в открытых Draft PR. Эти изменения нельзя считать частью main, пока они не интегрированы.
+
+## Live reconciliation — 2026-12-01 04:03 MSK
+
+- Latest standalone Galaxy Dev Audit: 2026-12-01 00:58 MSK, 129 OPEN PRs (all Draft), 129/129 commit-scoped workflow conclusions PASS at that cutoff. Detailed job/step inspection covered 36 runs / 122 jobs; the remaining 94 PRs are not verified at step level. Effective branch-protection/required-check enforcement remains NOT VERIFIED.
+- Main is unchanged at `fa790c1cfb30111463d469b00d056f107b448db2`.
+- Fresh live ancestry comparisons for the active product chain: #126→#127 28/0; #128→#129 58/0; #129→#130 80/0; #130→#132 164/0; #132→#145 24/0; #146→main 46/0. These are branch-ref comparisons, not historical PR base_sha fields.
+- Exact-head workflows are terminal PASS on the current checked heads: #127 run #46298140866 (3/3 jobs); #128 run #46303867073; #129 run #46309976608; #130 run #46314995483 (5/5); #132 run #46320982330 (7/7 jobs, all completed successfully); #145 Android #46326872679 (7/7) and Backend #46326872686; #146 run #46333072223 (3/3). No pending workflow remains on these heads. The 7-job enumeration for #132 corrects the earlier 6/6 summary in issue #144.
+- PR #127 is a parallel Android chat branch, not an ancestor of #130. Compare #127→#130 is diverged (116 ahead / 2 behind). The shared Android workflow and nine Kotlin source/test paths were inspected: #130 retains the #127 chat/history surface and adds provider settings, encrypted persistence and pending-turn reconciliation/status recovery tests. Treat #130 as canonical for the active #129→#130→#132→#145 chain. Keep #127 OPEN/Draft and untouched; the two #127-only commits still require separate review before any final disposition. Decision recorded in issue #144 comment [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835).
+- Acceptance gates remain: physical Android SQLCipher migration/recovery, hardware Keystore invalidation and backup/restore; live LM Studio and a live cloud provider on Windows; real SDXL inference on RTX 5060 Ti. Current ComfyUI CI proves CPU EmptyImage→SaveImage lifecycle/history, not SDXL/GPU inference.
+- Lila Desktop remains documentation-only in #117; no executable Desktop app or separate repository is claimed. Agentic Runtime Phase 1 remains gated behind P0/P1 acceptance.
 
 ## Состояние main
 
@@ -57,14 +67,14 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 | [#118](https://github.com/pitgpt/project-galaxy-android/pull/118) | Bounded context and memory reader contracts | 401b8221e45fd5f454dfbcaf190a060ecbfc6d9a | Backend CI run #44848770732 PASS on pre-sync code HEAD `b195796`; docs-only sync HEAD has no exact-head CI |
 | [#117](https://github.com/pitgpt/project-galaxy-android/pull/117) | Lila Desktop: visual-first product/design foundation | 9dd629fb020f30491278638daebcdf66121b9d53 | Android CI #577 success; Desktop executable not present |
 | [#126](https://github.com/pitgpt/project-galaxy-android/pull/126) | OpenAI-compatible model-powered Core composition with encrypted history | f5e9e2a5981308d708ca1b94d0da45a5a4c29109 | Exact-head Backend CI #46293330272 PASS (129 passed, 1 warning) |
-| [#127](https://github.com/pitgpt/project-galaxy-android/pull/127) | Authenticated Android chat client for Lila Core | da66e03a471a7f9a57c5fb151c01bffd58c32a4f | Exact-head Android CI #46298135533 + #46298140866 PASS (3/3 each); backend 129 passed, Android unit tests + APK passed |
+| [#127](https://github.com/pitgpt/project-galaxy-android/pull/127) | Parallel authenticated Android chat client (not canonical for active product chain) | da66e03a471a7f9a57c5fb151c01bffd58c32a4f | Exact-head Android CI #46298140866 PASS (3/3 jobs); retained OPEN/Draft, do not merge into #130 |
 | [#128](https://github.com/pitgpt/project-galaxy-android/pull/128) | Authenticated OpenAI-compatible model discovery probe | f96f9704c317c4d6bc7758b35391d6076f424a63 | Exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); MockTransport only |
 | [#129](https://github.com/pitgpt/project-galaxy-android/pull/129) | Lila Core encrypted provider registry and model routing | `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` | Exact-head Backend CI #46309976608 PASS (226 passed, 1 warning); 58 ahead / 0 behind current #128 |
 | [#130](https://github.com/pitgpt/project-galaxy-android/pull/130) | Android provider/model settings, Core chat wiring and encrypted local storage stack | `8867113c754c9b02187e56339608a66206ac832c` | Exact-head Android CI #46314989108 and #46314995483 PASS (5/5 jobs each); 80 ahead / 0 behind current #129 |
-| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Exact-head Android CI #46320982330 PASS (6/6 jobs); 164 ahead / 0 behind current #130 |
+| [#132](https://github.com/pitgpt/project-galaxy-android/pull/132) | Full ComfyUI image-generation integration with Core chat | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Exact-head Android CI #46320982330 PASS (7/7 jobs); 164 ahead / 0 behind current #130 |
 | [#143](https://github.com/pitgpt/project-galaxy-android/pull/143) | Agentic Runtime architecture and staged implementation plan | 6695505db3349a719150085fc140976188a15e84 | Android CI #1025 success; documentation/design only |
 | [#145](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core-owned versioned identity snapshot, Room identity revision and read-only Galaxy identity screen | `ea0859f61892ebee09c9e92176888434d49616bb` | Exact-head Backend CI #46326872686 PASS; Android CI #46326872679 PASS (7/7 jobs); 24 ahead / 0 behind current #132 |
-| [#146](https://github.com/pitgpt/project-galaxy-android/pull/146) | Versioned Galaxy Knowledge Base | `28aec0e7c75ab6fec684b175538eea237aa60cc2` | Exact-head Android CI #46310601661 PASS (3/3 jobs); 38 ahead / 0 behind main |
+| [#146](https://github.com/pitgpt/project-galaxy-android/pull/146) | Versioned Galaxy Knowledge Base | `548ca18143a41414c9a76a889750be99830634d4` (pre-refresh HEAD) | Exact-head Android CI #46333072223 PASS (3/3 jobs); 46 ahead / 0 behind main; this snapshot update requires new exact-head CI |
 ### Current blockers and caveats
 
 **P0-A — encrypted local persistence.** The main baseline still has an unencrypted Room database. The active Draft stack #130/#132/#145 contains SQLCipher, Android Keystore-wrapped database keys, WAL, fail-closed missing-key handling, plaintext migration/recovery, backup exclusions and AES-GCM encrypted media. The current exact-head Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679) passed 7/7 jobs on #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, including Android instrumentation and the live companion E2E. This is emulator/CI evidence only: physical-device migration/recovery, hardware Keystore invalidation, backup/restore and power-loss acceptance remain open.
@@ -73,7 +83,7 @@ Workflow .github/workflows/android-ci.yml в main выполняет:
 
 **P0-C — provider selection and local/cloud routing.** PR #129 provides the encrypted owner-scoped provider catalog, model discovery, DNS-pinned egress and explicit per-conversation routing; Backend CI #46309976608 passed 226 tests. PR #130 provides Android provider management and model selection; exact-head Android runs #46314989108 and #46314995483 passed 5/5 jobs each. The #145 live API 33 E2E exercised native Ollama and OpenAI-compatible llama.cpp, including explicit fallback. LM Studio is covered by the shared OpenAI-compatible adapter/profile tests, but no live LM Studio process on the user's Windows machine or live cloud-provider endpoint has been verified. No silent provider substitution is allowed.
 
-**P1 — image generation inside the same conversation.** PR #132 adds the ComfyUI runtime, durable request/job records, Room/SQLCipher metadata, encrypted media and same-conversation UI. Exact-head Android CI #46320982330 passed 6/6 on #132 HEAD `f0fb9f74...`; the refreshed #145 HEAD `ea0859f...` also passed Android CI #46326872679 7/7, including authenticated ComfyUI v0.46.0 CPU lifecycle and live Android/Core E2E. The deterministic EmptyImage→SaveImage CPU path verifies job/result correlation, encrypted result history and database reopen; it is not SDXL inference. RTX 5060 Ti GPU inference and physical-device image acceptance remain open.
+**P1 — image generation inside the same conversation.** PR #132 adds the ComfyUI runtime, durable request/job records, Room/SQLCipher metadata, encrypted media and same-conversation UI. Exact-head Android CI #46320982330 passed 7/7 on #132 HEAD `f0fb9f74...`; the refreshed #145 HEAD `ea0859f...` also passed Android CI #46326872679 7/7, including authenticated ComfyUI v0.46.0 CPU lifecycle and live Android/Core E2E. The deterministic EmptyImage→SaveImage CPU path verifies job/result correlation, encrypted result history and database reopen; it is not SDXL inference. RTX 5060 Ti GPU inference and physical-device image acceptance remain open.
 
 **Agentic Runtime.** Architecture and staged implementation plan remain in Draft PR #143 and issue #144. No Agent Task Store, Tool Registry, Policy Gate, Approval Workflow or Agent Execution Engine is implemented. Phase 1 remains gated by remaining P0/P1 acceptance.
 

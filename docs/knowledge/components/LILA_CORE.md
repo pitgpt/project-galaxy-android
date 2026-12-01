@@ -28,12 +28,16 @@ Clients render the results and expose user controls. Providers execute requests 
 - PR #119–#121 — turn orchestration/service and authenticated turn API slices.
 - PR #125 — durable owner-scoped history and memory.
 - PR #126 — compose encrypted history with OpenAI-compatible model adapter.
-- PR #127 — authenticated Galaxy Android chat integration.
+- PR #127 — parallel authenticated Galaxy Android chat integration; retained OPEN/Draft, not canonical for the active product chain.
 - PR #128–#129 — provider discovery, registry, egress validation and routing.
-- PR #130 — Android provider configuration, selection UI and encrypted client-side integration.
+- PR #130 — canonical Android chat/provider configuration, selection UI and encrypted client-side integration for the active product chain.
 - PR #145 — canonical versioned identity snapshot and common prompt envelope.
 
 See each PR for actual branch/base, changed files, current head and exact-head CI. The PR numbers describe development slices, not main integration.
+
+## Android chat branch selection — 2026-12-01
+
+PR #127 and PR #130 are parallel, not ancestor/descendant. Live compare #127→#130 is diverged (116 ahead / 2 behind). The shared Android CI workflow and nine Kotlin source/test paths were compared at both branch heads. The #130 versions retain the inspected #127 chat/history API and test surface while adding provider configuration, encrypted client storage, pending-turn commit/status reconciliation and ambiguous-outcome coverage. #130 is therefore the canonical Android path for #129→#130→#132→#145. #127 remains OPEN/Draft and untouched; its two branch-only commits are not assumed to be ported and must be reviewed separately before any final disposition. See issue #144 comment [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835).
 
 ## Context and memory
 

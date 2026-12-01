@@ -50,13 +50,14 @@
 | [#118 context/memory](https://github.com/pitgpt/project-galaxy-android/pull/118) | backend/galaxy_backend/lila_core/context.py, memory.py and test_lila_core_context.py | HEAD 401b8221…; run #44848770732 passed on pre-sync code HEAD b195796; current docs-only merge HEAD has no exact-head CI |
 | [#117 Desktop foundation](https://github.com/pitgpt/project-galaxy-android/pull/117) | docs/LILA_DESKTOP_MVP.md, docs/LILA_DESKTOP_SCOPE_DECISIONS.md | HEAD 9dd629fb…; Android CI run 577 success; no Windows runtime verification |
 | [#126 OpenAI-compatible Core composition](https://github.com/pitgpt/project-galaxy-android/pull/126) | HTTPX model adapter, FastAPI lifespan composition, encrypted history and persistent-volume deployment | HEAD `f5e9e2a5…`; Backend CI #46293330272 PASS (129 passed, 1 warning) |
-| [#127 Android Core chat](https://github.com/pitgpt/project-galaxy-android/pull/127) | HttpLilaTurnProvider, RoomConversationRepository and GalaxyHome integration | HEAD `da66e03a…`; push + PR Android CI #46298135533/#46298140866 PASS (3/3 each); backend 129 passed, unit tests + APK PASS |
+| [#127 Android Core chat](https://github.com/pitgpt/project-galaxy-android/pull/127) | Parallel HttpLilaTurnProvider, RoomConversationRepository and GalaxyHome integration; not canonical for active chain | HEAD `da66e03a…`; Android CI #46298140866 PASS (3/3); retained OPEN/Draft; compared against #130, no automatic merge |
 | [#128 model discovery](https://github.com/pitgpt/project-galaxy-android/pull/128) | Bounded authenticated `/models` probe, non-secret response contract and HTTPX MockTransport tests | HEAD `f96f9704…`; Backend CI #46303867073 PASS (145 passed, 1 warning); no live runtime verification |
 | [#129 provider registry](https://github.com/pitgpt/project-galaxy-android/pull/129) | backend/galaxy_backend/lila_core/provider_registry.py, provider_routing.py, provider_egress.py and tests | HEAD `080eddbe…`; 58/0 over #128; exact Backend CI #46309976608 PASS (226 passed, 1 warning); no live user runtime/cloud verification |
-| [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | EncryptedDatabaseKeyStore, GalaxyDatabaseFactory, SQLCipher helper, encrypted media, provider UI and Core clients | HEAD `29f4c9eb…`; Android CI #46245391089 PASS (5/5); revalidate after parent #129 sync |
-| [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD `cb790efd…`; Android CI #46250020532 PASS (7/7); revalidate after upstream propagation |
+| [#130 Android provider/settings + storage](https://github.com/pitgpt/project-galaxy-android/pull/130) | Canonical Android chat/provider UI, encrypted database/media and pending-turn reconciliation | HEAD `8867113c…`; exact-head Android CI #46314995483 PASS (5/5); 80/0 over #129 |
+| [#132 ComfyUI integration](https://github.com/pitgpt/project-galaxy-android/pull/132) | ComfyUI runtime, image-generation API/contracts, encrypted media, Room stores, image panel and live E2E scripts | HEAD `f0fb9f74…`; exact-head Android CI #46320982330 PASS (7/7); 164/0 over #130 |
 | [#143 Agentic Runtime](https://github.com/pitgpt/project-galaxy-android/pull/143) | docs/architecture/LILA_AGENTIC_RUNTIME.md; dated design review and implementation plan | HEAD 6695505d…; Android CI run 1025 success; docs/design only |
-| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core identity/provenance, SQLite/Room revision persistence, GalaxyHome identity screen and Compose instrumentation | HEAD `065d2cdb…`; Backend CI #46254913849 + Android CI #46254913865 PASS (7/7); rerun after upstream propagation |
+| [#145 identity + Android projection](https://github.com/pitgpt/project-galaxy-android/pull/145) | Core identity/provenance, SQLite/Room revision persistence, GalaxyHome identity screen and Compose instrumentation | HEAD `ea0859f6…`; Backend CI #46326872686 PASS + Android CI #46326872679 PASS (7/7); 24/0 over #132 |
+| [#146 Knowledge Base](https://github.com/pitgpt/project-galaxy-android/pull/146) | Versioned project state, feature matrix, component records, ADRs and source register | Pre-refresh HEAD `548ca181…`; Android CI #46333072223 PASS (3/3); 46/0 over main; this refresh requires new exact-head CI |
 
 Full SHA values and current blocker detail are maintained in PROJECT_STATE.md. If a PR head moves, refresh this register and the project snapshot.
 
@@ -80,6 +81,14 @@ Full SHA values and current blocker detail are maintained in PROJECT_STATE.md. I
 - APK artifact [#15301435032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46254913865/artifacts/15301435032): 40,294,401 bytes; GitHub-reported digest `sha256:f30b7df5695e5323a66a0eb922fdbd7886cd28fc369b8ae45b41cdc3d85f77b8`; expires 2026-12-13 07:31:49 UTC. Artifact was not downloaded or locally re-hashed in this run.
 
 This evidence applies to the Draft branch only. It does not claim merge into main, physical Android verification, live LM Studio on the user's Windows machine, SDXL GPU inference or a Desktop executable.
+
+## Latest exact-head evidence — 2026-12-01 04:03 MSK
+
+- Latest standalone audit at 00:58 MSK: 129 OPEN/Draft PRs, 129/129 commit-scoped workflow conclusions PASS; step-level details covered 36 runs / 122 jobs, while 94 PRs remain NOT VERIFIED at step level.
+- Active branch comparisons rechecked: #126→#127 28/0; #128→#129 58/0; #129→#130 80/0; #130→#132 164/0; #132→#145 24/0; #146→main 46/0.
+- Current exact-head workflow runs: #127 #46298140866 PASS (3/3); #128 #46303867073 PASS; #129 #46309976608 PASS; #130 #46314995483 PASS (5/5); #132 #46320982330 PASS (7/7); #145 #46326872686 Backend PASS and #46326872679 Android PASS (7/7); #146 #46333072223 PASS (3/3).
+- #127→#130 is diverged (116 ahead / 2 behind). #130 is selected as canonical for the active product chain; #127 remains OPEN/Draft and untouched. The two #127-only commits require separate review before any final disposition. Decision: issue #144 comment [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835).
+- No product PR was merged. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. Physical Android, live Windows LM Studio/cloud and SDXL GPU acceptance remain open.
 
 ## Source maintenance
 
