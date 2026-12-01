@@ -990,13 +990,19 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
     owner_a = {"Authorization": "Bearer user-a-token"}
     owner_b = {"Authorization": "Bearer user-b-token"}
 
-    with make_client(
-        lila_store=SqliteLilaStore(database_path, STORE_KEY)
-    ) as client:
+    memory_store = SqliteLilaStore(database_path, STORE_KEY)
+    with make_client(lila_store=memory_store) as client:
         saved = client.put(
             "/v1/lila/memories/shared-memory",
             headers=owner_a,
-            json={"content": "The user enjoys nebula photography and astronomy"},
+            json={
+                "content": "The user enjoys nebula photography and astronomy",
+                "memory_type": "episodic",
+                "status": "confirmed",
+                "confidence": 0.91,
+                "importance": 0.85,
+                "valid_from_epoch_millis": 1_795_000_000_000,
+            },
         )
         assert saved.status_code == 200
         assert saved.json() == {"memory_id": "shared-memory", "saved": True}
@@ -1028,6 +1034,20 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
                 "content": "The user enjoys nebula photography and astronomy",
             }
         ]
+
+    stored_memory = asyncio.run(
+        memory_store.search_relevant_memories(
+            principal_id="user-a",
+            query="nebula",
+            limit=5,
+        )
+    )[0]
+    assert stored_memory.memory_type == "episodic"
+    assert stored_memory.status == "confirmed"
+    assert stored_memory.confidence == 0.91
+    assert stored_memory.importance == 0.85
+    assert stored_memory.provenance.source == "user_statement"
+    assert stored_memory.provenance.recorded_at_epoch_millis is not None
 
     # A new store instance models a backend restart against the same durable file.
     with make_client(

@@ -5,7 +5,7 @@ import uuid
 from uuid import UUID
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -40,6 +40,7 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryProvenance,
     MemorySnippet,
 )
 from .lila_core.provider_registry import validate_provider_endpoint
@@ -142,11 +143,24 @@ class CreateSessionResponse(BaseModel):
 
 
 class LilaMemoryContentRequest(BaseModel):
-    """Owner-authenticated memory content; the identifier stays in the URL."""
+    """Owner-authenticated memory data; provenance is assigned by the server."""
 
     model_config = ConfigDict(extra="forbid")
 
     content: str = Field(min_length=1, max_length=4_000)
+    memory_type: Literal["episodic", "semantic", "identity", "procedural"] = "semantic"
+    status: Literal[
+        "confirmed",
+        "hypothesis",
+        "preference",
+        "stale",
+        "superseded",
+        "unreviewed",
+    ] = "unreviewed"
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    valid_from_epoch_millis: int | None = Field(default=None, ge=0)
+    valid_until_epoch_millis: int | None = Field(default=None, ge=0)
 
     @field_validator("content")
     @classmethod
@@ -170,10 +184,19 @@ class LilaMemoryDeleteResponse(BaseModel):
     deleted: bool
 
 
+class LilaMemorySearchItem(BaseModel):
+    """Stable public projection; internal memory metadata stays Core-owned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory_id: str = Field(min_length=1, max_length=128)
+    content: str = Field(min_length=1, max_length=4_000)
+
+
 class LilaMemorySearchResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    memories: list[MemorySnippet] = Field(default_factory=list, max_length=20)
+    memories: list[LilaMemorySearchItem] = Field(default_factory=list, max_length=20)
 
 
 def create_app(
@@ -595,7 +618,20 @@ def create_app(
             )
         writer = await require_lila_memory_component(request, user_id, writer=True)
         try:
-            memory = MemorySnippet(memory_id=memory_id, content=payload.content)
+            memory = MemorySnippet(
+                memory_id=memory_id,
+                content=payload.content,
+                memory_type=payload.memory_type,
+                status=payload.status,
+                confidence=payload.confidence,
+                importance=payload.importance,
+                provenance=MemoryProvenance(
+                    source="user_statement",
+                    recorded_at_epoch_millis=int(time.time() * 1000),
+                ),
+                valid_from_epoch_millis=payload.valid_from_epoch_millis,
+                valid_until_epoch_millis=payload.valid_until_epoch_millis,
+            )
         except ValidationError:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -628,7 +664,18 @@ def create_app(
                 query=query.strip(),
                 limit=limit,
             )
-            memories = [MemorySnippet.model_validate(record) for record in records]
+            validated_memories = [
+                MemorySnippet.model_validate(record) for record in records
+            ]
+            # Keep the existing public response contract stable. Provenance,
+            # confidence and links remain available inside Core context only.
+            memories = [
+                LilaMemorySearchItem(
+                    memory_id=memory.memory_id,
+                    content=memory.content,
+                )
+                for memory in validated_memories
+            ]
             return LilaMemorySearchResponse(memories=memories)
         except Exception:
             raise HTTPException(
