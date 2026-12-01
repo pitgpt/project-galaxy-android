@@ -1,5 +1,20 @@
 # Project State
 
+## Current live snapshot — 2026-12-01
+
+**Последний подтверждённый аудит:** Galaxy Dev Audit **#20**, 20:15–20:23 MSK. На момент аудита: 129 OPEN / Draft PR, 129/129 exact-head workflow PASS, 133 workflow runs, 0 FAIL/PENDING. Аудит предшествует текущему commit #145 и не подтверждает его CI.
+
+- **main:** `fa790c1cfb30111463d469b00d056f107b448db2`, без изменений; branch protection API возвращает `protected=false`. Настройки защиты, permissions, secrets и billing не менялись.
+- **PR #145:** OPEN / Draft, branch `feature/lila-core-identity-snapshot`, HEAD `54d36206b31770c559c0a6644e505eae3c62e23a`; live compare с #132: **52 ahead / 0 behind**, merge base = #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. PR metadata base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc` stale; live compare is authoritative.
+- **PR #145 Backend CI:** [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) PASS; 375 passed, 2 skipped, 1 existing warning. Compose image build, mounted-secret validation and named-volume recreation passed.
+- **PR #145 Android CI:** [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) IN PROGRESS at this snapshot. Backend tests, Android unit tests, Windows PowerShell 5.1/7 self-tests and ComfyUI CPU lifecycle passed; Android instrumentation and live Ollama/llama.cpp/ComfyUI Android E2E were still running.
+- **PR #146:** OPEN / Draft, branch `docs/galaxy-knowledge-base`, pre-refresh HEAD `259ec64bd6ef16ee4a5b47e2d1aedfe690e7c5e9`, 56 ahead / 0 behind main; exact-head Android CI [#46710858688](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710858688) PASS, 3/3. This documentation update will create a new HEAD and requires a new exact-head run.
+- Parent chain exact-head checks remain green: #129 Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608), #130 Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483), #132 Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330).
+- Schema v10 adds durable bounded vector backfill checkpoints. The operation is explicit, capped at 16 memories per call, owner/profile HMAC-scoped and lease-protected; no automatic worker, public API or real-provider bulk backfill is claimed.
+- **Integration/verification:** all changes remain in OPEN / Draft PRs. Nothing is merged. Android emulator instrumentation is CI evidence only; no physical Android device or user's Windows machine has been verified.
+
+Исторические срезы ниже сохраняются для происхождения решений; этот live snapshot supersedes their older HEAD/CI values.
+
 **Дата снимка:** 2026-12-01 — bounded keyset pagination for historical semantic retrieval
 **Репозиторий:** pitgpt/project-galaxy-android
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2

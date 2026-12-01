@@ -1,5 +1,13 @@
 # Features Status
 
+## Durable semantic-memory backfill — 2026-12-01
+
+- **Implemented in Draft PR #145** at HEAD `54d36206b31770c559c0a6644e505eae3c62e23a`; not merged.
+- SQLite schema v10 now persists owner/profile-scoped HMAC checkpoints and expiring keyed leases. Explicit `SemanticMemorySearch.backfill_once` processes at most 16 records per call and resumes after store/process restart.
+- Memory save/correction/deletion resets the checkpoint; stale in-flight claims cannot advance. Superseded records are skipped without stalling pagination.
+- Backend exact-head CI [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) **PASS**: 375 passed, 2 skipped, 1 existing warning. Android exact-head CI [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) remains **IN PROGRESS**; four of six jobs have passed, instrumentation and live Android/Core E2E remain active.
+- The backfill is explicit and bounded; it is not yet scheduled or exposed as a user API. The tests use a fake embedding adapter; no real-provider bulk backfill is claimed.
+
 **Срез:** 2026-12-01 21:04 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
 ## Latest bounded keyset historical semantic retrieval — 2026-12-01

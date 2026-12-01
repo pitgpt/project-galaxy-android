@@ -1,5 +1,18 @@
 # Component: Lila Core
 
+## Durable owner-scoped semantic vector backfill — 2026-12-01
+
+PR #145 current code HEAD: [54d36206b31770c559c0a6644e505eae3c62e23a](https://github.com/pitgpt/project-galaxy-android/commit/54d36206b31770c559c0a6644e505eae3c62e23a), OPEN / Draft, 52 ahead / 0 behind live base #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. PR metadata still carries stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare confirms the actual merge base is current #132 HEAD.
+
+- SQLite schema v10 adds `lila_memory_vector_backfills`. It stores only owner/profile HMAC keys, an HMAC memory-key cursor, a keyed lease digest, expiry, completion and scanned-count metadata. It stores no memory text, provider/model identifiers, raw cursor IDs, embeddings or lease tokens.
+- `SemanticMemorySearch.backfill_once` is an explicit bounded maintenance operation; it is not called by chat retrieval and no background scheduler or public route is added. The caller supplies the expected embedding dimension, which is checked against provider output.
+- Each claim scans at most 16 owner memories in stable HMAC-key order for one exact provider/model/dimension profile. A five-minute keyed lease prevents concurrent workers from claiming the same active batch. Provider failures leave the lease to expire rather than immediately repeating an ambiguous request.
+- Vectors are written through the existing AES-GCM/HMAC `SqliteLilaStore.save_memory_vectors` path. The durable cursor advances only after vector persistence and a lease-token compare-and-swap. A crash between those operations is recoverable: already-indexed records are skipped on the next claim.
+- Saving, correcting or deleting owner memory resets that owner's checkpoints and invalidates in-flight leases. A stale claim cannot advance after a memory mutation. Superseded memories are scanned but not embedded; the cursor still advances.
+- Regression coverage: process/store reopen and checkpoint resume; owner isolation and absence of plaintext/provider/model/lease data in SQLite; concurrent lease rejection and expiry recovery; stale-claim invalidation after memory correction; schema v9→v10 migration preserving encrypted memories and vectors.
+- Exact-head Backend CI [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) **PASS** (375 passed, 2 skipped, 1 existing Starlette/AnyIO warning; Compose secret-file and named-volume checks passed). Exact-head Android CI [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) is **IN PROGRESS**: backend, Android unit, Windows PowerShell self-tests and ComfyUI CPU lifecycle have passed; instrumentation and live Ollama/llama.cpp/ComfyUI Android E2E remain active.
+- The backfill tests use a deterministic fake embedding adapter. No real-provider historical backfill, automatic scheduling, production migration, physical Android verification or user-Windows verification is claimed.
+
 ## Latest bounded keyset historical semantic retrieval slice — 2026-12-01
 
 PR #145 commit [13846aee](https://github.com/pitgpt/project-galaxy-android/commit/13846aee6f3bf8f9dfc1f73cf63ede68632f5d74) extends the existing encrypted Memory Engine; no second store, index or Core is introduced.

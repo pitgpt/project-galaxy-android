@@ -1,5 +1,14 @@
 # Source Register
 
+## Latest durable backfill evidence — 2026-12-01
+
+| PR / branch | Exact HEAD | Live compare | Exact-head CI |
+|---|---|---:|---|
+| #145 Lila Core | `54d36206b31770c559c0a6644e505eae3c62e23a` | 52/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Backend [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) PASS (375 passed, 2 skipped, 1 warning); Android [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) PENDING at documentation time |
+| #146 Knowledge Base, pre-refresh | `259ec64bd6ef16ee4a5b47e2d1aedfe690e7c5e9` | 56/0 over main | Android [#46710858688](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710858688) PASS (3/3); this documentation commit supersedes that HEAD |
+
+The #145 backfill implementation adds schema v10 durable HMAC checkpoints, a five-minute lease, keyset progress and an explicit 16-record maintenance operation. Tests cover restart, owner isolation, lease expiry, mutation invalidation, encrypted persistence and schema migration. No real-provider backfill or automatic scheduling is claimed.
+
 ## Latest exact-head evidence — 2026-12-01 bounded keyset semantic retrieval
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |

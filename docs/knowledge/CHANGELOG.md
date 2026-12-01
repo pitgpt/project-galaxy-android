@@ -1,5 +1,13 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — durable owner-scoped semantic memory backfill
+
+- PR #145 commit [54d36206](https://github.com/pitgpt/project-galaxy-android/commit/54d36206b31770c559c0a6644e505eae3c62e23a) adds SQLite schema v10 checkpoint storage, keyed leases, bounded 16-record batches and restartable backfill through the existing SemanticMemorySearch/SqliteLilaStore.
+- Checkpoints contain HMAC-derived owner/profile/cursor/lease data only. Vectors continue to use the existing AES-GCM/HMAC persistence path. Memory mutations reset progress and invalidate stale claims.
+- Added restart/resume, lease-expiry, stale-claim, owner-isolation, ciphertext-privacy and v9→v10 migration regressions.
+- Exact Backend CI [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) PASS (375 passed, 2 skipped, 1 warning). Exact Android CI [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) was still in progress at documentation time.
+- Backfill remains explicit and bounded; no automatic worker, real-provider bulk run, production migration, merge or physical-device verification is claimed.
+
 ## 2026-12-01 — bounded keyset pagination for historical semantic retrieval
 
 - PR #145 commit [13846aee](https://github.com/pitgpt/project-galaxy-android/commit/13846aee6f3bf8f9dfc1f73cf63ede68632f5d74) adds a typed, redacted keyset cursor and immutable page contract to the existing encrypted memory store.
