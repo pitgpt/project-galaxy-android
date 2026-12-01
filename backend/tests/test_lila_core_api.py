@@ -1147,17 +1147,17 @@ def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_pat
         assert repeated.status_code == 409
 
     reopened = SqliteLilaStore(database_path, STORE_KEY)
-    previous = run(reopened.search_relevant_memories(
+    previous = asyncio.run(reopened.search_relevant_memories(
         principal_id="user-a",
         query="cloud-first memory",
         limit=5,
     ))
-    current = run(reopened.search_relevant_memories(
+    current = asyncio.run(reopened.search_relevant_memories(
         principal_id="user-a",
         query="local-first memory",
         limit=5,
     ))
-    other_owner = run(reopened.search_relevant_memories(
+    other_owner = asyncio.run(reopened.search_relevant_memories(
         principal_id="user-b",
         query="cloud-first memory",
         limit=5,
