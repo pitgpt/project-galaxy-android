@@ -1,23 +1,19 @@
 # Component: Lila Core
 
-## Latest persistent semantic memory index slice — 2026-12-01
+## Latest bounded historical semantic retrieval slice — 2026-12-01
 
-PR #145 commits `495a62180e1e2ea2a8ee603336e7665a27079e71` and `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` extend the existing Lila Core Memory Engine with an encrypted persistent vector cache; no second store or Core is introduced.
+PR #145 commit [`94150b4`](https://github.com/pitgpt/project-galaxy-android/commit/94150b4b897a34cfd3ec93fc694293f3610c1dc9) extends the existing encrypted Memory Engine; no second store, index or Core is introduced.
 
-- Backend schema 9 adds `lila_memory_vectors` to the existing `SqliteLilaStore`. Vector payloads are AES-GCM ciphertext under the existing storage key hierarchy. Owner, memory and embedding-profile identifiers are HMAC-derived; source-content digests are also keyed HMACs. Provider/model identifiers, source text and vector values are not stored in plaintext.
-- The profile namespace binds managed provider type, a one-way fingerprint of the configured endpoint, configured model ID and vector dimensions. The endpoint URL itself is not persisted. A provider/model/dimension change causes a cache miss and bounded re-embedding. At most four profiles are retained per memory.
-- `SemanticMemorySearch` embeds the query on every request, loads matching encrypted vectors for the current recent candidate window (maximum 31 owner-scoped records), and lazily embeds only missing candidates. Cached vectors are reused across requests and process restarts.
-- Memory updates invalidate cached vectors. A backfill that races with a correction is rejected by comparing the current source-content HMAC inside the storage transaction. Superseding a memory removes its cached vector; deleting a memory cascades to its vector rows.
-- Schema 8→9 is additive and preserves existing history and memories. This slice does not perform an unbounded historical backfill: candidate discovery still begins with the 31 most recently updated owner-scoped memories. Older unindexed records and broader indexed-history retrieval remain open work.
-- No plaintext FTS5, vector consolidation or global background backfill is introduced.
+- Adds `SqliteLilaStore.load_indexed_memory_candidates`: one bounded page of at most 128 already-indexed records for the authenticated owner and exact provider/model/dimension profile.
+- The SQL query joins vector rows to the same owner's memory rows using HMAC-derived keys. The store decrypts both records, verifies the authenticated memory ID, source-content HMAC, AES-GCM associated data, vector schema and exact dimension before returning a candidate.
+- Superseded and future-valid memories are excluded. A stale source digest is skipped rather than ranking an obsolete vector. Ciphertext or payload integrity failures remain fail-closed.
+- `SemanticMemorySearch` now merges the recent 31-record candidate window with one bounded page of historical records that already have a vector under the active profile. It can return indexed history even when the recent window is empty. Query embedding is still performed once; existing recent vectors are reused and only missing recent candidates are lazily backfilled.
+- This is a single bounded page, not an exhaustive scan or multi-page traversal. It does not embed old unindexed records, run a background backfill or change embedding profiles. Records outside the 128-row page and records indexed only under another model/profile remain outside this query.
+- Regression tests cover an older indexed record outside the recent 31, owner isolation, empty recent windows, future/superseded filtering and the 128-candidate ceiling.
 
-**Regression coverage:** encrypted persistence/reopen, owner isolation, provider/model profile separation, endpoint namespace fingerprinting, stale-backfill rejection, content-update invalidation, ciphertext tampering, schema 8→9 migration, query-time cache reuse and model-version re-embedding.
+**Exact-head status:** PR #145 HEAD `94150b4b897a34cfd3ec93fc694293f3610c1dc9`, OPEN / Draft, 49 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. No workflow run for this new SHA was returned at the documentation snapshot; exact-head CI is **NOT YET VERIFIED**. The immediately preceding HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` passed Backend CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) (366 passed, 2 skipped, 1 warning) and Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) (7/7 jobs). Those results do not validate the new commit.
 
-**Exact-head status:** PR #145 HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd`, OPEN / Draft, 48 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Backend CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) passed (**366 passed, 2 skipped, 1 warning**). Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) is **IN PROGRESS**: backend and Windows jobs passed; Android unit tests, instrumentation, ComfyUI CPU lifecycle and Live Android/Core E2E are still running.
-
-The immediately preceding HEAD `495a62180e1e2ea2a8ee603336e7665a27079e71` failed three legacy schema assertions that still expected version 8. Commit `1bb09b3` updates those assertions to version 9; the new exact-head Backend CI passes.
-
-PR #145 remains OPEN / Draft and is not merged. CI/emulator checks do not claim physical Android verification; Windows self-tests do not claim verification on the user's Windows machine.
+No plaintext FTS5, global backfill, consolidation, merge, main update, physical-device verification or user-Windows verification is claimed.
 
 ## Previous associative memory retrieval slice — 2026-12-01 14:43 MSK
 

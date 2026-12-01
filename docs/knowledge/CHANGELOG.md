@@ -1,5 +1,12 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — bounded historical semantic retrieval
+
+- PR #145 commit [`94150b4`](https://github.com/pitgpt/project-galaxy-android/commit/94150b4b897a34cfd3ec93fc694293f3610c1dc9) adds one bounded page (up to 128) of already-indexed historical vectors to the existing owner-scoped semantic search.
+- Historical candidates are loaded only for the authenticated owner and exact embedding profile; memory/vector ciphertext, source HMAC, resource key, AAD, schema and dimensions are validated before ranking. Recent 31-record backfill behavior remains bounded and unchanged.
+- Regression tests cover historical retrieval beyond the recent window, owner isolation, empty recent windows, temporal/status filters and the page limit. Old unindexed records are not automatically embedded; full pagination, background backfill and consolidation remain open.
+- Exact-head CI for `94150b4` has not yet been observed. Previous HEAD `1bb09b3` passed Backend CI #46678230236 and Android CI #46678230178 (7/7). No merge or target-environment verification is claimed.
+
 ## 2026-12-01 — encrypted persistent semantic vector index
 
 - PR #145 HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` adds schema 9 encrypted owner-scoped vector persistence to the existing `SqliteLilaStore`.
