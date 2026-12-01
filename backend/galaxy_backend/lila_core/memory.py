@@ -72,13 +72,80 @@ class StoredConversationMessage(BaseModel):
         return self
 
 
+class MemoryProvenance(BaseModel):
+    """Encrypted origin metadata for one memory record."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source: Literal[
+        "user_statement",
+        "assistant_observation",
+        "external_source",
+        "system_generated",
+        "legacy_unknown",
+    ] = "legacy_unknown"
+    reference: str | None = Field(default=None, min_length=1, max_length=256)
+    recorded_at_epoch_millis: int | None = Field(default=None, ge=0)
+
+
+class MemoryLink(BaseModel):
+    """A typed association to another memory, never an embedded copy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    target_memory_id: str = Field(min_length=1, max_length=128)
+    relation: Literal[
+        "related_to",
+        "derived_from",
+        "supports",
+        "contradicts",
+        "supersedes",
+        "caused_by",
+        "resulted_in",
+    ]
+
+
 class MemorySnippet(BaseModel):
-    """A user-scoped memory result kept separate from privileged instructions."""
+    """A user-scoped, provenance-aware memory record.
+
+    Defaults deliberately classify pre-metadata encrypted records as unreviewed
+    with unknown provenance; they do not invent confidence or source details.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     memory_id: str = Field(min_length=1, max_length=128)
     content: str = Field(min_length=1, max_length=4_000)
+    memory_type: Literal["episodic", "semantic", "identity", "procedural"] = "semantic"
+    status: Literal[
+        "confirmed",
+        "hypothesis",
+        "preference",
+        "stale",
+        "superseded",
+        "unreviewed",
+    ] = "unreviewed"
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    provenance: MemoryProvenance = Field(default_factory=MemoryProvenance)
+    valid_from_epoch_millis: int | None = Field(default=None, ge=0)
+    valid_until_epoch_millis: int | None = Field(default=None, ge=0)
+    links: tuple[MemoryLink, ...] = Field(default_factory=tuple, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_memory_metadata(self):
+        if (
+            self.valid_from_epoch_millis is not None
+            and self.valid_until_epoch_millis is not None
+            and self.valid_until_epoch_millis < self.valid_from_epoch_millis
+        ):
+            raise ValueError("memory validity end must not precede its start")
+        targets = [link.target_memory_id for link in self.links]
+        if self.memory_id in targets:
+            raise ValueError("memory cannot link to itself")
+        if len(targets) != len(set(targets)):
+            raise ValueError("memory links must not repeat a target")
+        return self
 
 
 class ConversationHistoryReader(Protocol):

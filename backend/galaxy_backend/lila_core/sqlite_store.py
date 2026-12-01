@@ -1125,11 +1125,9 @@ class SqliteLilaStore:
         await self.initialize()
         owner_key = self._owner_key(principal_id)
         memory_key = self._resource_key("memory", validated.memory_id, 128)
-        payload = json.dumps(
-            {"memory_id": validated.memory_id, "content": validated.content},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        # The complete typed record remains inside authenticated ciphertext.
+        # The auxiliary HMAC term index contains no plaintext memory metadata.
+        payload = validated.model_dump_json().encode("utf-8")
         nonce, ciphertext = self._encrypt(
             payload, self._aad("memory", owner_key, memory_key)
         )
