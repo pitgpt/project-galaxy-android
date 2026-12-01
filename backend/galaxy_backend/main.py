@@ -184,6 +184,7 @@ def create_app(
     session_registry: Any | None = None,
     lila_core_service: CoreTurnService | None = None,
     lila_turn_rate_limiter: Any | None = None,
+    lila_turn_status_rate_limiter: Any | None = None,
     lila_history_reader: Any | None = None,
     lila_provider_adapter: OpenAICompatibleModelAdapter | None = None,
     lila_provider_registry: Any | None = None,
@@ -264,6 +265,30 @@ def create_app(
             )
         else:
             app.state.lila_turn_rate_limiter = InMemoryLilaTurnRateLimiter(
+                app.state.settings.lila_turns_per_minute,
+                app.state.settings.lila_turns_per_day,
+            )
+
+        # Status reconciliation has its own per-user budget so a turn quota
+        # rejection cannot also block the read needed to recover a committed answer.
+        if app.state.settings.environment == "production":
+            app.state.lila_turn_status_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                app.state.settings.lila_turns_per_minute,
+                app.state.settings.lila_turns_per_day,
+                key_prefix="galaxy:lila:turn-status",
+            )
+        elif lila_turn_status_rate_limiter is not None:
+            app.state.lila_turn_status_rate_limiter = lila_turn_status_rate_limiter
+        elif app.state.redis is not None:
+            app.state.lila_turn_status_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                app.state.settings.lila_turns_per_minute,
+                app.state.settings.lila_turns_per_day,
+                key_prefix="galaxy:lila:turn-status",
+            )
+        else:
+            app.state.lila_turn_status_rate_limiter = InMemoryLilaTurnRateLimiter(
                 app.state.settings.lila_turns_per_minute,
                 app.state.settings.lila_turns_per_day,
             )
@@ -1420,7 +1445,7 @@ def create_app(
         if not conversation_id.strip() or len(conversation_id) > 128:
             raise HTTPException(status_code=422, detail="Conversation ID is invalid")
         try:
-            await request.app.state.lila_turn_rate_limiter.check(user_id)
+            await request.app.state.lila_turn_status_rate_limiter.check(user_id)
         except HTTPException:
             raise
         except Exception:

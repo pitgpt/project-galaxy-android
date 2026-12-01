@@ -59,6 +59,22 @@ class RecordingTurnLimiter:
             raise self.error
 
 
+class LimitAfterFirstTurn:
+    """Simulate a turn quota exhausted by a replay after one committed turn."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def check(self, principal_id):
+        self.calls.append(principal_id)
+        if len(self.calls) > 1:
+            raise HTTPException(
+                status_code=429,
+                detail="Lila turn rate limit exceeded",
+                headers={"Retry-After": "60"},
+            )
+
+
 class RecordingHistoryReader:
     def __init__(self):
         self.calls = []
@@ -215,6 +231,7 @@ def build_service(*, adapter=None):
 def make_client(
     service=None,
     turn_limiter=None,
+    turn_status_limiter=None,
     history_reader=None,
     provider_adapter=None,
     lila_store=None,
@@ -226,6 +243,7 @@ def make_client(
         authenticator=FakeAuthenticator(),
         lila_core_service=service,
         lila_turn_rate_limiter=turn_limiter,
+        lila_turn_status_rate_limiter=turn_status_limiter,
         lila_history_reader=history_reader,
         lila_provider_adapter=provider_adapter,
         lila_store=lila_store,
@@ -542,6 +560,41 @@ def test_idempotency_replays_the_committed_response_without_calling_model_twice(
         ("user", "Привет, Лила"),
         ("assistant", "Ответ Лилы"),
     ]
+
+
+def test_turn_status_reconciliation_uses_separate_quota_after_turn_limit(tmp_path):
+    service, store, adapter = build_persistent_service(tmp_path / "lila.sqlite3")
+    key = str(uuid4())
+    headers = {
+        "Authorization": "Bearer user-a-token",
+        "Idempotency-Key": key,
+    }
+    turn_limiter = LimitAfterFirstTurn()
+    status_limiter = RecordingTurnLimiter()
+
+    with make_client(
+        service,
+        turn_limiter,
+        turn_status_limiter=status_limiter,
+        lila_store=store,
+    ) as client:
+        first = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
+        rate_limited_replay = client.post(
+            "/v1/lila/turns", headers=headers, json=turn_payload()
+        )
+        reconciliation = client.get(
+            f"/v1/lila/conversations/conversation-1/turns/{key}",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert first.status_code == 200
+    assert rate_limited_replay.status_code == 429
+    assert reconciliation.status_code == 200
+    assert reconciliation.json()["status"] == "completed"
+    assert reconciliation.json()["response"]["text"] == first.json()["text"]
+    assert turn_limiter.calls == ["user-a", "user-a"]
+    assert status_limiter.calls == ["user-a"]
+    assert len(adapter.contexts) == 1
 
 
 def test_idempotency_key_cannot_be_reused_for_a_different_message(tmp_path):
