@@ -1,16 +1,17 @@
 # Component: Galaxy Android
 
-## Latest exact-head update — 2026-12-01 08:03 MSK
+## Latest exact-head update — 2026-12-02
 
-PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` adds the final P0-B retry-reconciliation hardening in the active Draft stack:
+PR #145 current code HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22` adds authenticated Android controls for the existing Core memory-vector backfill:
 
-- After a turn POST body has been sent, Android treats HTTP 429 as a reconciliation trigger unless the response explicitly says the request is retry-safe.
-- It queries the existing authenticated, owner-scoped status endpoint using the same conversation ID and idempotency key.
-- A completed result is returned from durable Core storage without another model call; a not-found result preserves the original 429; pending/unknown outcomes remain non-retryable.
-- Core's status-read endpoint has a separate per-user rate limiter, so an exhausted generation quota cannot also block recovery. The GET path is still authenticated, owner-scoped and rate-limited.
-- Exact-head Android CI [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) passed 7/7, including instrumentation and live API 33 Android/Core E2E; Backend CI [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) passed 1/1. This is emulator/CI evidence, not physical-device verification.
-- Android CI took 29m52s and its live Android/Core E2E job 27m55s; both completed below the 30-minute threshold.
-
+- Extends the existing `HttpLilaMemoryClient`; it reuses `HttpLilaProviderCatalog.requestJson`, the existing HTTPS/authentication/response-bound transport and the existing GalaxyApplication composition root. No second HTTP client or owner identity is introduced.
+- Adds strict typed parsing for `GET /v1/lila/memory/vector-backfill` and `POST /v1/lila/memory/vector-backfill`. Status fields are limited to state, scanned/remaining counts and update timestamp; batch responses are checked for bounded and internally consistent counts.
+- `POST` accepts only a client batch size in 1..16. It does not accept an owner ID, endpoint, provider/model ID, embedding dimension, API key, cursor or lease token. The Core resolves the authenticated owner and configured embedding profile.
+- The existing `LilaMemorySettingsScreen` now shows not-started/running/busy/complete state, scanned and remaining counts, explicit refresh, and one user-triggered batch action. It never schedules background indexing.
+- The screen fetches the durable status when opened and after memory save/delete. Progress remains server-owned; Android stores no backfill cursor, lease or provider credential.
+- Added client regressions for GET/POST path and method, batch size, valid status/result parsing, malformed counts, inconsistent batch accounting and pre-transport bound rejection; UI helper tests cover state labels and batch summaries.
+- Exact-head Backend/Android CI for this new HEAD was queued when this note was written; do not transfer the prior `a55b7643` PASS to `aad7485a`.
+- PR #145 remains OPEN / Draft. This is GitHub CI work only; no physical-device verification is claimed.
 
 ## Назначение
 
@@ -82,7 +83,7 @@ Credential minting и session lease принадлежат backend, не Android
 
 ### PR #145 — canonical identity projection and read-only identity screen
 
-PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` adds:
+The canonical identity projection originated in earlier PR #145 commit `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` and is retained at current HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22`. It adds:
 - LilaIdentitySnapshot and the read-only LilaIdentityRepository contract;
 - HttpLilaIdentityRepository using the existing authenticated HttpLilaProviderCatalog transport, with no second HTTP client, bundled persona fallback or local identity authority;
 - strict validation of snapshot schema, exact field set, lila.primary ID, supported schema version, bounded values and canonical SHA-256 revision;
@@ -94,7 +95,7 @@ PR #145 HEAD `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` adds:
 
 Two Compose instrumentation tests cover successful snapshot rendering and fail-closed error handling, diagnostic redaction and retry. Backend CI #170 passed (325 passed, 2 skipped, 1 warning); exact-head Android CI #1060 passed 7/7 jobs, including the instrumentation job and live API 33 Android/Core E2E. The live E2E fetched the canonical snapshot, sent real authenticated turns through Ollama and llama.cpp, exercised explicit fallback, and asserted the same revision across remote history, Room persistence and independent SQLCipher reopen. The same conversation completed a ComfyUI CPU image job and verified encrypted image readback.
 
-This is Draft-stack emulator CI, not a physical Android device. The UI consumer is implemented in Draft, but no physical-device verification, live LM Studio on the user's Windows machine, SDXL GPU inference or Desktop executable is claimed. PR #145 remains Draft and is not in main.
+The cited identity-screen instrumentation and API 33 E2E are historical Draft-stack emulator evidence for the earlier identity slice. The new current HEAD `aad7485a` has its own queued exact-head CI. No physical-device verification, live LM Studio on the user's Windows machine, SDXL GPU inference or Desktop executable is claimed. PR #145 remains Draft and is not in main.
 
 
 ## Обязательные правила

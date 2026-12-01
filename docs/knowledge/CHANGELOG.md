@@ -1,5 +1,16 @@
 # Knowledge Base Changelog
 
+
+## 2026-12-02 — expose bounded memory backfill controls in Android
+
+- PR #145 commit [aad7485a](https://github.com/pitgpt/project-galaxy-android/commit/aad7485a9349ff6fc310662e202f0799d4a7bf22) extends the existing `HttpLilaMemoryClient` with authenticated GET status and explicit POST one-batch control for `/v1/lila/memory/vector-backfill`.
+- The existing `LilaMemorySettingsScreen` displays Core-owned state, scanned/remaining counts, refresh and a user-triggered batch of at most 16. It reloads durable status on screen entry and after memory save/delete.
+- Android accepts no owner/profile/endpoint/provider/model/credential/cursor/lease input and adds no worker or scheduler. Core remains the only owner of the durable checkpoint and provider egress.
+- Added five API-client tests for method/path/body, strict status/batch parsing, malformed/inconsistent counts and batch bounds, plus two UI helper tests.
+- Exact-head Android run [#46757315511](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315511) and Backend run [#46757315580](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315580) were queued when this entry was prepared; no PASS is claimed for `aad7485a`.
+- Main remains unchanged. PR #145 and #146 remain OPEN / Draft; no physical-device verification is claimed.
+
+
 ## 2026-12-01 — isolate memory backfill control from chat quota
 
 - PR #145 commit [a55b7643](https://github.com/pitgpt/project-galaxy-android/commit/a55b7643a170f562751f87d1e3be7cc5a971b0c6) adds a separate owner-keyed API/control limiter for GET/POST `/v1/lila/memory/vector-backfill`: 30 requests/minute and 1,440/day, using Redis namespace `galaxy:lila:memory-backfill-api` in production.

@@ -1,5 +1,20 @@
 # Component: Lila Core
 
+
+## Android memory backfill controls — 2026-12-02
+
+PR #145 current HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22` exposes the already-implemented Core backfill through the existing Android memory settings screen:
+
+- `HttpLilaMemoryClient.getBackfillStatus()` performs an authenticated GET through the existing provider-catalog transport.
+- `runBackfillBatch()` performs exactly one explicit POST with a default batch size of 16 and rejects any client-side size outside 1..16.
+- Typed response parsing accepts only the documented states and non-negative integral counters. Progressed batch accounting must satisfy embedded + skipped = scanned; busy/complete responses must have zero batch counts and the corresponding status.
+- `LilaMemorySettingsScreen` displays state, scanned/remaining counts, last durable-progress availability, explicit refresh and one-batch action. It reloads Core status on screen entry and after a memory save/delete, because Core invalidates the affected checkpoint on mutation.
+- No provider credential, endpoint, owner ID, model ID, embedding dimension, HMAC cursor or lease value is accepted or stored by Android. No worker, timer or automatic backfill is added.
+- Client tests cover route/method/body, strict parsing, malformed counts, inconsistent accounting and batch bounds. UI helper tests cover explicit status labels and safe batch summaries.
+- Previous server-control HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6` passed Backend CI [#46739323109](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323109) and Android CI [#46739323111](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323111), 7/7. The new Android-client HEAD `aad7485a` has separate exact-head workflows queued; no CI result is inherited.
+- PR #145 remains OPEN / Draft and is not integrated into main. Emulator CI is not physical-device acceptance.
+
+
 ## Isolated memory backfill API/control and provider budgets — 2026-12-01
 
 Draft PR #145 HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6` extends the existing schema-v10 Memory Engine. The change adds no second store, service or worker.
@@ -14,7 +29,7 @@ Draft PR #145 HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6` extends the existi
 
 Regression coverage proves that a rejected chat-turn limiter does not block GET or POST, that the API/control limiter is independent from the provider batch budget, and that control-limit failures are redacted before reaching clients.
 
-**Prior exact-head evidence:** the immediately preceding code HEAD `bc462bc432ed82458116829755e33b3a98dc0382` completed Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) PASS and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) PASS (7/7 jobs). The new HEAD `a55b7643` requires its own exact-head Backend and Android CI; no result is transferred from the parent commit. PR #145 remains OPEN / Draft and is not merged.
+**Prior exact-head evidence:** the immediately preceding code HEAD `bc462bc432ed82458116829755e33b3a98dc0382` completed Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) PASS and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) PASS (7/7 jobs). The exact-head Backend CI [#46739323109](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323109) and Android CI [#46739323111](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323111) subsequently passed on `a55b7643` (Android 7/7); these runs do not validate the newer Android-client HEAD `aad7485a`. PR #145 remains OPEN / Draft and is not merged.
 
 ## Durable owner-scoped semantic vector backfill — 2026-12-01
 

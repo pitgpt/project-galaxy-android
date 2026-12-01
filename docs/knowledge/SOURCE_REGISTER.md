@@ -1,15 +1,15 @@
 # Source Register
 
-## Latest memory backfill quota-isolation evidence — 2026-12-01
+## Latest Android memory backfill client evidence — 2026-12-02
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #145 Lila Core | `a55b7643a170f562751f87d1e3be7cc5a971b0c6` | 55/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Fresh Backend/Android runs must be checked for this SHA; predecessor `bc462bc4` passed Backend #46731830171 and Android #46731830190 (7/7) |
-| #146 Knowledge Base, pre-refresh | `77da120d92dfbd7107404d4314fc9c2599b77567` | 58/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android #46732254835 PASS (3/3); this documentation update supersedes that HEAD |
+| #145 Lila Core + Android memory controls | `aad7485a9349ff6fc310662e202f0799d4a7bf22` | 56/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Android [#46757315511](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315511) QUEUED; Backend [#46757315580](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315580) QUEUED |
+| #146 Knowledge Base, pre-refresh | `def39cf121dbab569a928a80233c1c60dab2bf7a` | 59/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46739536600](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739536600) PASS (3/3); this documentation commit supersedes that HEAD |
 
-The new #145 slice adds an independent owner-keyed API/control budget for both backfill routes (30 requests/minute, 1,440/day; production Redis namespace `galaxy:lila:memory-backfill-api`). It is separate from the ordinary chat-turn quota and from the provider-egress batch budget (1 batch/minute, 32/day; namespace `galaxy:lila:memory-backfill`). Busy/complete POST responses consume the API/control budget but no embedding-batch budget. Limiter failures are redacted; Redis failures fail closed.
+The #145 Android slice reuses the authenticated `HttpLilaProviderCatalog.requestJson` transport through the existing `HttpLilaMemoryClient`. The UI exposes only state/count/timestamp, explicit refresh and one bounded batch action (1–16). No owner/profile/provider/endpoint/credential/cursor/lease input crosses the client boundary; no worker is created. The client reloads Core-owned durable progress on screen entry and after memory save/delete.
 
-The prior #145 HEAD `bc462bc4` exact-head Backend and Android workflows completed PASS. No PASS is attributed to the new `a55b7643` until its own exact-head workflows finish.
+Added five API-client tests and two UI helper tests. CI for the new code HEAD was queued at the time of this source-register update; the previous server-control HEAD `a55b7643` passed Backend #46739323109 and Android #46739323111 (7/7), but those results do not validate `aad7485a`.
 
 ## Latest durable backfill evidence — 2026-12-01
 

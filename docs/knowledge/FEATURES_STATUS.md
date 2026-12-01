@@ -1,13 +1,25 @@
 # Features Status
 
+
+## Android memory backfill controls — 2026-12-02
+
+- **Implemented in Draft PR #145** at HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22`; not merged.
+- The existing `HttpLilaMemoryClient` now reads authenticated Core backfill status and explicitly requests one batch (default 16; hard client bound 1..16). The existing memory settings screen displays state, scanned/remaining counts, refresh and one-batch action.
+- The client accepts no owner ID, endpoint, provider/model ID, embedding dimension, credential, cursor or lease. It uses the existing authenticated transport; Core remains the owner/profile/checkpoint authority.
+- Status is reloaded when the screen opens and after memory save/delete. No Android worker or implicit provider egress is introduced.
+- Added five client regressions (GET contract, bounded POST contract, malformed status, inconsistent batch accounting, invalid batch size) and two UI helper tests (state labels and batch summary).
+- Exact-head Android and Backend workflows for `aad7485a` were queued at documentation time; CI PASS is not yet claimed. Previous backend control HEAD `a55b7643` passed Backend #46739323109 and Android #46739323111 (7/7).
+- No physical Android device, user Windows machine or real-provider bulk backfill is verified.
+
+
 ## Isolated memory backfill API/control quota — 2026-12-01
 
 - **Implemented in Draft PR #145** at HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6`; not merged. The current commit requires fresh exact-head Backend and Android CI.
 - GET and POST `/v1/lila/memory/vector-backfill` now use an independent owner-keyed API/control limiter: 30 requests/minute and 1,440/day. Production Redis namespace: `galaxy:lila:memory-backfill-api`.
-- Backfill status/control no longer consumes the ordinary model-turn limiter. POST also retains the distinct provider-egress budget of 1 batch/minute and 32/day (`galaxy:lila:memory-backfill)); busy/complete responses consume API budget but not embedding-batch budget.
+- Backfill status/control no longer consumes the ordinary model-turn limiter. POST also retains the distinct provider-egress budget of 1 batch/minute and 32/day (``galaxy:lila:memory-backfill`); busy/complete responses consume API budget but not embedding-batch budget.
 - Added regressions proving chat-quota exhaustion does not block status or batch control, API and provider budgets are separate, and limiter internals are redacted.
 - The previous exact HEAD `bc462bc4` passed Backend CI #46731830171 and Android CI #46731830190 (7/7). Do not transfer that evidence to `a55b7643`.
-- No Android progress UI, automatic worker, production backfill, merge, physical-device verification or user-Windows verification is claimed.
+- The Android progress UI is implemented in the newer HEAD aad7485a; no automatic worker, production backfill, merge, physical-device verification or user-Windows verification is claimed.
 
 ## Durable semantic-memory backfill — 2026-12-01
 
@@ -59,10 +71,10 @@ PR #130 — каноническая Android chat/provider ветка актив
 | FastAPI / Realtime credentials | Реализованы JWT validation, ephemeral token issuance, quota/session boundaries | Core API развивается рядом, оставаясь отдельной областью | Deployment, production identity provider, HTTPS, observability |
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
 | Lila Core contracts | Отсутствуют в main baseline | Foundation #116; parallel chat #127; canonical Android chat/provider stack #130 | Полный authenticated turn flow и target-device acceptance |
-| Context / history / memory | В main только локальные Room memory records и чат | Draft #145 HEAD `94150b4...`: owner-scoped encrypted history, typed metadata/associations, hybrid lexical+semantic retrieval, recent 31 plus one bounded page of up to 128 already-indexed historical vectors | Historical pages beyond the first 128, controlled backfill of old unindexed memories, retention/export/delete and consolidation |
+| Context / history / memory | В main только локальные Room memory records и чат | Draft #145 HEAD `aad7485a...`: owner-scoped encrypted history, typed metadata/associations, hybrid lexical+semantic retrieval, bounded historical pages, durable backfill API and authenticated Android progress controls | Historical pages beyond the first 128, controlled backfill of old unindexed memories, retention/export/delete and consolidation |
 | Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
-| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `94150b4...`; identity implementation remains in the same branch; previous HEAD `1bb09b3` passed Backend/Android exact-head CI | Current HEAD CI; physical Android acceptance |
-| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...`; downstream #145 HEAD `94150b4...` retains same-conversation ComfyUI path | Current #145 exact-head Live Android/Core E2E; SDXL GPU on RTX 5060 Ti and physical Android remain open |
+| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `aad7485a...`; identity implementation remains in the same branch; current HEAD exact CI pending | Current HEAD CI; physical Android acceptance |
+| ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...`; downstream #145 HEAD `aad7485a...` retains same-conversation ComfyUI path | Current #145 exact-head Live Android/Core E2E; SDXL GPU on RTX 5060 Ti and physical Android remain open |
 | Agentic Runtime | В main отсутствует | Approved design and staged plan in #143 / issue #144 | Не начинать execution implementation до P0-A/B/C и P1 prerequisites |
 | Lila Desktop | В main отсутствует | Draft #117 documentation/foundation only; no separate `pitgpt` Desktop repository found in current repository search | Separate Windows executable and overlay proof-of-concept after Core MVP; no Desktop product code added |
 | Personality evolution / integrity monitor | Исследовательское направление описано в PR #116 research doc | Концептуальная гипотеза, не функция | Разработать testable functional self-model and audit model only after Core identity/memory |

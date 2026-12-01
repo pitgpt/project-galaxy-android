@@ -14,6 +14,10 @@ The backfill control surface is part of the existing Lila Core backend; it does 
 
 API/control rate-limit errors are redacted and fail closed on Redis errors. The exact vector dimension is an operator setting, `LILA_MEMORY_EMBEDDING_DIMENSIONS`; no model-specific dimension is guessed. Status responses contain only state/count/timestamp fields. No background worker, automatic scheduler, Android-side provider credential or second database is introduced.
 
+8. The existing Android `LilaMemorySettingsScreen` reads this status through `HttpLilaMemoryClient` and the existing authenticated provider-catalog transport. It displays the Core-owned checkpoint and exposes one explicit batch action (1–16 records) per user tap.
+9. Android validates the status/batch response shape and count consistency, but never chooses the owner/profile or stores cursor/lease/provider secrets. The screen refreshes status on entry and after a memory mutation; Core remains the durable checkpoint authority.
+10. No Android worker, periodic job or automatic provider call is created. Closing/reopening the screen only reads status; embedding work occurs only after an explicit POST.
+
 ## 1. Системная модель
 
 Project Galaxy — экосистема и продуктовая платформа. Lila Core — единое интеллектуальное ядро. Galaxy Android и будущий Lila Desktop — клиентские приложения. Локальные/облачные LLM и мультимодальные сервисы — заменяемые исполнители и инструменты, а не отдельные владельцы личности.
