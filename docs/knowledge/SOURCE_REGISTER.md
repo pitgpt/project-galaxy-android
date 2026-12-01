@@ -1,23 +1,21 @@
 # Source Register
 
-## Latest exact-head evidence — 2026-12-01 bounded historical semantic retrieval
+## Latest exact-head evidence — 2026-12-01 bounded keyset semantic retrieval
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #128 provider discovery | `f96f9704c317c4d6bc7758b35391d6076f424a63` | 4/0 over #126 | Backend [#46303867073](https://github.com/pitgpt/project-galaxy-android/actions/runs/46303867073) PASS |
-| #129 provider registry | `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` | 58/0 over #128 | Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS |
-| #130 Android provider/settings + SQLCipher | `8867113c754c9b02187e56339608a66206ac832c` | 80/0 over #129 | Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483) PASS (5/5) |
-| #132 ComfyUI integration | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | 164/0 over #130 | Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) PASS (7/7) |
-| #145 Lila Core + bounded historical vectors | `94150b4b897a34cfd3ec93fc694293f3610c1dc9` | 49/0 over #132 | Exact-head Backend/Android runs not yet observed; prior HEAD `1bb09b3` passed both |
-| #146 Knowledge Base (pre-refresh HEAD) | `ffee4ddc3b773dd311b8159e1683b8f44a3ca0b1` | 54/0 over main | Android [#46678821672](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678821672) PASS (3/3); this refresh requires a new exact-head run |
+| #128 provider discovery | f96f9704c317c4d6bc7758b35391d6076f424a63 | 4/0 over #126 | Backend [#46303867073](https://github.com/pitgpt/project-galaxy-android/actions/runs/46303867073) PASS |
+| #129 provider registry | 080eddbe7cdb1973a002bbc52bdb4785ef1f3541 | 58/0 over #128 | Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS |
+| #130 Android provider/settings + SQLCipher | 8867113c754c9b02187e56339608a66206ac832c | 80/0 over #129 | Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483) PASS (5/5) |
+| #132 ComfyUI integration | f0fb9f74a7cc64759e54190c272946d3ad795e21 | 164/0 over #130 | Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) PASS (7/7) |
+| #145 Lila Core + keyset historical vectors | 13846aee6f3bf8f9dfc1f73cf63ede68632f5d74 | 50/0 over #132 | Backend [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) PASS (371 passed, 2 skipped, 1 warning); Android [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) PENDING |
+| #146 Knowledge Base (pre-refresh HEAD) | 15e0a7b9d518d0b2fd3f8118613eade871d8ae93 | 55/0 over main | Android [#46690188100](https://github.com/pitgpt/project-galaxy-android/actions/runs/46690188100) PASS (3/3); this refresh requires its own exact-head run |
 
-PR #145 now merges two bounded candidate sources: the recent 31 owner-scoped records (including lazy embedding of missing vectors) and one page of up to 128 already-indexed historical vectors for the exact active provider/model/dimension profile. The historical SQL path joins owner-bound HMAC keys, decrypts memory and vector payloads, verifies the memory ID, source-content HMAC, AES-GCM AAD, schema and dimensions, excludes superseded/future-valid records, and skips stale source digests. It does not backfill old unindexed memories, scan all history, traverse additional pages, or consolidate records.
+PR #145 now follows up to three keyset pages of already-indexed historical vectors, each bounded at 128 records. Cursor scope is tied to the authenticated owner and exact embedding profile through HMAC-derived keys. Each page is validated by the existing encrypted store; the query remains capped at 384 historical candidates plus the recent 31-record window. It does not backfill unindexed memories or scan the entire history.
 
-Audit #19 reported one pending exact-head workflow at its cutoff; that run was #145 Android CI #46678230178 and has since completed PASS 7/7. Previous #145 Backend CI #46678230236 passed 366 tests with 2 skipped and 1 warning. Current #145 HEAD `94150b4...` still needs its own exact-head workflows. The PR metadata base SHA is stale; live compare is authoritative. The PR metadata mergeable field returned false despite 0-behind ancestry and is treated as NOT VERIFIED until reconciled.
+Audit #19 reported one pending exact-head workflow at its cutoff; that run was #145 Android CI #46678230178 and has since completed PASS 7/7. The new #145 HEAD 13846aee has its own Backend PASS but Android CI is still in progress. PR #145 metadata base SHA remains stale; live compare is authoritative.
 
-All PRs remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No physical Android, user-Windows, cloud-provider or SDXL GPU verification is implied.
-
-Назначение реестра — показывать, откуда взяты архитектурные и статусные утверждения. Сводные документы Knowledge Base не заменяют исходные документы, код или проверочные логи.
+All PRs remain OPEN / Draft. Main remains fa790c1cfb30111463d469b00d056f107b448db2. No physical Android, user-Windows, live LM Studio/cloud-provider or SDXL GPU verification is implied.
 
 ## Базовый срез main
 

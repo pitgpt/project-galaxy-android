@@ -1,5 +1,13 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — bounded keyset pagination for historical semantic retrieval
+
+- PR #145 commit [13846aee](https://github.com/pitgpt/project-galaxy-android/commit/13846aee6f3bf8f9dfc1f73cf63ede68632f5d74) adds a typed, redacted keyset cursor and immutable page contract to the existing encrypted memory store.
+- SQLite reads at most 128 indexed historical vectors per page, using limit+1 to signal continuation and an owner/profile-bound HMAC cursor. Semantic search follows at most three pages (384 historical candidates per query), validates cursor progress and duplicate IDs, and keeps the existing recent 31-record window.
+- Added regressions for second-page retrieval, cursor non-advancement, multi-page SQLite completeness, and cross-owner/cross-profile cursor rejection.
+- Exact-head Backend CI [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) passed (371 passed, 2 skipped, 1 existing warning). Exact-head Android CI [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) is still in progress; instrumentation and full live Android/Core E2E have not yet reached terminal status.
+- The scan remains bounded; no full-history scan, automatic embedding backfill, consolidation, merge or target-device verification is claimed.
+
 ## 2026-12-01 — bounded historical semantic retrieval
 
 - PR #145 commit [`94150b4`](https://github.com/pitgpt/project-galaxy-android/commit/94150b4b897a34cfd3ec93fc694293f3610c1dc9) adds one bounded page (up to 128) of already-indexed historical vectors to the existing owner-scoped semantic search.

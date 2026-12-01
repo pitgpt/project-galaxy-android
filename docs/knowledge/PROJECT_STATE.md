@@ -1,20 +1,21 @@
 # Project State
 
-**Дата снимка:** 2026-12-01 — encrypted persistent semantic vector index  
-**Репозиторий:** pitgpt/project-galaxy-android  
-**Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
-**Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs; границы аудита и текущие блокеры приведены ниже.
+**Дата снимка:** 2026-12-01 — bounded keyset pagination for historical semantic retrieval
+**Репозиторий:** pitgpt/project-galaxy-android
+**Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2
+**Default branch:** main
+**Статус снимка:** live refs, relevant PRs, branch ancestry and exact-head workflows rechecked; active Android E2E remains pending.
 
-## Live reconciliation — 2026-12-01 19:13 MSK
+## Live reconciliation — 2026-12-01 21:04 MSK
 
-- Последний завершённый Galaxy Dev Audit — **#19**, завершён 01.12.2026 18:35 MSK: 129 OPEN PR, 129 Draft; 128 exact-head workflow PASS и один PENDING на момент среза. Единственный pending совпадал по времени с #145 Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178); сейчас он завершён **PASS, 7/7 jobs** на HEAD `1bb09b3`. Завершение подтверждено job list; audit #19 был read-only.
-- `main` остаётся `fa790c1cfb30111463d469b00d056f107b448db2`; branch API возвращает `protected=false`. Настройки защиты, permissions, secrets и billing не менялись.
-- Активная цепочка: #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 текущий HEAD `94150b4b897a34cfd3ec93fc694293f3610c1dc9`. Live compare #145→#132: **49 ahead / 0 behind**, merge base равен #132 HEAD. PR metadata #145 содержит stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`. В PR metadata поле `mergeable` вернуло `false`, несмотря на 0-behind ancestry; это расхождение отмечено как NOT VERIFIED и не используется как разрешение на merge.
-- PR #145 остаётся OPEN / Draft. Предыдущий HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` прошёл Backend CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) (**366 passed, 2 skipped, 1 warning**) и Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) (**7/7 jobs**). Новый HEAD `94150b4...` содержит bounded historical semantic retrieval; exact-head runs пока не возвращены и не засчитываются.
-- Новый Memory Engine slice использует существующий `SqliteLilaStore`: добавлена загрузка одной страницы до 128 уже проиндексированных векторов по owner-bound HMAC и точному provider/model/dimension profile. Перед ранжированием расшифровываются memory/vector, проверяются resource key, source-content HMAC, AES-GCM AAD, schema и dimensions. Superseded/future-valid records исключаются; stale digest пропускается. Семантический поиск объединяет эту страницу с recent window до 31 кандидата и может вернуть исторический индексированный факт даже при пустом recent window.
-- Это одна bounded page, не полный history scan и не multi-page pagination. Старые неиндексированные эпизоды не получают автоматический embedding; global backfill и consolidation остаются незавершёнными. FTS5 с открытыми терминами не добавлялась.
-- PR #146 до текущего обновления: HEAD `ffee4ddc3b773dd311b8159e1683b8f44a3ca0b1`, 54 ahead / 0 behind main; exact-head Android CI [#46678821672](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678821672) PASS 3/3. Новый документальный commit потребует собственного exact-head CI.
+- Последний доступный завершённый Galaxy Dev Audit — **#19**, завершён 01.12.2026 18:35 MSK: 129 OPEN PR, все Draft; 128 exact-head workflow PASS и один PENDING на момент среза. Единственный pending был #145 Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178); сейчас он завершён PASS, 7/7 jobs. Более поздний отчёт аудита в repository-native Knowledge Base не найден.
+- main остаётся fa790c1cfb30111463d469b00d056f107b448db2; branch API возвращает protected=false. Настройки защиты, permissions, secrets и billing не менялись.
+- Открытый PR inventory перепроверен: **129 OPEN / Draft**, все 129 Draft.
+- Активная цепочка: #129 080eddbe7cdb1973a002bbc52bdb4785ef1f3541; #130 8867113c754c9b02187e56339608a66206ac832c; #132 f0fb9f74a7cc64759e54190c272946d3ad795e21; #145 текущий HEAD 13846aee6f3bf8f9dfc1f73cf63ede68632f5d74. Live compare #145→#132: **50 ahead / 0 behind**, merge base равен #132 HEAD. PR metadata #145 содержит stale base SHA cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc; live compare является источником истины.
+- PR #145 остаётся OPEN / Draft. Exact-head Backend CI [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) — **PASS, 371 passed, 2 skipped, 1 existing Starlette/AnyIO warning**. Exact-head Android CI [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) ещё **IN PROGRESS**: Windows PowerShell, backend-test, Android unit tests и production ComfyUI CPU lifecycle PASS; Android instrumentation и Live Ollama + llama.cpp + ComfyUI Android/Core E2E выполняются. Не считать общий Android workflow завершённым.
+- Новый Memory Engine slice вводит immutable typed MemoryVectorCursor и IndexedMemoryCandidatePage. SQLite выдаёт keyset pages размером до 128 с limit+1 sentinel и cursor по (updated_at_ms DESC, memory_key ASC), bound к owner/profile HMAC. SemanticMemorySearch читает максимум 3 страницы (384 исторических кандидата за запрос), проверяет продвижение cursor, page bound и повторяющиеся IDs; recent window 31 и текущая lazy embedding политика не меняются.
+- Все исторические кандидаты остаются зашифрованными в SQLite; cursor содержит только HMAC-derived resource/profile keys и имеет redacted repr. Каждый page проходит существующие AES-GCM/AAD, source-digest, memory-ID, schema и dimension проверки в store. Это bounded scan, не полный history scan; неиндексированные эпизоды не backfill-ятся автоматически.
+- PR #146 до текущего обновления: HEAD 15e0a7b9d518d0b2fd3f8118613eade871d8ae93, 55 ahead / 0 behind unchanged main; exact-head Android CI [#46690188100](https://github.com/pitgpt/project-galaxy-android/actions/runs/46690188100) PASS 3/3. Этот новый docs commit требует собственного exact-head CI.
 - P0-A physical Android/Keystore/backup restore, live LM Studio/cloud-provider acceptance на пользовательской Windows и SDXL GPU inference остаются target-environment gates; они не блокируют независимую разработку Core. Физическое Android-устройство и пользовательская Windows-машина не проверялись.
 
 ## Резюме

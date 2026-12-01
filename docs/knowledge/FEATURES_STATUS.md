@@ -1,14 +1,15 @@
 # Features Status
 
-**Срез:** 2026-12-01 19:13 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-12-01 21:04 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
-## Latest bounded historical semantic retrieval slice — 2026-12-01
+## Latest bounded keyset historical semantic retrieval — 2026-12-01
 
-- PR #145 HEAD `94150b4b897a34cfd3ec93fc694293f3610c1dc9`, OPEN / Draft, **49/0** over current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`; merge base equals #132 HEAD.
-- The new commit adds one owner-scoped page of up to 128 already-indexed historical vectors to the existing semantic search. It merges with the recent 31-record window, verifies current memory ciphertext/source HMAC and exact embedding profile, and does not backfill old unindexed records.
-- New regression coverage exercises a record outside the recent 31, owner isolation, empty recent windows, future/superseded filtering and the 128-row ceiling.
-- Exact-head CI for `94150b4` has **not yet been observed**. Previous HEAD `1bb09b3` passed Backend CI #46678230236 (366 passed, 2 skipped, 1 warning) and Android CI #46678230178 (7/7); these results do not validate the new commit.
-- No plaintext FTS5, multi-page exhaustive history scan, global backfill, consolidation, merge, main change, physical-device verification or user-Windows verification is claimed.
+- PR #145 HEAD 13846aee6f3bf8f9dfc1f73cf63ede68632f5d74, OPEN / Draft, **50/0** over current #132 HEAD f0fb9f74a7cc64759e54190c272946d3ad795e21; merge base equals #132 HEAD.
+- Adds typed, redacted MemoryVectorCursor and immutable IndexedMemoryCandidatePage to the existing memory contracts. SQLite uses keyset pagination over (updated_at_ms DESC, memory_key ASC), a limit+1 sentinel, and an HMAC scope key bound to the authenticated owner plus exact embedding profile.
+- SemanticMemorySearch reads at most **3 pages × 128 = 384** already-indexed historical candidates per query, validates cursor progression and duplicate IDs, then ranks them with the existing recent 31-record window. It does not issue extra embedding calls for cached historical vectors.
+- Regression tests cover second-page retrieval, non-advancing cursors, SQLite page boundaries without duplicates, cross-owner cursor rejection and cross-model-profile cursor rejection.
+- Exact-head Backend CI [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) **PASS** (371 passed, 2 skipped, 1 existing warning). Exact-head Android CI [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) remains **IN PROGRESS**; four of six jobs have passed, instrumentation and full live Android/Core E2E remain running.
+- This is a bounded 384-candidate scan, not exhaustive history traversal. Old unindexed records are not automatically embedded; durable backfill/checkpointing and consolidation remain open. No plaintext FTS5, merge, main change, physical-device verification or user-Windows verification is claimed.
 
 ## Latest exact-head refresh — 2026-12-01 08:03 MSK
 

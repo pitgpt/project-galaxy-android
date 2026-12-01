@@ -1,19 +1,18 @@
 # Component: Lila Core
 
-## Latest bounded historical semantic retrieval slice — 2026-12-01
+## Latest bounded keyset historical semantic retrieval slice — 2026-12-01
 
-PR #145 commit [`94150b4`](https://github.com/pitgpt/project-galaxy-android/commit/94150b4b897a34cfd3ec93fc694293f3610c1dc9) extends the existing encrypted Memory Engine; no second store, index or Core is introduced.
+PR #145 commit [13846aee](https://github.com/pitgpt/project-galaxy-android/commit/13846aee6f3bf8f9dfc1f73cf63ede68632f5d74) extends the existing encrypted Memory Engine; no second store, index or Core is introduced.
 
-- Adds `SqliteLilaStore.load_indexed_memory_candidates`: one bounded page of at most 128 already-indexed records for the authenticated owner and exact provider/model/dimension profile.
-- The SQL query joins vector rows to the same owner's memory rows using HMAC-derived keys. The store decrypts both records, verifies the authenticated memory ID, source-content HMAC, AES-GCM associated data, vector schema and exact dimension before returning a candidate.
-- Superseded and future-valid memories are excluded. A stale source digest is skipped rather than ranking an obsolete vector. Ciphertext or payload integrity failures remain fail-closed.
-- `SemanticMemorySearch` now merges the recent 31-record candidate window with one bounded page of historical records that already have a vector under the active profile. It can return indexed history even when the recent window is empty. Query embedding is still performed once; existing recent vectors are reused and only missing recent candidates are lazily backfilled.
-- This is a single bounded page, not an exhaustive scan or multi-page traversal. It does not embed old unindexed records, run a background backfill or change embedding profiles. Records outside the 128-row page and records indexed only under another model/profile remain outside this query.
-- Regression tests cover an older indexed record outside the recent 31, owner isolation, empty recent windows, future/superseded filtering and the 128-candidate ceiling.
+- Adds immutable MemoryVectorCursor and IndexedMemoryCandidatePage contracts. Their representations do not expose decrypted memories, vectors or cursor keys.
+- SqliteLilaStore.load_indexed_memory_candidates now performs keyset pagination using (updated_at_ms DESC, memory_key ASC). The query fetches limit+1 rows to determine whether another page exists and returns a cursor derived from the last scanned row, including when stale/superseded rows were filtered out.
+- The cursor carries an HMAC-derived memory resource key and a scope key derived from the exact owner/provider/model/dimension profile. The store rejects a cursor from another owner or embedding profile before querying.
+- SemanticMemorySearch follows at most **three pages of up to 128 records** (maximum 384 historical candidates per query), checks page size, cursor progress and duplicate memory IDs, and merges results with the existing recent 31-record window. Cached historical vectors do not trigger new provider embedding calls.
+- Each returned candidate still passes the existing owner-bound memory key, source-content HMAC, AES-GCM associated-data, encrypted payload schema and dimension checks. Superseded/future-valid records remain excluded; stale source digests are skipped.
+- Regression coverage includes second-page semantic retrieval, non-advancing cursor rejection, SQLite pagination across multiple pages without duplicates, and cross-owner/cross-profile cursor rejection.
+- Exact-head Backend CI [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) passed **371 tests, 2 skipped, 1 existing warning**. Exact-head Android CI [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) is still **IN PROGRESS**; Windows self-tests, backend, unit tests and ComfyUI CPU lifecycle passed, while instrumentation and full live Android/Core E2E remain active.
 
-**Exact-head status:** PR #145 HEAD `94150b4b897a34cfd3ec93fc694293f3610c1dc9`, OPEN / Draft, 49 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. No workflow run for this new SHA was returned at the documentation snapshot; exact-head CI is **NOT YET VERIFIED**. The immediately preceding HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` passed Backend CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) (366 passed, 2 skipped, 1 warning) and Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) (7/7 jobs). Those results do not validate the new commit.
-
-No plaintext FTS5, global backfill, consolidation, merge, main update, physical-device verification or user-Windows verification is claimed.
+**Boundaries:** this is a bounded 384-candidate scan, not an exhaustive history scan or a durable continuation across separate queries. It does not backfill old unindexed records, change embedding profiles, or consolidate memories. FTS5 with plaintext terms remains intentionally absent. PR #145 remains OPEN / Draft and is not integrated into main.
 
 ## Previous associative memory retrieval slice — 2026-12-01 14:43 MSK
 
