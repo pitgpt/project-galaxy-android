@@ -3,7 +3,7 @@ set -euo pipefail
 
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 retry_script="$repository_root/scripts/gradle-maven-429-retry.sh"
-temporary_directory="$(mktemp "${TMPDIR:-/tmp}/lila-gradle-retry-test.XXXXXX")"
+temporary_directory="$(mktemp -d "${TMPDIR:-/tmp}/lila-gradle-retry-test.XXXXXX")"
 trap 'rm -rf "$temporary_directory"' EXIT
 
 fake_bin="$temporary_directory/bin"
