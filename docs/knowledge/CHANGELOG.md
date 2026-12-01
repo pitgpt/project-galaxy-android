@@ -1,5 +1,12 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — encrypted persistent semantic vector index
+
+- PR #145 HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` adds schema 9 encrypted owner-scoped vector persistence to the existing `SqliteLilaStore`.
+- Embedding profiles are HMAC-bound to provider type, endpoint fingerprint, configured model ID and dimensions; vector payloads are AES-GCM encrypted. Updates invalidate vectors and stale backfill is rejected transactionally. Semantic retrieval reuses vectors across restarts and lazily backfills only the bounded recent candidate window (31 records).
+- Regression tests cover owner isolation, encrypted persistence, restart reuse, model-version separation, stale updates, tamper detection and schema 8→9 migration.
+- Backend exact-head CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) passed (366 passed, 2 skipped, 1 warning). Android exact-head CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) is still in progress. No merge or target-device verification is claimed.
+
 ## 2026-12-01 — bounded semantic memory retrieval
 
 - PR #145 HEAD `6344c10c0de3864818a2e7f89d5e8fa2137137e0` adds OpenAI-compatible and Ollama embedding adapters, bounded vector validation, owner-scoped recent candidate loading and hybrid lexical/semantic ranking.

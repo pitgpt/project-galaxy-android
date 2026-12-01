@@ -1,6 +1,6 @@
 # Source Register
 
-## Latest exact-head evidence — 2026-12-01 semantic retrieval refresh
+## Latest exact-head evidence — 2026-12-01 persistent vector index refresh
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
@@ -8,14 +8,12 @@
 | #129 provider registry | `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` | 58/0 over #128 | Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS |
 | #130 Android provider/settings + SQLCipher | `8867113c754c9b02187e56339608a66206ac832c` | 80/0 over #129 | Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483) PASS (5/5) |
 | #132 ComfyUI integration | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | 164/0 over #130 | Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) PASS (7/7) |
-| #145 Core identity + typed/metadata/associative/semantic memory | `6344c10c0de3864818a2e7f89d5e8fa2137137e0` | 46/0 over #132 | Backend [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) PASS (360 passed, 2 skipped); Android [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) IN PROGRESS |
-| #146 Knowledge Base (pre-update HEAD) | `3899ff58123ea1fa31727a7814859fc1c68b1d61` | 52/0 over main | Android [#46639478884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639478884) PASS (3/3); this update requires a new exact-head run |
+| #145 Lila Core + persistent semantic vectors | `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd` | 48/0 over #132 | Backend [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) PASS (366 passed, 2 skipped); Android [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) IN PROGRESS |
+| #146 Knowledge Base (pre-refresh HEAD) | `7c4fa5586d2db52a81c59cd5a2e1a6a12edb51e6` | 53/0 over main | Android [#46654153371](https://github.com/pitgpt/project-galaxy-android/actions/runs/46654153371) PASS (3/3); this refresh requires a new exact-head run |
 
-PR #145 adds bounded one-hop owner-scoped memory association retrieval and the first bounded query-time semantic retrieval. OpenAI-compatible `/embeddings` and native Ollama `/api/embed` adapters validate bounded finite vectors; the Core embeds the query plus at most 31 recent owner-scoped encrypted records, filters future/superseded entries and fuses cosine ranking with existing HMAC lexical/metadata ranking. Vectors are not persisted. Persistent encrypted vector indexing/backfill and consolidation are not yet implemented.
+PR #145 adds an encrypted persistent vector cache to the existing owner-scoped `SqliteLilaStore`. The table stores AES-GCM ciphertext plus HMAC-derived owner/memory/profile keys and source-content digests; no provider/model ID, endpoint URL, memory text or vector values are stored in plaintext. Profiles bind provider type, endpoint fingerprint, configured model ID and dimensions, with a four-profile per-memory cap. Semantic search reuses cached vectors across restarts and lazily backfills missing candidates from the recent 31-record window. Updates invalidate vectors; transactional source-digest checks reject stale backfill. This is not yet a global historical vector search or background backfill, and memory consolidation is not implemented.
 
-All comparisons use live branch refs. PR #145 metadata still reports stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; the live compare confirms 46/0 and is authoritative. All PRs remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
-
-
+The preceding exact-head commit `495a621` failed three stale schema-version assertions in `test_lila_provider_registry.py`; `1bb09b3` updates them to schema 9 and its Backend CI passes. PR #145 remains OPEN / Draft. PR #145 metadata still reports stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; the live compare confirms 48/0 and is authoritative. All PRs remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
 
 Назначение реестра — показывать, откуда взяты архитектурные и статусные утверждения. Сводные документы Knowledge Base не заменяют исходные документы, код или проверочные логи.
 

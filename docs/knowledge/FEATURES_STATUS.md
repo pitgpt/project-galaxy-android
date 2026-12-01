@@ -1,18 +1,17 @@
 # Features Status
 
-**Срез:** 2026-12-01 14:43 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-12-01 18:22 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
-## Latest semantic memory retrieval slice — 2026-12-01
+## Latest persistent semantic memory index slice — 2026-12-01
 
-- PR #145 HEAD `6344c10c0de3864818a2e7f89d5e8fa2137137e0`, OPEN / Draft, **46/0** over current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
-- Backend CI [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) passed (**360 passed, 2 skipped**). Android CI [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) is **IN PROGRESS**: unit tests, backend, ComfyUI CPU lifecycle and Windows PowerShell self-tests passed; instrumentation and Live Android/Core E2E are running.
-- Core context now performs bounded one-hop traversal of typed memory links using the authenticated owner on every lookup. It skips `supersedes` edges, already-superseded targets, future-valid targets, duplicates and missing/other-owner records; `contradicts` remains explicitly labeled.
-- OpenAI-compatible and native Ollama adapters receive the same untrusted memory envelope. Internal memory IDs are omitted from provider-visible content. Regression tests cover tenant scoping, bounds, one-hop behavior, temporal validity and both provider prompt formats.
-- Adds optional OpenAI-compatible and Ollama embedding adapters, bounded owner-scoped semantic retrieval over the 31 most recent encrypted memory records, cosine ranking and hybrid reciprocal-rank fusion. Embeddings are generated on demand and are not persisted; the operator must explicitly configure the embedding endpoint. No plaintext FTS5, persistent vector index, backfill or consolidation is claimed.
-- Provider outage or malformed embedding responses fall back to the existing lexical/metadata retrieval. Cloud embedding endpoints receive the query and candidate text; local Ollama is recommended for private memory.
-- No merge, base retarget, main change, physical-device verification or user-Windows verification is claimed.
-
-
+- PR #145 HEAD `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd`, OPEN / Draft, **48/0** over current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Backend exact-head CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) passed (**366 passed, 2 skipped, 1 warning**). Android exact-head CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) remains **IN PROGRESS**: backend and Windows jobs passed; Android unit tests, instrumentation, ComfyUI CPU lifecycle and Live Android/Core E2E are running.
+- Backend schema 9 adds an encrypted persistent vector table to the existing owner-scoped `SqliteLilaStore`. Vector payloads use AES-GCM; owner/memory/profile IDs and source-content digests are HMAC-derived. Provider/model IDs, endpoint URLs, memory text and vector values are not stored in plaintext.
+- Embedding profiles are bound to provider type, one-way endpoint fingerprint, configured model ID and dimensions. Four profiles maximum are retained per memory. Updates and corrections invalidate stale vectors; transactional source-digest verification prevents a late backfill from restoring a vector for corrected content.
+- Semantic search embeds each query and lazily backfills only missing records from the bounded recent candidate window (maximum 31). Persisted vectors survive process restart and avoid re-embedding already indexed candidates. Historical/global retrieval beyond this window, full background backfill and consolidation remain open.
+- Regression tests cover schema 8→9 migration, encrypted persistence/reopen, tenant isolation, profile separation, endpoint fingerprinting, model-version re-embedding, stale backfill, update invalidation and tamper detection.
+- The previous exact-head commit `495a621` had three stale schema-version assertions in `test_lila_provider_registry.py`; commit `1bb09b3` fixes all three. New Backend CI passes.
+- No plaintext FTS5, global backfill, memory consolidation, merge, base retarget, main change, physical-device verification or user-Windows verification is claimed.
 
 ## Latest exact-head refresh — 2026-12-01 08:03 MSK
 

@@ -1,23 +1,22 @@
 # Project State
 
-**Дата снимка:** 2026-12-01 — semantic retrieval refresh  
+**Дата снимка:** 2026-12-01 — encrypted persistent semantic vector index  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
 **Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs; границы аудита и текущие блокеры приведены ниже.
 
-## Live reconciliation — 2026-12-01 14:43 MSK
+## Live reconciliation — 2026-12-01 18:22 MSK
 
-- Последний завершённый Galaxy Dev Audit — **#17**, завершён 14:36 MSK: 129 OPEN/Draft PR, 129/129 commit-scoped workflow conclusions PASS на момент аудита; 26 stale `base_sha` metadata. Аудит отдельно отметил P1 security risks; их исправление не входит в текущий memory slice. Branch protection/required checks отключены; настройки не менялись.
-- `main` остаётся `fa790c1cfb30111463d469b00d056f107b448db2`. Ни один PR не слит/не закрыт.
-- Активная цепочка: #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `6344c10c0de3864818a2e7f89d5e8fa2137137e0`. Live compare #145→#132: **46 ahead / 0 behind**. PR #145 metadata still contains stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare is authoritative.
-- PR #145 remains OPEN / Draft. Backend CI [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) passed on exact HEAD (**360 passed, 2 skipped**). Android CI [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) is **IN PROGRESS** on the exact current HEAD: unit/backend/ComfyUI/Windows jobs passed; instrumentation and Live Android/Core E2E are running. The immediately preceding SHA `0e23c45...` had one malformed-JSON test fixture failure; commit `6344c10` corrected the fixture and the current exact-head backend tests pass.
-- New Core slice: typed one-hop associative retrieval over existing memory links. Every target is reloaded with the authenticated principal; traversal is bounded, non-recursive and skips missing/other-owner, superseded and future-valid targets. Contradictions stay explicit. Provider prompts omit internal memory IDs and keep memory content in an untrusted user message.
-- The encrypted HMAC lexical index and metadata-aware ranking remain unchanged. The first semantic retrieval stage now uses provider-neutral OpenAI-compatible/Ollama embedding adapters, cosine ranking and hybrid RRF over at most 31 recent owner-scoped encrypted records. Vectors are generated per query and not persisted; there is no FTS5, persistent vector index or consolidation yet. Next Memory Engine blocker: a persistent encrypted owner-scoped vector index with backfill/recovery and model/dimension versioning.
-- Knowledge Base PR #146 current pre-update HEAD `3899ff58123ea1fa31727a7814859fc1c68b1d61`, 52 ahead / 0 behind main; exact-head Android CI [#46639478884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639478884) passed 3/3. This Knowledge Base refresh creates a new #146 HEAD and requires its own exact-head CI.
-- P0-A physical Android/Keystore/backup restore, live LM Studio/cloud on user Windows and SDXL GPU acceptance remain external target-environment gates; they do not stop independent Core development.
-
-
+- Последний завершённый Galaxy Dev Audit — **#18**, завершён 01.12.2026 16:28 MSK. В его срезе: 129 OPEN PR, все 129 Draft/mergeable; 128 exact-head workflow PASS и один PENDING. Audit #18 также отметил P1 security risks; этот memory slice не заявляет их устранение.
+- `main` остаётся `fa790c1cfb30111463d469b00d056f107b448db2`. В этом запуске main, PR base, permissions, secrets и branch protection не менялись.
+- Активная цепочка: #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `1bb09b30fe83d9f7bde9fcb91be4e4cb92be59bd`. Live compare #145→#132: **48 ahead / 0 behind**, merge base точно совпадает с #132 HEAD. PR metadata #145 содержит stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare является источником истины.
+- PR #145 остаётся OPEN / Draft. Backend CI [#46678230236](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230236) прошёл на exact HEAD (**366 passed, 2 skipped, 1 warning**). Android CI [#46678230178](https://github.com/pitgpt/project-galaxy-android/actions/runs/46678230178) ещё выполняется: backend и Windows self-tests прошли; Android unit tests, instrumentation, ComfyUI CPU lifecycle и Live Android/Core E2E остаются в работе.
+- Новый Memory Engine slice: schema 9 добавляет `lila_memory_vectors` в существующий `SqliteLilaStore`. Векторы хранятся только в AES-GCM ciphertext; owner/memory/profile keys и source-content digest — HMAC. Profile связывает provider type, one-way endpoint fingerprint, configured model ID и dimensions; не более четырёх профилей на запись. `SemanticMemorySearch` переиспользует сохранённые векторы для bounded recent window (31 кандидат) и лениво backfill-ит только отсутствующие.
+- Обновление памяти инвалидирует векторы; транзакционная проверка source digest блокирует позднюю запись embedding, вычисленного по уже исправленному тексту. Удаление memory каскадно удаляет вектор. Schema 8→9 additive; история/память сохраняются. Полный historical backfill, global vector retrieval и consolidation ещё не реализованы.
+- Предыдущий HEAD `495a62180e1e2ea2a8ee603336e7665a27079e71` имел три устаревших тестовых ожидания schema v8. Commit `1bb09b3` исправил их на v9; новый exact-head Backend CI прошёл.
+- PR #146 Knowledge Base до этого обновления: HEAD `7c4fa5586d2db52a81c59cd5a2e1a6a12edb51e6`, 53 ahead / 0 behind main; exact-head Android CI [#46654153371](https://github.com/pitgpt/project-galaxy-android/actions/runs/46654153371) PASS 3/3. Текущий KB refresh создаёт новый HEAD #146 и требует отдельного exact-head CI.
+- P0-A physical Android/Keystore/backup restore и live LM Studio/cloud-provider acceptance на пользовательской Windows остаются target-environment gates; они не блокируют независимую разработку Core. Физическое Android-устройство и пользовательская Windows-машина в этом запуске не проверялись.
 
 ## Резюме
 
