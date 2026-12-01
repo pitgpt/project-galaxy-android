@@ -32,9 +32,11 @@ from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    IndexedMemoryCandidatePage,
     MemoryCorrectionConflict,
     MemoryLinkTargetNotFound,
     MemorySnippet,
+    MemoryVectorCursor,
     StoredConversationMessage,
     StoredMemoryRecord,
 )
@@ -1683,7 +1685,8 @@ class SqliteLilaStore:
         model_id: str,
         dimensions: int,
         limit: int,
-    ) -> tuple[tuple[MemorySnippet, tuple[float, ...]], ...]:
+        cursor: MemoryVectorCursor | None = None,
+    ) -> IndexedMemoryCandidatePage:
         """Load one bounded page of already-indexed memories for this owner/profile.
 
         This deliberately does not backfill old records. It reads only vectors
@@ -1698,19 +1701,26 @@ class SqliteLilaStore:
                 "indexed semantic candidate limit is outside the supported bound"
             )
         if limit == 0:
-            return ()
+            return IndexedMemoryCandidatePage(entries=(), next_cursor=None)
+        if cursor is not None and not isinstance(cursor, MemoryVectorCursor):
+            raise ValueError("indexed semantic cursor is invalid")
 
         await self.initialize()
         owner_key = self._owner_key(principal_id)
         profile_key = self._embedding_profile_key(
             owner_key, provider_id, model_id, dimensions
         )
+        if cursor is not None and not hmac.compare_digest(
+            cursor.scope_key, profile_key
+        ):
+            raise ValueError("indexed semantic cursor does not match owner/profile")
         return await asyncio.to_thread(
             self._load_indexed_memory_candidates_sync,
             owner_key,
             profile_key,
             dimensions,
             limit,
+            cursor,
         )
 
     def _load_indexed_memory_candidates_sync(
@@ -1719,12 +1729,13 @@ class SqliteLilaStore:
         profile_key: str,
         dimensions: int,
         limit: int,
-    ) -> tuple[tuple[MemorySnippet, tuple[float, ...]], ...]:
+        cursor: MemoryVectorCursor | None,
+    ) -> IndexedMemoryCandidatePage:
         connection = self._connect()
         try:
-            rows = connection.execute(
-                """SELECT
+            select = """SELECT
                     v.memory_key,
+                    v.updated_at_ms,
                     v.source_digest,
                     v.nonce AS vector_nonce,
                     v.ciphertext AS vector_ciphertext,
@@ -1734,17 +1745,38 @@ class SqliteLilaStore:
                 JOIN lila_memories AS m
                   ON m.owner_key=v.owner_key
                  AND m.memory_key=v.memory_key
-                WHERE v.owner_key=? AND v.profile_key=?
-                ORDER BY v.updated_at_ms DESC, v.memory_key ASC
-                LIMIT ?""",
-                (owner_key, profile_key, limit),
-            ).fetchall()
+                WHERE v.owner_key=? AND v.profile_key=?"""
+            parameters: tuple[object, ...] = (owner_key, profile_key)
+            if cursor is not None:
+                select += (
+                    " AND (v.updated_at_ms < ? OR "
+                    "(v.updated_at_ms = ? AND v.memory_key > ?))"
+                )
+                parameters += (
+                    cursor.updated_at_epoch_millis,
+                    cursor.updated_at_epoch_millis,
+                    cursor.resource_key,
+                )
+            select += " ORDER BY v.updated_at_ms DESC, v.memory_key ASC LIMIT ?"
+            parameters += (limit + 1,)
+            rows = connection.execute(select, parameters).fetchall()
         finally:
             connection.close()
 
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_cursor = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = MemoryVectorCursor(
+                updated_at_epoch_millis=int(last["updated_at_ms"]),
+                resource_key=str(last["memory_key"]),
+                scope_key=profile_key,
+            )
+
         now_epoch_millis = time.time_ns() // 1_000_000
         indexed: list[tuple[MemorySnippet, tuple[float, ...]]] = []
-        for row in rows:
+        for row in page_rows:
             memory_key = str(row["memory_key"])
             memory = self._decode_memory(
                 owner_key,
@@ -1800,7 +1832,10 @@ class SqliteLilaStore:
                     "Stored Lila memory vector failed validation"
                 ) from None
             indexed.append((memory, vector))
-        return tuple(indexed)
+        return IndexedMemoryCandidatePage(
+            entries=tuple(indexed),
+            next_cursor=next_cursor,
+        )
 
     async def save_memory_vectors(
         self,

@@ -17,7 +17,11 @@ from galaxy_backend.lila_core.embeddings import (
     OpenAICompatibleEmbeddingAdapter,
 )
 from galaxy_backend.lila_core.identity import CanonicalIdentityRepository
-from galaxy_backend.lila_core.memory import MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    IndexedMemoryCandidatePage,
+    MemorySnippet,
+    MemoryVectorCursor,
+)
 from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig
 from galaxy_backend.lila_core.semantic_memory import (
     SemanticMemorySearch,
@@ -229,9 +233,14 @@ class FakeMemoryReader:
 
 
 class FakePersistentMemoryReader(FakeMemoryReader):
-    def __init__(self, lexical=(), recent=(), indexed=()):
+    def __init__(self, lexical=(), recent=(), indexed=(), indexed_pages=None):
         super().__init__(lexical=lexical, recent=recent)
-        self.indexed = tuple(indexed)
+        if indexed_pages is None:
+            self.indexed_pages = (
+                IndexedMemoryCandidatePage(entries=tuple(indexed), next_cursor=None),
+            )
+        else:
+            self.indexed_pages = tuple(indexed_pages)
         self.indexed_calls = []
 
     async def load_memory_vectors(
@@ -245,7 +254,7 @@ class FakePersistentMemoryReader(FakeMemoryReader):
         return tuple(memory.memory_id for memory, _ in embeddings)
 
     async def load_indexed_memory_candidates(
-        self, *, principal_id, provider_id, model_id, dimensions, limit
+        self, *, principal_id, provider_id, model_id, dimensions, limit, cursor=None
     ):
         self.indexed_calls.append({
             "principal_id": principal_id,
@@ -253,8 +262,12 @@ class FakePersistentMemoryReader(FakeMemoryReader):
             "model_id": model_id,
             "dimensions": dimensions,
             "limit": limit,
+            "cursor": cursor,
         })
-        return self.indexed[:limit]
+        page_index = len(self.indexed_calls) - 1
+        if page_index >= len(self.indexed_pages):
+            return IndexedMemoryCandidatePage(entries=(), next_cursor=None)
+        return self.indexed_pages[page_index]
 
 
 class FakeEmbeddingAdapter:
@@ -437,8 +450,86 @@ def test_semantic_search_uses_indexed_history_when_recent_window_is_empty():
         "model_id": "test-embedding-model",
         "dimensions": 2,
         "limit": 128,
+        "cursor": None,
     }]
     assert adapter.inputs == [("current project question",)]
+
+
+def test_semantic_search_walks_bounded_keyset_pages_to_find_older_indexed_memory():
+    first = (
+        MemorySnippet(memory_id="page-one-a", content="first unrelated memory"),
+        MemorySnippet(memory_id="page-one-b", content="second unrelated memory"),
+    )
+    target = MemorySnippet(
+        memory_id="page-two-match",
+        content="historical match on the second page",
+        importance=1.0,
+    )
+    cursor = MemoryVectorCursor(
+        updated_at_epoch_millis=1_000,
+        resource_key="a" * 64,
+        scope_key="b" * 64,
+    )
+    reader = FakePersistentMemoryReader(
+        indexed_pages=(
+            IndexedMemoryCandidatePage(
+                entries=((first[0], (0.0, 1.0)), (first[1], (0.0, 1.0))),
+                next_cursor=cursor,
+            ),
+            IndexedMemoryCandidatePage(
+                entries=((target, (0.99, 0.01)),),
+                next_cursor=None,
+            ),
+        )
+    )
+    adapter = FakeEmbeddingAdapter({"historical project query": (1.0, 0.0)})
+
+    results = asyncio.run(
+        SemanticMemorySearch(
+            reader,
+            adapter,
+            historical_candidate_limit=2,
+            historical_page_limit=2,
+        ).search(
+            principal_id="authenticated-owner",
+            query="historical project query",
+            limit=1,
+        )
+    )
+
+    assert [item.memory_id for item in results] == ["page-two-match"]
+    assert adapter.inputs == [("historical project query",)]
+    assert [call["cursor"] for call in reader.indexed_calls] == [None, cursor]
+    assert all(call["limit"] == 2 for call in reader.indexed_calls)
+
+
+def test_semantic_search_rejects_non_advancing_historical_cursor():
+    cursor = MemoryVectorCursor(
+        updated_at_epoch_millis=1_000,
+        resource_key="a" * 64,
+        scope_key="b" * 64,
+    )
+    reader = FakePersistentMemoryReader(
+        indexed_pages=(
+            IndexedMemoryCandidatePage(entries=(), next_cursor=cursor),
+            IndexedMemoryCandidatePage(entries=(), next_cursor=cursor),
+        )
+    )
+    adapter = FakeEmbeddingAdapter({"historical project query": (1.0, 0.0)})
+
+    with pytest.raises(EmbeddingAdapterContractError, match="cursor did not advance"):
+        asyncio.run(
+            SemanticMemorySearch(
+                reader,
+                adapter,
+                historical_candidate_limit=2,
+                historical_page_limit=2,
+            ).search(
+                principal_id="authenticated-owner",
+                query="historical project query",
+                limit=1,
+            )
+        )
 
 
 def test_recent_semantic_candidates_are_bounded_and_owner_scoped(tmp_path):
@@ -703,6 +794,104 @@ def test_semantic_search_retrieves_indexed_history_beyond_recent_window_owner_sc
             dimensions=2,
             limit=129,
         ))
+
+
+def test_indexed_memory_candidates_use_owner_profile_bound_keyset_pages(tmp_path):
+    store = SqliteLilaStore(tmp_path / "semantic-keyset.sqlite3", KEY)
+    provider_id = "test-embedding"
+    model_id = "test-embedding-model"
+
+    for index in range(5):
+        memory = MemorySnippet(
+            memory_id=f"keyset-{index}",
+            content=f"indexed keyset memory {index}",
+        )
+        asyncio.run(store.save_memory(principal_id="owner-a", memory=memory))
+        asyncio.run(
+            store.save_memory_vectors(
+                principal_id="owner-a",
+                embeddings=((memory, (1.0, float(index))),),
+                provider_id=provider_id,
+                model_id=model_id,
+            )
+        )
+
+    first = asyncio.run(
+        store.load_indexed_memory_candidates(
+            principal_id="owner-a",
+            provider_id=provider_id,
+            model_id=model_id,
+            dimensions=2,
+            limit=2,
+        )
+    )
+    second = asyncio.run(
+        store.load_indexed_memory_candidates(
+            principal_id="owner-a",
+            provider_id=provider_id,
+            model_id=model_id,
+            dimensions=2,
+            limit=2,
+            cursor=first.next_cursor,
+        )
+    )
+    third = asyncio.run(
+        store.load_indexed_memory_candidates(
+            principal_id="owner-a",
+            provider_id=provider_id,
+            model_id=model_id,
+            dimensions=2,
+            limit=2,
+            cursor=second.next_cursor,
+        )
+    )
+
+    ids = [
+        memory.memory_id
+        for page in (first, second, third)
+        for memory, _ in page
+    ]
+    assert len(ids) == 5
+    assert len(set(ids)) == 5
+    assert first.next_cursor is not None
+    assert second.next_cursor is not None
+    assert third.next_cursor is None
+
+    owner_b = MemorySnippet(
+        memory_id="owner-b-keyset",
+        content="private owner B vector",
+    )
+    asyncio.run(store.save_memory(principal_id="owner-b", memory=owner_b))
+    asyncio.run(
+        store.save_memory_vectors(
+            principal_id="owner-b",
+            embeddings=((owner_b, (1.0, 0.0)),),
+            provider_id=provider_id,
+            model_id=model_id,
+        )
+    )
+    with pytest.raises(ValueError, match="does not match owner/profile"):
+        asyncio.run(
+            store.load_indexed_memory_candidates(
+                principal_id="owner-b",
+                provider_id=provider_id,
+                model_id=model_id,
+                dimensions=2,
+                limit=2,
+                cursor=first.next_cursor,
+            )
+        )
+    with pytest.raises(ValueError, match="does not match owner/profile"):
+        asyncio.run(
+            store.load_indexed_memory_candidates(
+                principal_id="owner-a",
+                provider_id=provider_id,
+                model_id="different-embedding-model",
+                dimensions=2,
+                limit=2,
+                cursor=first.next_cursor,
+            )
+        )
 
 
 def test_managed_embedding_profile_namespace_is_endpoint_scoped():

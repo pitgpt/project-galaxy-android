@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal, Protocol, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -154,6 +155,57 @@ class MemorySnippet(BaseModel):
         if len(targets) != len(set(targets)):
             raise ValueError("memory links must not repeat a target")
         return self
+
+
+@dataclass(frozen=True, repr=False)
+class MemoryVectorCursor:
+    """Opaque keyset position scoped to one owner and embedding profile.
+
+    resource_key and scope_key are HMAC-derived indexes. The cursor is an
+    internal storage token and must never be logged or sent to a provider/client.
+    """
+
+    updated_at_epoch_millis: int
+    resource_key: str
+    scope_key: str
+
+    def __post_init__(self) -> None:
+        if type(self.updated_at_epoch_millis) is not int or self.updated_at_epoch_millis < 0:
+            raise ValueError("memory vector cursor timestamp is invalid")
+        for value in (self.resource_key, self.scope_key):
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)
+            ):
+                raise ValueError("memory vector cursor key is invalid")
+
+
+@dataclass(frozen=True, repr=False)
+class IndexedMemoryCandidatePage(
+    Sequence[tuple[MemorySnippet, tuple[float, ...]]]
+):
+    """One bounded page; repr intentionally hides decrypted memories and vectors."""
+
+    entries: tuple[tuple[MemorySnippet, tuple[float, ...]], ...]
+    next_cursor: MemoryVectorCursor | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.entries, tuple):
+            raise TypeError("indexed memory page entries must be immutable")
+        if self.next_cursor is not None and not isinstance(
+            self.next_cursor, MemoryVectorCursor
+        ):
+            raise TypeError("indexed memory page cursor is invalid")
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def __getitem__(self, index):
+        return self.entries[index]
+
+    def __iter__(self):
+        return iter(self.entries)
 
 
 class MemoryAssociation(BaseModel):

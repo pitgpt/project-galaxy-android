@@ -10,7 +10,11 @@ from .embeddings import (
     EmbeddingAdapterContractError,
     validate_embedding_vectors,
 )
-from .memory import MemorySnippet
+from .memory import (
+    IndexedMemoryCandidatePage,
+    MemorySnippet,
+    MemoryVectorCursor,
+)
 
 
 class RecentMemoryReader(Protocol):
@@ -54,8 +58,9 @@ class PersistentMemoryVectorStore(Protocol):
         model_id: str,
         dimensions: int,
         limit: int,
-    ) -> Sequence[tuple[MemorySnippet, Sequence[float]]]:
-        """Load one bounded page of already-indexed records for this owner/profile."""
+        cursor: MemoryVectorCursor | None = None,
+    ) -> IndexedMemoryCandidatePage:
+        """Load the next bounded page for this owner and exact embedding profile."""
         ...
 
 
@@ -92,17 +97,21 @@ class SemanticMemorySearch:
         *,
         candidate_limit: int = 31,
         historical_candidate_limit: int = 128,
+        historical_page_limit: int = 3,
     ) -> None:
         if not 1 <= candidate_limit <= 31:
             raise ValueError("semantic candidate limit must be between 1 and 31")
         if not 1 <= historical_candidate_limit <= 128:
             raise ValueError(
-                "historical semantic candidate limit must be between 1 and 128"
+                "historical semantic page size must be between 1 and 128"
             )
+        if not 1 <= historical_page_limit <= 3:
+            raise ValueError("historical semantic page count must be between 1 and 3")
         self._reader = reader
         self._adapter = adapter
         self._candidate_limit = candidate_limit
         self._historical_candidate_limit = historical_candidate_limit
+        self._historical_page_limit = historical_page_limit
 
     async def search(
         self,
@@ -215,46 +224,82 @@ class SemanticMemorySearch:
                             vectors_by_id[memory.memory_id] = vector
 
             if callable(load_indexed_candidates):
-                indexed = await load_indexed_candidates(
-                    principal_id=principal_id,
-                    provider_id=self._adapter.provider_id,
-                    model_id=self._adapter.model_id,
-                    dimensions=len(query_vector),
-                    limit=self._historical_candidate_limit,
-                )
-                if isinstance(indexed, (str, bytes)) or not isinstance(indexed, Sequence):
-                    raise EmbeddingAdapterContractError(
-                        "Persistent memory index returned an invalid candidate page"
+                cursor: MemoryVectorCursor | None = None
+                seen_historical_ids: set[str] = set()
+                for _ in range(self._historical_page_limit):
+                    page = await load_indexed_candidates(
+                        principal_id=principal_id,
+                        provider_id=self._adapter.provider_id,
+                        model_id=self._adapter.model_id,
+                        dimensions=len(query_vector),
+                        limit=self._historical_candidate_limit,
+                        cursor=cursor,
                     )
-                for entry in tuple(indexed)[: self._historical_candidate_limit]:
-                    try:
-                        raw_memory, raw_vector = entry
-                    except (TypeError, ValueError):
+                    if not isinstance(page, IndexedMemoryCandidatePage):
                         raise EmbeddingAdapterContractError(
-                            "Persistent memory index returned an invalid candidate"
-                        ) from None
-                    memory = MemorySnippet.model_validate(raw_memory)
-                    if (
-                        memory.status == "superseded"
-                        or (
-                            memory.valid_from_epoch_millis is not None
-                            and memory.valid_from_epoch_millis > now_epoch_millis
+                            "Persistent memory index returned an invalid candidate page"
+                        )
+                    if len(page) > self._historical_candidate_limit:
+                        raise EmbeddingAdapterContractError(
+                            "Persistent memory index exceeded its page bound"
+                        )
+                    for entry in page:
+                        try:
+                            raw_memory, raw_vector = entry
+                        except (TypeError, ValueError):
+                            raise EmbeddingAdapterContractError(
+                                "Persistent memory index returned an invalid candidate"
+                            ) from None
+                        memory = MemorySnippet.model_validate(raw_memory)
+                        if memory.memory_id in seen_historical_ids:
+                            raise EmbeddingAdapterContractError(
+                                "Persistent memory index repeated a candidate across pages"
+                            )
+                        seen_historical_ids.add(memory.memory_id)
+                        if (
+                            memory.status == "superseded"
+                            or (
+                                memory.valid_from_epoch_millis is not None
+                                and memory.valid_from_epoch_millis > now_epoch_millis
+                            )
+                        ):
+                            continue
+                        normalized = validate_embedding_vectors(
+                            (raw_vector,),
+                            expected_count=1,
+                        )[0]
+                        if len(normalized) != len(query_vector):
+                            raise EmbeddingAdapterContractError(
+                                "Persistent memory index returned an incompatible vector dimension"
+                            )
+                        # The store decrypts and validates the current source record
+                        # against its HMAC digest. Prefer that current snapshot if a
+                        # correction raced with the recent-window read.
+                        memories_by_id[memory.memory_id] = memory
+                        vectors_by_id[memory.memory_id] = normalized
+
+                    next_cursor = page.next_cursor
+                    if next_cursor is None:
+                        break
+                    if not isinstance(next_cursor, MemoryVectorCursor):
+                        raise EmbeddingAdapterContractError(
+                            "Persistent memory index returned an invalid keyset cursor"
+                        )
+                    if cursor is not None and (
+                        next_cursor.scope_key != cursor.scope_key
+                        or not (
+                            next_cursor.updated_at_epoch_millis < cursor.updated_at_epoch_millis
+                            or (
+                                next_cursor.updated_at_epoch_millis
+                                == cursor.updated_at_epoch_millis
+                                and next_cursor.resource_key > cursor.resource_key
+                            )
                         )
                     ):
-                        continue
-                    normalized = validate_embedding_vectors(
-                        (raw_vector,),
-                        expected_count=1,
-                    )[0]
-                    if len(normalized) != len(query_vector):
                         raise EmbeddingAdapterContractError(
-                            "Persistent memory index returned an incompatible vector dimension"
+                            "Persistent memory index cursor did not advance"
                         )
-                    # The store decrypts and validates the current source record
-                    # against its HMAC digest. Prefer that current snapshot if a
-                    # correction raced with the recent-window read.
-                    memories_by_id[memory.memory_id] = memory
-                    vectors_by_id[memory.memory_id] = normalized
+                    cursor = next_cursor
         else:
             generated = validate_embedding_vectors(
                 await self._adapter.embed(
