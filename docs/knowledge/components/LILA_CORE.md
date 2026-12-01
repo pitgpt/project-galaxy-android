@@ -1,5 +1,20 @@
 # Component: Lila Core
 
+## Latest memory retrieval slice — 2026-12-01 10:47 MSK
+
+PR #145 commit [`ff9d298`](https://github.com/pitgpt/project-galaxy-android/commit/ff9d29830eaadd137f02ab67e65aca9559fc1416) adds deterministic metadata-aware retrieval on top of the existing encrypted owner-scoped store:
+
+- The primary lexical index remains an owner-bound HMAC token table. Query candidates are rechecked against authenticated plaintext after decryption; raw query terms and memory content are not written to the index.
+- Ranking combines lexical relevance (0.85) with a bounded metadata score (0.15): status, confidence and importance. Lexical relevance therefore remains dominant; metadata only reranks relevant candidates.
+- A record whose `valid_from_epoch_millis` is in the future is excluded from current context. An expired record remains searchable as history, but receives a 0.60 validity multiplier.
+- Empty-query retrieval stays bounded to the newest result window; metadata reranks only that bounded set. The existing candidate/decryption caps and owner scoping remain intact.
+- Three regression tests cover status/confidence/importance ordering, lexical relevance dominance, and future/expired validity.
+- Exact-head Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) passed (**333 passed, 2 skipped**). Exact-head Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) is still **PENDING** at this snapshot.
+
+**FTS5 decision:** FTS5 is not currently used. The existing HMAC index already provides bounded lexical retrieval without plaintext term storage. A plaintext FTS5 index would weaken the current encrypted-at-rest boundary; any future FTS5 evaluation must index opaque HMAC tokens and pass a separate privacy/performance review.
+
+PR #145 remains OPEN / Draft and is not integrated into main.
+
 ## Latest exact-head reliability update — 2026-12-01 08:03 MSK
 
 PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` separates model-turn quota from status-reconciliation quota:

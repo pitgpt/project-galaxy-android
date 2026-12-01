@@ -1,6 +1,15 @@
 # Features Status
 
-**Срез:** 2026-12-01 08:03 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+**Срез:** 2026-12-01 10:47 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
+
+## Latest Core memory retrieval slice — 2026-12-01 10:47 MSK
+
+- PR #145 HEAD `ff9d29830eaadd137f02ab67e65aca9559fc1416`, OPEN / Draft, **32/0** over current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) PASS: **333 passed, 2 skipped**, one existing upstream Starlette/AnyIO deprecation warning.
+- Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) is PENDING at this snapshot: backend-test and Windows PowerShell self-tests passed; unit, instrumentation and two live E2E jobs are running.
+- The encrypted memory store now reranks lexical candidates using metadata: lexical score 0.85, metadata score 0.15; status, confidence and importance are considered. Future-valid records are withheld; expired records remain searchable with a penalty. Three regression tests cover metadata ordering, lexical dominance and temporal validity.
+- Retrieval continues to use the existing owner-bound HMAC token index, not plaintext FTS5. No schema migration was needed; complete typed metadata remains in authenticated ciphertext. The privacy/performance decision is recorded in `docs/architecture/LILA_CORE_ARCHITECTURE.md` on #145.
+- No merge, base retarget, main change or physical-device/Windows verification is claimed.
 
 ## Latest exact-head refresh — 2026-12-01 08:03 MSK
 
@@ -33,7 +42,7 @@ PR #130 — каноническая Android chat/provider ветка актив
 | FastAPI / Realtime credentials | Реализованы JWT validation, ephemeral token issuance, quota/session boundaries | Core API развивается рядом, оставаясь отдельной областью | Deployment, production identity provider, HTTPS, observability |
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
 | Lila Core contracts | Отсутствуют в main baseline | Foundation #116; parallel chat #127; canonical Android chat/provider stack #130 | Полный authenticated turn flow и target-device acceptance |
-| Context / history / memory | В main только локальные Room memory records и чат | Core context/memory/history slices #118–#126 | Cross-owner isolation, persistence, retention/export/delete |
+| Context / history / memory | В main только локальные Room memory records и чат | Owner-scoped encrypted history; typed memory metadata and metadata-aware retrieval in Draft #145 HEAD `ff9d298...` | Cross-owner isolation, retention/export/delete, semantic retrieval and consolidation |
 | Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
 | Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917`; Backend CI #46573431893 PASS, Android CI #46573431636 PASS 7/7 | Physical Android acceptance; same identity revision already exercised across Ollama, llama.cpp, explicit fallback, remote history and encrypted Room in API 33 E2E |
 | ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...` and #145 HEAD `74c939c...`; Android CI #46320982330 PASS 7/7 and #46573431636 PASS 7/7 | CPU lifecycle and same-conversation encrypted history pass; SDXL GPU on RTX 5060 Ti and physical Android remain open |

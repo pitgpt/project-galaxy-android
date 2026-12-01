@@ -1,5 +1,15 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 10:47 MSK — metadata-aware encrypted memory retrieval
+
+- Rechecked the latest completed Galaxy Dev Audit #14 (08:24 MSK); Audit #15 was still in progress at 10:31 MSK. Rechecked PR #129/#130/#132/#145/#146 refs and exact-head CI for the active product chain.
+- Extended existing Draft PR #145 on branch `feature/lila-core-identity-snapshot` with commit `ff9d29830eaadd137f02ab67e65aca9559fc1416`; live compare is 32 ahead / 0 behind current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Added deterministic metadata-aware memory reranking to the encrypted owner-scoped SQLite store. Lexical relevance remains 85% of the score; status/confidence/importance supply the remaining 15%. Future-valid records are excluded from current context; expired records remain searchable with a lower score.
+- Added three regression tests for metadata ordering, lexical dominance and temporal validity. Existing HMAC token indexing, owner isolation, ciphertext storage and bounded candidate/decryption limits are retained; no database schema migration was needed.
+- Updated the architecture explanation in #145 and the component/status/source/changelog records in this Knowledge Base branch. FTS5 is explicitly not introduced: plaintext FTS would expose search terms outside the ciphertext; any future FTS5 path must use opaque HMAC tokens and pass privacy/performance review.
+- Exact-head Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) passed: 333 passed, 2 skipped, 1 upstream deprecation warning. Exact-head Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) was still pending at the snapshot (2/6 jobs completed successfully, 4 running).
+- PRs remain OPEN / Draft. No merge, main change, base retarget, force-push, deployment, release, secret/permission change, user-data operation or device verification occurred.
+
 ## 2026-12-01 08:03 MSK — P0-B retry reconciliation exact-head refresh
 
 - Rechecked the latest available Galaxy Dev Audit (#13, 06:44 MSK), active PR metadata, live branch ancestry, and exact-head GitHub Actions for the current product chain. No newer Audit #14 report was found in the current run context.

@@ -1,10 +1,20 @@
 # Project State
 
-**Дата снимка:** 2026-12-01 08:03 MSK  
+**Дата снимка:** 2026-12-01 10:47 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 08:03 MSK; границы аудита и текущие блокеры приведены ниже.
+**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 10:47 MSK; границы аудита и текущие блокеры приведены ниже.
+
+## Live reconciliation — 2026-12-01 10:47 MSK
+
+- Последний завершённый Galaxy Dev Audit — #14, завершён в 08:24 MSK: 129 OPEN/Draft PR, 129/129 commit-scoped workflow conclusions PASS на момент аудита; 26 stale PR base_sha metadata; main branch protection и required checks отключены. Следующий Audit #15 на момент этой сверки находится в `in_progress` (started 10:31 MSK); завершённого отчёта #15 пока нет.
+- `main` остаётся `fa790c1cfb30111463d469b00d056f107b448db2`. Ни один PR не слит/не закрыт.
+- Актуальная активная цепочка: #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `ff9d29830eaadd137f02ab67e65aca9559fc1416`. Live compare #145→#132: **32 ahead / 0 behind**; merge base equals current #132 HEAD. PR metadata still reports stale base_sha `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare is authoritative.
+- PR #145 остаётся OPEN / Draft. Exact-head Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) — **PASS, 333 passed / 2 skipped / 1 upstream deprecation warning**. Exact-head Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) — **PENDING**: 2 из 6 jobs завершены PASS (backend-test, Windows PowerShell 5.1/7 self-tests); unit tests, instrumentation, Ollama/llama.cpp/ComfyUI Android E2E и ComfyUI CPU lifecycle ещё выполняются.
+- Новый Core memory slice в commit `ff9d29830eaadd137f02ab67e65aca9559fc1416`: metadata-aware reranking поверх существующего owner-bound HMAC token index; тип/статус/confidence/importance/provenance/validity остаются в AES-GCM ciphertext; лексическая релевантность имеет вес 0.85, metadata — 0.15; будущий valid_from исключается из текущего контекста, истёкшие записи остаются доступными для истории с пониженным весом. Добавлены три регрессионных теста.
+- Индекс остаётся HMAC-based, не FTS5. Plaintext FTS5 не вводился, чтобы не выносить поисковые слова за пределы шифротекста; вариант FTS5 по непрозрачным HMAC-токенам требует отдельного privacy/performance review.
+- P0-A hardware acceptance, live LM Studio/cloud provider на Windows и SDXL GPU acceptance остаются внешними target-environment gates; они не блокируют независимую разработку Core. PR #145 не интегрирован в main.
 
 ## Резюме
 

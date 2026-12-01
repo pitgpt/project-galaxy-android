@@ -8,12 +8,14 @@
 | #129 provider registry | `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` | 58/0 over #128 | Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS (1/1) |
 | #130 Android provider/settings + SQLCipher | `8867113c754c9b02187e56339608a66206ac832c` | 80/0 over #129 | Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483) PASS (5/5) |
 | #132 ComfyUI integration | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | 164/0 over #130 | Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) PASS (7/7) |
-| #145 identity + reliability | `74c939c72a5f4aa731c066724058dd83bef50917` | 29/0 over #132 | Backend [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) PASS (1/1); Android [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) PASS (7/7) |
-| #146 Knowledge Base | `5de4453390883b040177b7d7eba1d7be2adda071` | 48/0 over main | Android [#46551109279](https://github.com/pitgpt/project-galaxy-android/actions/runs/46551109279) PASS (3/3) |
+| #145 identity + memory retrieval | `ff9d29830eaadd137f02ab67e65aca9559fc1416` | 32/0 over #132 | Backend [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) PASS (333 passed, 2 skipped); Android [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) PENDING |
+| #146 Knowledge Base (pre-refresh HEAD) | `41520c140ac27c699c0830a06f1782d14aec2f27` | 49/0 over main | Android [#46580663154](https://github.com/pitgpt/project-galaxy-android/actions/runs/46580663154) PASS (3/3) |
 
 All comparisons use live branch refs. Several PR metadata `base_sha` fields are stale; the compare results above confirm the active ancestry is not behind. Android CI #46573431636 ran 29m52s; its live Android/Core E2E job ran 27m55s. No workflow remains pending/in progress on #145 HEAD.
 
 The #145 reliability slice separates the authenticated owner-scoped turn-status rate limiter from the model-turn limiter (Redis namespace `galaxy:lila:turn-status`) and adds regression coverage for recovery after a 429. See [commit 74c939c](https://github.com/pitgpt/project-galaxy-android/commit/74c939c72a5f4aa731c066724058dd83bef50917), [Backend CI](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893), and [Android CI](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636).
+
+The current #145 memory-retrieval slice is commit [`ff9d298`](https://github.com/pitgpt/project-galaxy-android/commit/ff9d29830eaadd137f02ab67e65aca9559fc1416). It adds metadata-aware ranking over the existing encrypted HMAC token index and three regression tests. Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) passed; Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) is pending.
 
 
 Назначение реестра — показывать, откуда взяты архитектурные и статусные утверждения. Сводные документы Knowledge Base не заменяют исходные документы, код или проверочные логи.
