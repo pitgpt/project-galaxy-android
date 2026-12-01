@@ -1099,8 +1099,8 @@ def test_lila_memory_detail_returns_typed_record_and_storage_timestamps_only_to_
             headers=owner_a,
             json={
                 "content": "The user prefers local-first model execution",
-                "memory_type": "preference",
-                "status": "confirmed",
+                "memory_type": "semantic",
+                "status": "preference",
                 "confidence": 0.94,
                 "importance": 0.88,
                 "valid_from_epoch_millis": 1_795_000_000_000,
@@ -1127,8 +1127,8 @@ def test_lila_memory_detail_returns_typed_record_and_storage_timestamps_only_to_
     body = detail.json()
     memory = body["memory"]
     assert memory["memory_id"] == "typed-memory"
-    assert memory["memory_type"] == "preference"
-    assert memory["status"] == "confirmed"
+    assert memory["memory_type"] == "semantic"
+    assert memory["status"] == "preference"
     assert memory["confidence"] == 0.94
     assert memory["importance"] == 0.88
     assert memory["provenance"]["source"] == "user_statement"
