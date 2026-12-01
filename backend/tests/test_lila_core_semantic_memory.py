@@ -162,7 +162,11 @@ def test_embedding_adapter_rejects_duplicate_indices_and_malformed_vectors():
         )
 
     async def malformed_handler(request):
-        return httpx.Response(200, json={"embeddings": [[1.0, float("nan")]]})
+        return httpx.Response(
+            200,
+            content=b'{"embeddings":[[1.0,NaN]]}',
+            headers={"Content-Type": "application/json"},
+        )
 
     async def scenario(handler, adapter_type=OpenAICompatibleEmbeddingAdapter, config=None):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
