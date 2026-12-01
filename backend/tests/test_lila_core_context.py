@@ -1,4 +1,5 @@
 import pytest
+import time
 from pydantic import ValidationError
 
 from galaxy_backend.lila_core.context import ContextAssembler
@@ -263,6 +264,7 @@ async def test_context_expands_owner_scoped_associations_and_excludes_superseded
             MemoryLink(target_memory_id="old", relation="supersedes"),
             MemoryLink(target_memory_id="contradiction", relation="contradicts"),
             MemoryLink(target_memory_id="missing", relation="supports"),
+            MemoryLink(target_memory_id="future", relation="related_to"),
             MemoryLink(target_memory_id="already-direct", relation="derived_from"),
         ),
     )
@@ -290,6 +292,13 @@ async def test_context_expands_owner_scoped_associations_and_excludes_superseded
                     status="confirmed",
                 )
             ),
+            "future": stored_memory(
+                MemorySnippet(
+                    memory_id="future",
+                    content="Not yet valid context",
+                    valid_from_epoch_millis=time.time_ns() // 1_000_000 + 60_000,
+                )
+            ),
         },
     )
     result = await ContextAssembler(
@@ -315,6 +324,7 @@ async def test_context_expands_owner_scoped_associations_and_excludes_superseded
         {"principal_id": "authenticated-owner", "memory_id": "related"},
         {"principal_id": "authenticated-owner", "memory_id": "contradiction"},
         {"principal_id": "authenticated-owner", "memory_id": "missing"},
+        {"principal_id": "authenticated-owner", "memory_id": "future"},
     ]
 
 

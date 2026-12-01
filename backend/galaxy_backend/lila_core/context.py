@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -113,6 +114,7 @@ class ContextAssembler:
             direct_ids = {memory.memory_id for memory in memories}
             seen_targets: set[str] = set()
             collected: list[MemoryAssociation] = []
+            now_epoch_millis = time.time_ns() // 1_000_000
             for source in memories:
                 if source.status == "superseded":
                     continue
@@ -137,6 +139,11 @@ class ContextAssembler:
                     record = StoredMemoryRecord.model_validate(stored)
                     target = MemorySnippet.model_validate(record.memory)
                     if target.status == "superseded":
+                        continue
+                    if (
+                        target.valid_from_epoch_millis is not None
+                        and target.valid_from_epoch_millis > now_epoch_millis
+                    ):
                         continue
                     collected.append(
                         MemoryAssociation(
