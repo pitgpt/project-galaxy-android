@@ -4,7 +4,7 @@
 
 ## Текущий выбор Android chat integration — 2026-12-01
 
-PR #130 — каноническая Android chat/provider ветка активной цепочки #129→#130→#132→#145. PR #127 остаётся параллельной OPEN/Draft веткой и не должен автоматически сливаться или стековаться в #130: live compare показывает 116 ahead / 2 behind, а общие исходники/тесты в #130 содержат более позднюю provider/storage и pending-turn reconciliation реализацию. Сравнение зафиксировано в issue #144 comment [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835). Это выбор ветки для дальнейшей интеграции, а не merge/close PR.
+PR #130 — каноническая Android chat/provider ветка активной цепочки #129→#130→#132→#145. PR #127 остаётся параллельной OPEN/Draft веткой и не должен автоматически сливаться или стековаться в #130: live compare показывает 116 ahead / 2 behind, а общие исходники/тесты в #130 содержат более позднюю provider/storage и pending-turn reconciliation реализацию. Два #127-only commits отдельно проверены: CI branch-filter change и merge commit; обе архитектурные заметки byte-identical на #130, уникального Kotlin/backend product code в net delta нет. Результат зафиксирован в issue #144 comments [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835) и [#7297149159](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297149159). Это выбор ветки для дальнейшей интеграции, а не merge/close PR.
 
 ## Как читать таблицу
 

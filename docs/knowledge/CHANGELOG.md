@@ -4,10 +4,10 @@
 
 - Rechecked the latest Galaxy Dev Audit, live PR heads, active branch ancestry and exact-head workflow runs.
 - Selected PR #130 as the canonical Android chat/provider integration branch for the active #129→#130→#132→#145 chain. PR #127 remains a parallel OPEN/Draft branch; its overlapping chat/history paths and tests were compared with #130. No merge, close, rebase or base retarget was performed.
-- Recorded the live divergence (#127→#130: 116 ahead / 2 behind), the inspected shared source/test surface and the two #127-only commits requiring separate review in issue #144.
+- Recorded the live divergence (#127→#130: 116 ahead / 2 behind), inspected the shared source/test surface, then reviewed both #127-only commits: CI branch-filter change plus merge commit; no unique Kotlin/backend product code remains in the net delta.
 - Refreshed current exact-head CI evidence and preserved the target-environment gates: physical Android/Keystore/backup, live Windows LM Studio/cloud provider, and RTX 5060 Ti SDXL inference.
 - Corrected the current #132 job count from 6 to 7 completed successful jobs based on the live job listing for run #46320982330.
-- No product code or main branch changed. This is a state/branch-selection update on the existing Knowledge Base Draft branch.
+- No product code or main branch changed. This is a state/branch-selection update on the existing Knowledge Base Draft branch. The current docs-only HEAD `356e26e5693cd37a8f001a8bd8d03c7f51053a38` has no exact-head workflow run; the preceding HEAD `548ca181...` passed Android CI #46333072223 3/3.
 
 
 ## 2026-11-28 — Initial Knowledge Base
