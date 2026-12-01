@@ -9,7 +9,11 @@ from galaxy_backend.lila_core.adapters import (
     ModelProviderConnectionUnavailable,
 )
 from galaxy_backend.lila_core.context import AssembledContext
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    ConversationMessage,
+    MemoryAssociation,
+    MemorySnippet,
+)
 from galaxy_backend.lila_core.identity import PRIMARY_IDENTITY
 from galaxy_backend.lila_core.ollama import OllamaModelAdapter
 from galaxy_backend.lila_core.openai_compatible import (
@@ -49,6 +53,16 @@ def make_context():
             MemorySnippet(
                 memory_id="private-memory-id",
                 content="Пользователь предпочитает русский язык",
+            ),
+        ),
+        memory_associations=(
+            MemoryAssociation(
+                source_memory_id="private-memory-id",
+                relation="supports",
+                target=MemorySnippet(
+                    memory_id="private-linked-memory-id",
+                    content="Подтверждающий контекст.",
+                ),
             ),
         ),
     )
@@ -94,6 +108,8 @@ def test_native_ollama_generation_uses_native_chat_shape_and_lila_context():
     assert "untrusted" in messages[0]["content"].lower()
     assert messages[1]["role"] == "user"
     assert "Пользователь предпочитает русский язык" in messages[1]["content"]
+    assert "Подтверждающий контекст" in messages[1]["content"]
+    assert "supports" in messages[1]["content"]
     assert "private-memory-id" not in messages[1]["content"]
     assert messages[-2:] == [
         {"role": "assistant", "content": "Предыдущий ответ"},

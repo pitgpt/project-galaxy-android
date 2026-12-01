@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contracts import CoreTurnRequest
@@ -9,8 +11,10 @@ from .identity import CanonicalIdentityRepository, IdentityRepository, IdentityS
 from .memory import (
     ConversationHistoryReader,
     ConversationMessage,
+    MemoryAssociation,
     MemoryReader,
     MemorySnippet,
+    StoredMemoryRecord,
 )
 
 
@@ -23,6 +27,7 @@ class AssembledContext(BaseModel):
     identity: IdentitySnapshot
     messages: tuple[ConversationMessage, ...]
     relevant_memories: tuple[MemorySnippet, ...] = ()
+    memory_associations: tuple[MemoryAssociation, ...] = ()
 
 
 class ContextAssembler:
@@ -36,17 +41,21 @@ class ContextAssembler:
         *,
         history_limit: int = 20,
         memory_limit: int = 8,
+        memory_association_limit: int = 8,
     ) -> None:
         if not 0 <= history_limit <= 100:
             raise ValueError("history_limit must be between 0 and 100")
         if not 0 <= memory_limit <= 20:
             raise ValueError("memory_limit must be between 0 and 20")
+        if not 0 <= memory_association_limit <= 16:
+            raise ValueError("memory_association_limit must be between 0 and 16")
 
         self._history_reader = history_reader
         self._memory_reader = memory_reader
         self._identity_repository = identity_repository
         self._history_limit = history_limit
         self._memory_limit = memory_limit
+        self._memory_association_limit = memory_association_limit
 
     async def assemble(
         self,
@@ -98,6 +107,48 @@ class ContextAssembler:
             )
             memories = validated_memories[: self._memory_limit]
 
+        associations: tuple[MemoryAssociation, ...] = ()
+        get_memory = getattr(self._memory_reader, "get_memory", None)
+        if memories and self._memory_association_limit and callable(get_memory):
+            direct_ids = {memory.memory_id for memory in memories}
+            seen_targets: set[str] = set()
+            collected: list[MemoryAssociation] = []
+            for source in memories:
+                if source.status == "superseded":
+                    continue
+                for link in source.links:
+                    if len(collected) >= self._memory_association_limit:
+                        break
+                    # A correction points to its superseded predecessor. Keep
+                    # that record in history, but do not reintroduce it as active
+                    # context for the corrected fact.
+                    if link.relation == "supersedes":
+                        continue
+                    target_id = link.target_memory_id
+                    if target_id in direct_ids or target_id in seen_targets:
+                        continue
+                    seen_targets.add(target_id)
+                    stored = await get_memory(
+                        principal_id=principal_id,
+                        memory_id=target_id,
+                    )
+                    if stored is None:
+                        continue
+                    record = StoredMemoryRecord.model_validate(stored)
+                    target = MemorySnippet.model_validate(record.memory)
+                    if target.status == "superseded":
+                        continue
+                    collected.append(
+                        MemoryAssociation(
+                            source_memory_id=source.memory_id,
+                            relation=link.relation,
+                            target=target,
+                        )
+                    )
+                if len(collected) >= self._memory_association_limit:
+                    break
+            associations = tuple(collected)
+
         current_message = ConversationMessage(
             role="user",
             content=request.message,
@@ -107,4 +158,47 @@ class ContextAssembler:
             identity=identity,
             messages=history + (current_message,),
             relevant_memories=memories,
+            memory_associations=associations,
         )
+
+
+
+def render_memory_context(context: AssembledContext) -> str:
+    """Serialize retrieved memories and one-hop edges without exposing internal IDs."""
+
+    def memory_payload(memory: MemorySnippet) -> dict[str, object]:
+        return {
+            "content": memory.content,
+            "memory_type": memory.memory_type,
+            "status": memory.status,
+            "confidence": memory.confidence,
+            "importance": memory.importance,
+            "provenance_source": memory.provenance.source,
+            "recorded_at_epoch_millis": memory.provenance.recorded_at_epoch_millis,
+            "valid_from_epoch_millis": memory.valid_from_epoch_millis,
+            "valid_until_epoch_millis": memory.valid_until_epoch_millis,
+        }
+
+    source_indexes = {
+        memory.memory_id: index
+        for index, memory in enumerate(context.relevant_memories)
+    }
+    associations = []
+    for association in context.memory_associations:
+        source_index = source_indexes.get(association.source_memory_id)
+        if source_index is None:
+            continue
+        associations.append(
+            {
+                "source_index": source_index,
+                "relation": association.relation,
+                "target": memory_payload(association.target),
+            }
+        )
+    payload = {
+        "memories": [
+            memory_payload(memory) for memory in context.relevant_memories
+        ],
+        "associations": associations,
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

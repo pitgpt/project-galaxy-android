@@ -156,6 +156,23 @@ class MemorySnippet(BaseModel):
         return self
 
 
+class MemoryAssociation(BaseModel):
+    """One bounded, owner-scoped edge from a retrieved memory to another record."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source_memory_id: str = Field(min_length=1, max_length=128)
+    relation: Literal[
+        "related_to",
+        "derived_from",
+        "supports",
+        "contradicts",
+        "caused_by",
+        "resulted_in",
+    ]
+    target: MemorySnippet
+
+
 class StoredMemoryRecord(BaseModel):
     """One owner-scoped memory record with durable storage timestamps."""
 

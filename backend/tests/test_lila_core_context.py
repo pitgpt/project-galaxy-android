@@ -3,7 +3,12 @@ from pydantic import ValidationError
 
 from galaxy_backend.lila_core.context import ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnRequest
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    ConversationMessage,
+    MemoryLink,
+    MemorySnippet,
+    StoredMemoryRecord,
+)
 from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 
 
@@ -27,9 +32,11 @@ class FakeHistoryReader:
 
 
 class FakeMemoryReader:
-    def __init__(self, memories=()):
+    def __init__(self, memories=(), records=None):
         self.memories = list(memories)
+        self.records = dict(records or {})
         self.calls = []
+        self.get_calls = []
 
     async def search_relevant_memories(self, *, principal_id, query, limit):
         self.calls.append(
@@ -40,6 +47,12 @@ class FakeMemoryReader:
             }
         )
         return self.memories
+
+    async def get_memory(self, *, principal_id, memory_id):
+        self.get_calls.append(
+            {"principal_id": principal_id, "memory_id": memory_id}
+        )
+        return self.records.get(memory_id)
 
 
 @pytest.mark.asyncio
@@ -229,3 +242,125 @@ async def test_identity_failure_aborts_before_owner_history_or_memory_reads():
 
     assert history.calls == []
     assert memories.calls == []
+
+
+
+def stored_memory(memory):
+    return StoredMemoryRecord(
+        memory=memory,
+        created_at_epoch_millis=1,
+        updated_at_epoch_millis=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_context_expands_owner_scoped_associations_and_excludes_superseded_history():
+    source = MemorySnippet(
+        memory_id="source",
+        content="Current project decision",
+        links=(
+            MemoryLink(target_memory_id="related", relation="related_to"),
+            MemoryLink(target_memory_id="old", relation="supersedes"),
+            MemoryLink(target_memory_id="contradiction", relation="contradicts"),
+            MemoryLink(target_memory_id="missing", relation="supports"),
+            MemoryLink(target_memory_id="already-direct", relation="derived_from"),
+        ),
+    )
+    already_direct = MemorySnippet(
+        memory_id="already-direct",
+        content="Already retrieved directly",
+    )
+    reader = FakeMemoryReader(
+        [source, already_direct],
+        records={
+            "related": stored_memory(
+                MemorySnippet(memory_id="related", content="Related project context")
+            ),
+            "old": stored_memory(
+                MemorySnippet(
+                    memory_id="old",
+                    content="Superseded project decision",
+                    status="superseded",
+                )
+            ),
+            "contradiction": stored_memory(
+                MemorySnippet(
+                    memory_id="contradiction",
+                    content="A conflicting observation",
+                    status="confirmed",
+                )
+            ),
+        },
+    )
+    result = await ContextAssembler(
+        FakeHistoryReader(),
+        reader,
+        CanonicalIdentityRepository(),
+        history_limit=0,
+        memory_limit=2,
+    ).assemble(
+        CoreTurnRequest(conversation_id="conv-1", message="What was decided?"),
+        principal_id="authenticated-owner",
+    )
+
+    assert [
+        (item.source_memory_id, item.relation, item.target.memory_id)
+        for item in result.memory_associations
+    ] == [
+        ("source", "related_to", "related"),
+        ("source", "contradicts", "contradiction"),
+    ]
+    assert reader.get_calls == [
+        {"principal_id": "authenticated-owner", "memory_id": "related"},
+        {"principal_id": "authenticated-owner", "memory_id": "old"},
+        {"principal_id": "authenticated-owner", "memory_id": "contradiction"},
+        {"principal_id": "authenticated-owner", "memory_id": "missing"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_context_association_expansion_is_one_hop_and_strictly_bounded():
+    links = tuple(
+        MemoryLink(target_memory_id=f"target-{index}", relation="related_to")
+        for index in range(12)
+    )
+    source = MemorySnippet(
+        memory_id="source",
+        content="Anchor",
+        links=links,
+    )
+    records = {
+        f"target-{index}": stored_memory(
+            MemorySnippet(
+                memory_id=f"target-{index}",
+                content=f"Related fact {index}",
+                links=(
+                    MemoryLink(
+                        target_memory_id="nested-target",
+                        relation="related_to",
+                    ),
+                ),
+            )
+        )
+        for index in range(12)
+    }
+    reader = FakeMemoryReader([source], records=records)
+    result = await ContextAssembler(
+        FakeHistoryReader(),
+        reader,
+        CanonicalIdentityRepository(),
+        history_limit=0,
+        memory_limit=1,
+        memory_association_limit=3,
+    ).assemble(
+        CoreTurnRequest(conversation_id="conv-1", message="Anchor"),
+        principal_id="owner",
+    )
+
+    assert [item.target.memory_id for item in result.memory_associations] == [
+        "target-0",
+        "target-1",
+        "target-2",
+    ]
+    assert len(reader.get_calls) == 3
+    assert all(call["memory_id"] != "nested-target" for call in reader.get_calls)
