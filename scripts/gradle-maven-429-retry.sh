@@ -11,6 +11,31 @@ log_file="$(mktemp "${TMPDIR:-/tmp}/lila-gradle-maven-429.XXXXXX")"
 chmod 600 "$log_file"
 trap 'rm -f "$log_file"' EXIT
 
+is_robolectric_runtime_artifact_fetch_failure() {
+  local candidate_log="$1"
+
+  # Robolectric downloads android-all outside Gradle's dependency resolver.
+  # Retry only when every reported failing test has this exact network-fetch
+  # stack; a mixed run containing an application assertion must fail at once.
+  awk '
+    /^[[:alnum:]_.$]+[[:space:]]+>[[:space:]].*[[:space:]]FAILED$/ {
+      if (in_failure && (!saw_fetcher || !saw_io)) invalid=1
+      failures++
+      in_failure=1
+      saw_fetcher=0
+      saw_io=0
+      next
+    }
+    in_failure && /MavenArtifactFetcher\.java:[0-9]+/ { saw_fetcher=1 }
+    in_failure && /java\.io\.IOException.*HttpURLConnection\.java:[0-9]+/ { saw_io=1 }
+    END {
+      if (in_failure && (!saw_fetcher || !saw_io)) invalid=1
+      if (failures > 0 && invalid == 0) exit 0
+      exit 1
+    }
+  ' "$candidate_log"
+}
+
 for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
   : > "$log_file"
   set +e
@@ -22,20 +47,25 @@ for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
     exit 0
   fi
 
-  # Retry only the observed transient failure: Maven Central returned HTTP 429
-  # while Gradle was resolving an artifact. Do not retry test/build failures,
-  # other repositories, TLS errors, or ambiguous application failures.
-  if ! grep -Fq 'repo.maven.apache.org/maven2/' "$log_file" ||
-     ! grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
+  retry_reason=""
+  # Retry only observed transient artifact-fetch failures. Gradle dependency
+  # resolution reports Maven Central's HTTP 429 explicitly; Robolectric's
+  # runtime downloader reports the corresponding IOException in each test.
+  if grep -Fq 'repo.maven.apache.org/maven2/' "$log_file" &&
+     grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
+    retry_reason="Maven Central HTTP 429 detected during Gradle dependency resolution"
+  elif is_robolectric_runtime_artifact_fetch_failure "$log_file"; then
+    retry_reason="Robolectric runtime artifact download failed with HttpURLConnection IOException"
+  else
     exit "$command_status"
   fi
 
   if ((attempt == MAX_ATTEMPTS)); then
-    echo "Maven Central continued returning HTTP 429 after ${MAX_ATTEMPTS} Gradle attempts; stopping." >&2
+    echo "$retry_reason persisted after ${MAX_ATTEMPTS} Gradle attempts; stopping." >&2
     exit "$command_status"
   fi
 
   delay_seconds=$((10 * (1 << (attempt - 1))))
-  echo "Maven Central HTTP 429 detected during Gradle dependency resolution; retrying attempt $((attempt + 1))/$MAX_ATTEMPTS after ${delay_seconds}s." >&2
+  echo "$retry_reason; retrying attempt $((attempt + 1))/$MAX_ATTEMPTS after ${delay_seconds}s." >&2
   sleep "$delay_seconds"
 done
