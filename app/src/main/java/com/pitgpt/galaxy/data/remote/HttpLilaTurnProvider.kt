@@ -204,7 +204,9 @@ class HttpLilaTurnProvider(
                     }
                     val originalError = GalaxyApiException(status, message)
                     if (requestMayHaveReachedCore && !retrySafe &&
-                        (outcomeUnknown || status in 500..599)
+                        // A retry may be rate-limited even though an earlier attempt with
+                        // this key already committed. Reconcile before surfacing HTTP 429.
+                        (outcomeUnknown || status == 429 || status in 500..599)
                     ) {
                         connection.disconnect()
                         val reconciliation = reconcileTurnResultBlocking(
