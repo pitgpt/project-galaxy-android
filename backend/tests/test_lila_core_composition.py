@@ -1,6 +1,7 @@
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -33,8 +34,9 @@ class RaisingCoreService:
     def __init__(self, error):
         self.error = error
 
-    async def handle(self, request, *, principal_id):
+    async def handle(self, request, *, principal_id, idempotency_key):
         assert principal_id == "owner-1"
+        assert idempotency_key
         raise self.error
 
 
@@ -110,7 +112,10 @@ def make_app(settings, http_client, lila_core_service=None):
 def send_turn(client, message):
     return client.post(
         "/v1/lila/turns",
-        headers={"Authorization": "Bearer owner-token"},
+        headers={
+            "Authorization": "Bearer owner-token",
+            "Idempotency-Key": str(uuid4()),
+        },
         json={"conversation_id": "shared-chat", "message": message},
     )
 

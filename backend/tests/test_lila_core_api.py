@@ -10,7 +10,12 @@ from fastapi.testclient import TestClient
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.context import ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    ConversationMessage,
+    IdempotencyKeyConflict,
+    IdempotentTurnInProgress,
+    MemorySnippet,
+)
 from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
@@ -60,6 +65,8 @@ class RecordingHistoryReader:
         self.appended_turns = []
         self.model_identities = []
         self.identity_revisions = []
+        self.reservations = {}
+        self.completed = {}
 
     async def load_recent_messages(self, *, principal_id, conversation_id, limit):
         self.calls.append((principal_id, conversation_id, limit))
@@ -69,6 +76,52 @@ class RecordingHistoryReader:
                 content=f"history:{principal_id}",
             )
         ]
+
+    async def reserve_idempotent_turn(
+        self, *, principal_id, conversation_id, idempotency_key, user_message
+    ):
+        key = (principal_id, conversation_id, idempotency_key)
+        completed = self.completed.get(key)
+        if completed is not None:
+            if completed[0] != user_message:
+                raise IdempotencyKeyConflict("idempotency key conflict")
+            return completed[1]
+        existing = self.reservations.get(key)
+        if existing is not None:
+            if existing != user_message:
+                raise IdempotencyKeyConflict("idempotency key conflict")
+            raise IdempotentTurnInProgress("turn is already in progress")
+        self.reservations[key] = user_message
+        return None
+
+    async def complete_idempotent_turn(
+        self, *, principal_id, conversation_id, idempotency_key,
+        user_message, assistant_message, response
+    ):
+        key = (principal_id, conversation_id, idempotency_key)
+        if self.reservations.get(key) != user_message:
+            raise RuntimeError("idempotency reservation is missing")
+        self.reservations.pop(key)
+        self.completed[key] = (user_message, response)
+        await self.append_turn(
+            principal_id=principal_id,
+            conversation_id=conversation_id,
+            user_message=user_message,
+            assistant_message=assistant_message,
+            provider_id=response.provider_id,
+            model_id=response.model_id,
+            identity_revision=response.identity_revision,
+            fallback_from_provider_id=response.fallback_from_provider_id,
+            fallback_from_model_id=response.fallback_from_model_id,
+            fallback_reason=response.fallback_reason,
+        )
+
+    async def release_idempotent_turn(
+        self, *, principal_id, conversation_id, idempotency_key, user_message
+    ):
+        key = (principal_id, conversation_id, idempotency_key)
+        if self.reservations.get(key) == user_message:
+            self.reservations.pop(key)
 
     async def append_turn(
         self, *, principal_id, conversation_id, user_message, assistant_message,
