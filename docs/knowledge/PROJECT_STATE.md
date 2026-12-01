@@ -1,20 +1,23 @@
 # Project State
 
-**Дата снимка:** 2026-12-01 10:47 MSK  
+**Дата снимка:** 2026-12-01 14:43 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
 **Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 10:47 MSK; границы аудита и текущие блокеры приведены ниже.
 
-## Live reconciliation — 2026-12-01 10:47 MSK
+## Live reconciliation — 2026-12-01 14:43 MSK
 
-- Последний завершённый Galaxy Dev Audit — #14, завершён в 08:24 MSK: 129 OPEN/Draft PR, 129/129 commit-scoped workflow conclusions PASS на момент аудита; 26 stale PR base_sha metadata; main branch protection и required checks отключены. Следующий Audit #15 на момент этой сверки находится в `in_progress` (started 10:31 MSK); завершённого отчёта #15 пока нет.
+- Последний завершённый Galaxy Dev Audit — **#17**, завершён 14:36 MSK: 129 OPEN/Draft PR, 129/129 commit-scoped workflow conclusions PASS на момент аудита; 26 stale `base_sha` metadata. Аудит отдельно отметил P1 security risks; их исправление не входит в текущий memory slice. Branch protection/required checks отключены; настройки не менялись.
 - `main` остаётся `fa790c1cfb30111463d469b00d056f107b448db2`. Ни один PR не слит/не закрыт.
-- Актуальная активная цепочка: #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `ff9d29830eaadd137f02ab67e65aca9559fc1416`. Live compare #145→#132: **32 ahead / 0 behind**; merge base equals current #132 HEAD. PR metadata still reports stale base_sha `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare is authoritative.
-- PR #145 остаётся OPEN / Draft. Exact-head Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) — **PASS, 333 passed / 2 skipped / 1 upstream deprecation warning**. Exact-head Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) — **PENDING**: 2 из 6 jobs завершены PASS (backend-test, Windows PowerShell 5.1/7 self-tests); unit tests, instrumentation, Ollama/llama.cpp/ComfyUI Android E2E и ComfyUI CPU lifecycle ещё выполняются.
-- Новый Core memory slice в commit `ff9d29830eaadd137f02ab67e65aca9559fc1416`: metadata-aware reranking поверх существующего owner-bound HMAC token index; тип/статус/confidence/importance/provenance/validity остаются в AES-GCM ciphertext; лексическая релевантность имеет вес 0.85, metadata — 0.15; будущий valid_from исключается из текущего контекста, истёкшие записи остаются доступными для истории с пониженным весом. Добавлены три регрессионных теста.
-- Индекс остаётся HMAC-based, не FTS5. Plaintext FTS5 не вводился, чтобы не выносить поисковые слова за пределы шифротекста; вариант FTS5 по непрозрачным HMAC-токенам требует отдельного privacy/performance review.
-- P0-A hardware acceptance, live LM Studio/cloud provider на Windows и SDXL GPU acceptance остаются внешними target-environment gates; они не блокируют независимую разработку Core. PR #145 не интегрирован в main.
+- Активная цепочка: #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`. Live compare #145→#132: **44 ahead / 0 behind**. PR #145 metadata still contains stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare is authoritative.
+- PR #145 remains OPEN / Draft. Exact-head Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** on the current HEAD. Previous intermediate runs are superseded; their test-contract failures were inspected and corrected in later commits.
+- New Core slice: typed one-hop associative retrieval over existing memory links. Every target is reloaded with the authenticated principal; traversal is bounded, non-recursive and skips missing/other-owner, superseded and future-valid targets. Contradictions stay explicit. Provider prompts omit internal memory IDs and keep memory content in an untrusted user message.
+- The encrypted HMAC lexical index and metadata-aware ranking remain unchanged. No FTS5/vector index or consolidation is claimed. Next independent Memory Engine blocker: semantic retrieval with a provider-neutral embedding contract and privacy-preserving index design.
+- Knowledge Base PR #146 current pre-update HEAD `27e8e138ad9468609fb30f29b8efb8af2760285d`, 51 ahead / 0 behind main; exact-head Android CI [#46601596406](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601596406) passed 3/3. This Knowledge Base commit creates a new #146 HEAD and requires its own exact-head CI.
+- P0-A physical Android/Keystore/backup restore, live LM Studio/cloud on user Windows and SDXL GPU acceptance remain external target-environment gates; they do not stop independent Core development.
+
+
 
 ## Резюме
 

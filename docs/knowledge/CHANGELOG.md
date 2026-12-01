@@ -1,5 +1,14 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 14:43 MSK — bounded associative memory retrieval
+
+- Extended existing Lila Core context assembly to follow a bounded one-hop set of typed memory links using authenticated owner-scoped reads.
+- Excluded `supersedes` edges, superseded targets and future-valid targets; preserved explicit `contradicts` relations; prevented duplicate/direct-result repetition and recursive expansion.
+- Updated OpenAI-compatible and native Ollama prompt serialization to carry the same untrusted association envelope without exposing internal memory IDs.
+- Added regression coverage for owner scoping, missing targets, temporal validity, traversal bounds and provider prompt shape.
+- PR #145 current HEAD: `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`, 44/0 over #132; exact-head Backend/Android CI is pending. PR #146 remains Draft; its new documentation HEAD requires exact-head CI.
+
+
 ## 2026-12-01 10:47 MSK — metadata-aware encrypted memory retrieval
 
 - Rechecked the latest completed Galaxy Dev Audit #14 (08:24 MSK); Audit #15 was still in progress at 10:31 MSK. Rechecked PR #129/#130/#132/#145/#146 refs and exact-head CI for the active product chain.

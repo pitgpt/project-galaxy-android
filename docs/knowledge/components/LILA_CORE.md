@@ -1,6 +1,24 @@
 # Component: Lila Core
 
-## Latest memory retrieval slice — 2026-12-01 10:47 MSK
+## Latest associative memory retrieval slice — 2026-12-01 14:43 MSK
+
+PR #145 commit [`d47197f`](https://github.com/pitgpt/project-galaxy-android/commit/d47197fc896db5bcd32ea95c9ce2cd89bab0df00) adds bounded one-hop associative retrieval to the existing owner-scoped Core context:
+
+- Introduces a typed `MemoryAssociation` envelope carrying the source record, relation and validated target record.
+- After lexical/metadata retrieval, `ContextAssembler` resolves at most 8 linked records by default (configurable ceiling 16) through `get_memory(principal_id, memory_id)`; the owner is always the authenticated server principal.
+- Missing/other-owner records are skipped. Already-direct results and duplicate targets are not repeated. The traversal is one hop only; linked records are never recursively expanded.
+- `supersedes` edges and records already marked `superseded` are excluded from active context. `contradicts` remains an explicit typed relation rather than silently merging conflicting facts.
+- Future-valid linked records are withheld from current context. Expired records retain their validity metadata and can still be represented as historical context.
+- OpenAI-compatible and native Ollama adapters serialize the same untrusted memory envelope. Internal memory IDs are not sent to the model; associations use the direct-memory source index and relation label.
+- Regression tests cover authenticated-owner propagation, missing and already-direct targets, superseded corrections, contradictory links, one-hop bounds, future validity, and both provider prompt shapes.
+
+The existing encrypted owner-bound HMAC lexical index and metadata ranking are unchanged. FTS5 and a persistent vector index are not introduced by this slice. Semantic retrieval and consolidation remain the next Memory Engine stages.
+
+**Exact-head status at this Knowledge Base snapshot:** PR #145 HEAD `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`, OPEN / Draft, 44 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** on this exact HEAD. Do not mark the slice exact-head CI-passed until both are terminal.
+
+PR #145 remains OPEN / Draft; not merged into main. Physical Android and user-Windows verification are not claimed.
+
+## Previous metadata retrieval slice — 2026-12-01 10:47 MSK
 
 PR #145 commit [`ff9d298`](https://github.com/pitgpt/project-galaxy-android/commit/ff9d29830eaadd137f02ab67e65aca9559fc1416) adds deterministic metadata-aware retrieval on top of the existing encrypted owner-scoped store:
 
