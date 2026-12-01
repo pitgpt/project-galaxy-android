@@ -484,3 +484,14 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Current product HEAD: `616e7f3d447935761f9e4b95edfefd7486932f64`. Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS; implementation is not yet CI-verified.
 - Previous Android run #46767466078 hit external Maven Central HTTP 429 for the SQLCipher POM after three attempts; instrumentation passed, but the overall workflow remained active. No retry or PASS is claimed for that run.
 - PR #145 and Knowledge Base PR #146 remain OPEN / Draft. Main remains unchanged; no merge, base change, deployment, release, secret/permission change, force-push or user-data operation occurred.
+
+
+## 2026-12-02 — live authenticated memory backfill E2E and compiler-size correction
+
+- Extended the existing PR #145 API 33 companion E2E to exercise the real authenticated Android memory client against the production-composition Core, encrypted SQLite store and native Ollama embedding endpoint.
+- The workflow downloads the dedicated `nomic-embed-text` model beside the chat model; the test server configures the existing `ManagedEmbeddingAdapter` with explicit 768 dimensions and a bounded timeout.
+- The Android test creates two unique memories, runs one explicit 16-record batch, verifies both embeddings and durable COMPLETE checkpoint, confirms a repeated completed request performs zero new batch work, and retrieves a backfilled memory through the existing search API.
+- The E2E shell requires route-only evidence for POST `127.0.0.1:11434/api/embed`; diagnostics do not capture bodies, prompts, memory text, credentials or vectors. Test-owned memories are removed in cleanup.
+- The first exact-head Android run exposed `MethodTooLargeException` in the generated suspend method. The backfill scenario was extracted into a separate suspend helper in commit `341f0142f68bed31bfd8ffe24e29774167ae305a`.
+- Current exact-head Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS; implementation is not yet CI-verified.
+- PR #145 and Knowledge Base PR #146 remain OPEN / Draft. Main remains unchanged; no merge, base change, deployment, release, secret/permission change, force-push or user-data operation occurred.

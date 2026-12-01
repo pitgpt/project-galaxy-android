@@ -3,16 +3,15 @@
 
 ## Live authenticated memory backfill through Android/Core — 2026-12-02
 
-Draft PR #145 HEAD `616e7f3d447935761f9e4b95edfefd7486932f64` extends the existing schema-v10 Memory Engine. No second Core, store, transport or worker is added.
+Draft PR #145 HEAD `341f0142f68bed31bfd8ffe24e29774167ae305a` extends the existing schema-v10 Memory Engine. No second Core, store, transport or worker is added.
 
-- The existing API 33 live companion test creates two unique memory records through `HttpLilaMemoryClient`, which reuses the authenticated `HttpLilaProviderCatalog.requestJson` transport and the same verified JWT as Core chat.
-- It reads the owner/profile checkpoint, explicitly runs one bounded batch of 16, asserts 2 scanned / 2 embedded / 0 skipped and COMPLETE state, reads the durable checkpoint again, and repeats POST to verify completed work is idempotent and reports zero new records.
-- It then calls the existing memory search API and verifies the indexed record is returned. The server-side semantic search uses the same encrypted SQLite vector cache.
-- The isolated test composition configures the existing `ManagedEmbeddingAdapter` for local native Ollama `/api/embed`, pinned model `nomic-embed-text`, explicit 768 dimensions and 120-second timeout. The workflow pulls this embedding model in the isolated Ollama container; no client-supplied provider profile or API key is accepted.
+- The existing API 33 live companion test creates two unique memory records through `HttpLilaMemoryClient`, reusing the authenticated `HttpLilaProviderCatalog.requestJson` transport and the same verified JWT as Core chat.
+- It reads the owner/profile checkpoint, explicitly runs one bounded batch of 16, asserts 2 scanned / 2 embedded / 0 skipped and COMPLETE state, reads the durable checkpoint again, repeats POST to verify completed work is idempotent and reports zero new records, then searches for an indexed record.
+- The isolated test composition configures the existing `ManagedEmbeddingAdapter` for local native Ollama `/api/embed`, dedicated model `nomic-embed-text`, explicit 768 dimensions and a 120-second timeout. The workflow downloads the model in the isolated Ollama container; no client-supplied provider profile or API key is accepted.
 - The shell validates a real `POST 127.0.0.1:11434/api/embed` provider request after the Android test. Diagnostics contain only method, port and path; they never capture request bodies, memory content, tokens, vectors or provider responses.
 - Unique test memory records are deleted in `finally`; the backend database and model runtimes are ephemeral to the CI job.
-- Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS. The live embedding path is implemented, not yet CI-verified.
-- Previous HEAD `1a0aeec6` passed Backend CI [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092). Its Android run [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) remains in progress; the unit-test job failed because Maven Central returned HTTP 429 for the SQLCipher POM after three retries, while instrumentation passed. The old Live E2E was still active at the last poll.
+- The first exact-head Android run on `616e7f3d` exposed a JVM `MethodTooLargeException` in the generated suspend method. The backfill scenario is now a separate suspend helper in `341f0142`; current exact-head Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS.
+- Previous Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) passed 387 tests, 2 skipped and 1 warning on `616e7f3d`. Its Android run [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) passed unit/backend/Windows/ComfyUI jobs but failed instrumentation at compile time; do not treat it as current-head evidence.
 - PR #145 remains OPEN / Draft, not merged. No production or physical-device backfill is claimed.
 
 

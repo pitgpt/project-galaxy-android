@@ -2,18 +2,16 @@
 
 ## Latest exact-head update — 2026-12-02
 
-PR #145 HEAD `616e7f3d447935761f9e4b95edfefd7486932f64` extends the existing authenticated memory-settings client into the live Android/Core E2E:
+PR #145 HEAD `341f0142f68bed31bfd8ffe24e29774167ae305a` extends the existing authenticated memory-settings client into the live Android/Core E2E:
 
 - The test creates two unique memories using the existing `HttpLilaMemoryClient` and authenticated Core transport.
 - It reads the durable status, explicitly starts one batch (maximum 16), verifies two embeddings were saved and the Core checkpoint reaches COMPLETE, then verifies a repeated completed request reports zero new work.
 - It searches for one backfilled record through the same authenticated client.
-- The test server configures the existing Core `ManagedEmbeddingAdapter` against native Ollama `/api/embed` with pinned `nomic-embed-text` (768 dimensions). The shell checks route-only diagnostics to prove the embedding endpoint was actually called.
+- The test server configures the existing Core `ManagedEmbeddingAdapter` against native Ollama `/api/embed` with the dedicated `nomic-embed-text` model (768 dimensions). The shell checks route-only diagnostics to prove the embedding endpoint was actually called.
 - Diagnostics retain method, port and path only. No memory text, request body, provider key, token or vector is captured. Test-owned memory records are deleted after the test.
-- Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS. No PASS is claimed yet.
-- Previous HEAD `1a0aeec6` had Backend PASS; its Android run [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) encountered external Maven Central HTTP 429 on the SQLCipher POM after three attempts. Instrumentation passed; the live E2E was still running at last poll.
+- The first exact-head compile exposed `MethodTooLargeException`; the backfill scenario has been extracted into a separate suspend helper. Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS.
+- Previous HEAD `616e7f3d` passed Backend CI and Android unit tests, but instrumentation failed at compile time. No current-head PASS is claimed.
 - PR #145 remains OPEN / Draft. CI/emulator evidence is not physical-device verification; the user's Windows machine is not verified.
-
-## Назначение
 
 ## Назначение
 
