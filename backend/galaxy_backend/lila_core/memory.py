@@ -29,6 +29,10 @@ class MemoryLinkTargetNotFound(LookupError):
     """A memory link target is not visible inside the authenticated owner's store."""
 
 
+class MemoryVectorBackfillLeaseLost(RuntimeError):
+    """A backfill batch lost its durable lease before checkpoint advancement."""
+
+
 class ConversationMessage(BaseModel):
     """A committed conversational message; system instructions are not stored here."""
 
@@ -206,6 +210,79 @@ class IndexedMemoryCandidatePage(
 
     def __iter__(self):
         return iter(self.entries)
+
+
+@dataclass(frozen=True, repr=False)
+class MemoryVectorBackfillBatch:
+    """One leased, bounded batch from an owner's encrypted memory backfill."""
+
+    state: Literal["claimed", "busy", "complete"]
+    lease_token: str | None = None
+    memories: tuple[MemorySnippet, ...] = ()
+    cursor_memory_key: str | None = None
+    has_more: bool = False
+    scanned_count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.state not in {"claimed", "busy", "complete"}:
+            raise ValueError("memory backfill state is invalid")
+        if self.state == "claimed":
+            if (
+                not isinstance(self.lease_token, str)
+                or len(self.lease_token) != 64
+                or any(c not in "0123456789abcdef" for c in self.lease_token)
+            ):
+                raise ValueError("memory backfill lease token is invalid")
+            if (
+                not isinstance(self.cursor_memory_key, str)
+                or len(self.cursor_memory_key) != 64
+                or any(c not in "0123456789abcdef" for c in self.cursor_memory_key)
+            ):
+                raise ValueError("memory backfill cursor is invalid")
+            if (
+                not isinstance(self.memories, tuple)
+                or not self.memories
+                or self.scanned_count != len(self.memories)
+                or self.scanned_count < 1
+                or type(self.has_more) is not bool
+            ):
+                raise ValueError("memory backfill batch bounds are invalid")
+        elif (
+            self.lease_token is not None
+            or self.memories
+            or self.cursor_memory_key is not None
+            or self.has_more
+            or self.scanned_count != 0
+        ):
+            raise ValueError("inactive memory backfill batch contains a lease")
+
+
+@dataclass(frozen=True)
+class MemoryVectorBackfillResult:
+    """Non-sensitive progress for one explicitly requested bounded backfill step."""
+
+    state: Literal["progressed", "busy", "complete"]
+    scanned_count: int = 0
+    embedded_count: int = 0
+    skipped_count: int = 0
+    complete: bool = False
+
+    def __post_init__(self) -> None:
+        counts = (self.scanned_count, self.embedded_count, self.skipped_count)
+        if any(type(value) is not int or value < 0 for value in counts):
+            raise ValueError("memory backfill progress counts are invalid")
+        if self.state == "busy":
+            if any(counts) or self.complete:
+                raise ValueError("busy memory backfill cannot report progress")
+        elif self.state == "complete":
+            if any(counts) or not self.complete:
+                raise ValueError("completed memory backfill progress is invalid")
+        elif (
+            self.state != "progressed"
+            or self.scanned_count < 1
+            or self.embedded_count + self.skipped_count != self.scanned_count
+        ):
+            raise ValueError("memory backfill progress is inconsistent")
 
 
 class MemoryAssociation(BaseModel):

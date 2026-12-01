@@ -464,7 +464,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -865,7 +865,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
     assert page[1].identity_revision is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert "identity_revision" in columns
     database.close()
@@ -910,7 +910,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -952,7 +952,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     database.close()
 
 
@@ -1184,7 +1184,7 @@ def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
     assert record.memory.content == "legacy memory survives"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     assert database.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
     ).fetchone() is not None

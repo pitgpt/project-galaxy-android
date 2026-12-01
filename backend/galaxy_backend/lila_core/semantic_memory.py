@@ -13,6 +13,8 @@ from .embeddings import (
 from .memory import (
     IndexedMemoryCandidatePage,
     MemorySnippet,
+    MemoryVectorBackfillBatch,
+    MemoryVectorBackfillResult,
     MemoryVectorCursor,
 )
 
@@ -64,6 +66,32 @@ class PersistentMemoryVectorStore(Protocol):
         ...
 
 
+    async def claim_memory_vector_backfill_batch(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        limit: int,
+    ) -> MemoryVectorBackfillBatch:
+        """Claim one durable owner/profile-scoped batch without provider egress."""
+        ...
+
+    async def complete_memory_vector_backfill_batch(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        batch: MemoryVectorBackfillBatch,
+        embeddings: Sequence[tuple[MemorySnippet, Sequence[float]]],
+    ) -> MemoryVectorBackfillResult:
+        """Persist encrypted vectors and advance the matching durable checkpoint."""
+        ...
+
+
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if not left or len(left) != len(right):
         raise EmbeddingAdapterContractError(
@@ -112,6 +140,87 @@ class SemanticMemorySearch:
         self._candidate_limit = candidate_limit
         self._historical_candidate_limit = historical_candidate_limit
         self._historical_page_limit = historical_page_limit
+
+    async def backfill_once(
+        self,
+        *,
+        principal_id: str,
+        dimensions: int,
+        batch_size: int = 16,
+    ) -> MemoryVectorBackfillResult:
+        """Embed one durable batch of previously unindexed owner memories.
+
+        This is an explicit maintenance operation, not part of chat retrieval.
+        Provider failures leave the lease to expire before another worker can
+        retry, avoiding an immediate duplicate request after an ambiguous outcome.
+        """
+        if not isinstance(principal_id, str) or not principal_id.strip() or len(principal_id) > 256:
+            raise ValueError("principal_id must be an authenticated owner")
+        if (
+            isinstance(dimensions, bool)
+            or not isinstance(dimensions, int)
+            or not 1 <= dimensions <= 4_096
+        ):
+            raise ValueError("memory backfill embedding dimensions are invalid")
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or not 1 <= batch_size <= 16
+        ):
+            raise ValueError("memory backfill batch size must be between 1 and 16")
+
+        claim_memory = getattr(self._reader, "claim_memory_vector_backfill_batch", None)
+        complete_memory = getattr(self._reader, "complete_memory_vector_backfill_batch", None)
+        if not callable(claim_memory) or not callable(complete_memory):
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store does not support durable vector backfill"
+            )
+
+        batch = await claim_memory(
+            principal_id=principal_id,
+            provider_id=self._adapter.provider_id,
+            model_id=self._adapter.model_id,
+            dimensions=dimensions,
+            limit=batch_size,
+        )
+        if not isinstance(batch, MemoryVectorBackfillBatch):
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store returned an invalid backfill batch"
+            )
+        if batch.state == "busy":
+            return MemoryVectorBackfillResult(state="busy")
+        if batch.state == "complete":
+            return MemoryVectorBackfillResult(state="complete", complete=True)
+
+        eligible = tuple(
+            memory for memory in batch.memories
+            if memory.status != "superseded"
+        )
+        embeddings: tuple[tuple[MemorySnippet, tuple[float, ...]], ...] = ()
+        if eligible:
+            generated = validate_embedding_vectors(
+                await self._adapter.embed(tuple(memory.content for memory in eligible)),
+                expected_count=len(eligible),
+            )
+            if any(len(vector) != dimensions for vector in generated):
+                raise EmbeddingAdapterContractError(
+                    "Embedding provider dimensions do not match the backfill profile"
+                )
+            embeddings = tuple(zip(eligible, generated, strict=True))
+
+        result = await complete_memory(
+            principal_id=principal_id,
+            provider_id=self._adapter.provider_id,
+            model_id=self._adapter.model_id,
+            dimensions=dimensions,
+            batch=batch,
+            embeddings=embeddings,
+        )
+        if not isinstance(result, MemoryVectorBackfillResult):
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store returned invalid backfill progress"
+            )
+        return result
 
     async def search(
         self,

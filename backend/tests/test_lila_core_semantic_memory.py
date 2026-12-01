@@ -20,6 +20,7 @@ from galaxy_backend.lila_core.identity import CanonicalIdentityRepository
 from galaxy_backend.lila_core.memory import (
     IndexedMemoryCandidatePage,
     MemorySnippet,
+    MemoryVectorBackfillLeaseLost,
     MemoryVectorCursor,
 )
 from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig
@@ -917,3 +918,246 @@ def test_managed_embedding_profile_namespace_is_endpoint_scoped():
     assert local.provider_id != cloud.provider_id
     assert "127.0.0.1" not in local.provider_id
     assert "embeddings.vendor.com" not in cloud.provider_id
+
+
+
+def test_semantic_memory_backfill_is_bounded_durable_and_owner_profile_scoped(tmp_path):
+    path = tmp_path / "semantic-backfill.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memories = tuple(
+        MemorySnippet(
+            memory_id=f"backfill-{index}",
+            content=f"private backfill source {index}",
+            status="superseded" if index == 4 else "confirmed",
+        )
+        for index in range(5)
+    )
+    for memory in memories:
+        asyncio.run(store.save_memory(principal_id="owner-a", memory=memory))
+    other_owner = MemorySnippet(
+        memory_id="other-owner-backfill",
+        content="owner b private backfill source",
+    )
+    asyncio.run(store.save_memory(principal_id="owner-b", memory=other_owner))
+
+    provider_id = "local:backfill-test"
+    model_id = "embed-backfill-v1"
+    adapter = FakeEmbeddingAdapter({
+        memory.content: (1.0, float(index + 1))
+        for index, memory in enumerate(memories)
+        if memory.status != "superseded"
+    })
+    adapter.provider_id = provider_id
+    adapter.model_id = model_id
+    search = SemanticMemorySearch(store, adapter)
+    first = asyncio.run(search.backfill_once(
+        principal_id="owner-a",
+        dimensions=2,
+        batch_size=2,
+    ))
+    assert first.state == "progressed"
+    assert first.scanned_count == 2
+    assert first.complete is False
+
+    database = sqlite3.connect(path)
+    try:
+        checkpoint = database.execute(
+            "SELECT cursor_memory_key, lease_token_digest, completed, scanned_count "
+            "FROM lila_memory_vector_backfills"
+        ).fetchone()
+        assert checkpoint is not None
+        assert checkpoint[0] is not None
+        assert checkpoint[1] is None
+        assert checkpoint[2] == 0
+        assert checkpoint[3] == 2
+    finally:
+        database.close()
+
+    reopened = SqliteLilaStore(path, KEY)
+    resumed_search = SemanticMemorySearch(reopened, adapter)
+    progress = first
+    for _ in range(4):
+        if progress.complete:
+            break
+        progress = asyncio.run(resumed_search.backfill_once(
+            principal_id="owner-a",
+            dimensions=2,
+            batch_size=2,
+        ))
+    assert progress.state == "progressed"
+    assert progress.complete is True
+
+    eligible = tuple(memory for memory in memories if memory.status != "superseded")
+    indexed = asyncio.run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=eligible,
+        provider_id=provider_id,
+        model_id=model_id,
+        dimensions=2,
+    ))
+    assert set(indexed) == {memory.memory_id for memory in eligible}
+    assert sum(len(call) for call in adapter.inputs) == len(eligible)
+    assert all(
+        content != other_owner.content
+        for call in adapter.inputs
+        for content in call
+    )
+    assert asyncio.run(reopened.load_memory_vectors(
+        principal_id="owner-b",
+        memories=(other_owner,),
+        provider_id=provider_id,
+        model_id=model_id,
+        dimensions=2,
+    )) == {}
+
+    database_bytes = b"".join(
+        candidate.read_bytes()
+        for candidate in (
+            path,
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        )
+        if candidate.exists()
+    )
+    for private_value in (
+        b"private backfill source",
+        b"owner b private backfill source",
+        provider_id.encode(),
+        model_id.encode(),
+    ):
+        assert private_value not in database_bytes
+
+
+def test_memory_vector_backfill_lease_blocks_concurrent_worker_and_reclaims_after_expiry(tmp_path):
+    path = tmp_path / "semantic-backfill-lease.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(memory_id="leased-memory", content="leased private memory")
+    asyncio.run(store.save_memory(principal_id="owner", memory=memory))
+
+    claim = asyncio.run(store.claim_memory_vector_backfill_batch(
+        principal_id="owner",
+        provider_id="local:lease-test",
+        model_id="embed-lease-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    assert claim.state == "claimed"
+
+    reopened = SqliteLilaStore(path, KEY)
+    busy = asyncio.run(reopened.claim_memory_vector_backfill_batch(
+        principal_id="owner",
+        provider_id="local:lease-test",
+        model_id="embed-lease-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    assert busy.state == "busy"
+
+    database = sqlite3.connect(path)
+    database.execute("UPDATE lila_memory_vector_backfills SET lease_until_ms=0")
+    database.commit()
+    database.close()
+
+    reclaimed = asyncio.run(reopened.claim_memory_vector_backfill_batch(
+        principal_id="owner",
+        provider_id="local:lease-test",
+        model_id="embed-lease-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    assert reclaimed.state == "claimed"
+    assert reclaimed.memories == claim.memories
+    assert reclaimed.lease_token != claim.lease_token
+
+
+def test_memory_update_invalidates_inflight_backfill_lease_and_restarts_checkpoint(tmp_path):
+    path = tmp_path / "semantic-backfill-reset.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    original = MemorySnippet(memory_id="mutable-backfill", content="original backfill source")
+    asyncio.run(store.save_memory(principal_id="owner", memory=original))
+    claim = asyncio.run(store.claim_memory_vector_backfill_batch(
+        principal_id="owner",
+        provider_id="local:backfill-reset",
+        model_id="embed-reset-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    assert claim.state == "claimed"
+
+    replacement = MemorySnippet(
+        memory_id=original.memory_id,
+        content="corrected backfill source",
+    )
+    asyncio.run(store.save_memory(principal_id="owner", memory=replacement))
+    with pytest.raises(MemoryVectorBackfillLeaseLost):
+        asyncio.run(store.complete_memory_vector_backfill_batch(
+            principal_id="owner",
+            provider_id="local:backfill-reset",
+            model_id="embed-reset-v1",
+            dimensions=2,
+            batch=claim,
+            embeddings=((original, (1.0, 0.0)),),
+        ))
+
+    assert asyncio.run(store.load_memory_vectors(
+        principal_id="owner",
+        memories=(replacement,),
+        provider_id="local:backfill-reset",
+        model_id="embed-reset-v1",
+        dimensions=2,
+    )) == {}
+    restarted = asyncio.run(store.claim_memory_vector_backfill_batch(
+        principal_id="owner",
+        provider_id="local:backfill-reset",
+        model_id="embed-reset-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    assert restarted.state == "claimed"
+    assert restarted.memories == (replacement,)
+
+
+def test_schema_v9_migration_adds_durable_backfill_checkpoint_without_losing_vectors(tmp_path):
+    path = tmp_path / "semantic-backfill-migration.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(
+        memory_id="v9-memory",
+        content="v9 encrypted memory survives",
+    )
+    asyncio.run(store.save_memory(principal_id="owner", memory=memory))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((memory, (0.6, 0.8)),),
+        provider_id="local:migration-test",
+        model_id="embed-v1",
+    ))
+
+    database = sqlite3.connect(path)
+    database.execute("DROP TABLE lila_memory_vector_backfills")
+    database.execute("PRAGMA user_version=9")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    asyncio.run(migrated.initialize())
+    record = asyncio.run(migrated.get_memory(
+        principal_id="owner",
+        memory_id="v9-memory",
+    ))
+    assert record is not None
+    assert record.memory.content == "v9 encrypted memory survives"
+    assert asyncio.run(migrated.load_memory_vectors(
+        principal_id="owner",
+        memories=(memory,),
+        provider_id="local:migration-test",
+        model_id="embed-v1",
+        dimensions=2,
+    )) == {"v9-memory": (0.6, 0.8)}
+
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name='lila_memory_vector_backfills'"
+    ).fetchone() is not None
+    database.close()
