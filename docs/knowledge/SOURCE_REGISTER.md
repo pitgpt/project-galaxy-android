@@ -1,6 +1,6 @@
 # Source Register
 
-## Latest exact-head evidence — 2026-12-01 08:03 MSK
+## Latest exact-head evidence — 2026-12-01 10:47 MSK
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
@@ -11,11 +11,14 @@
 | #145 identity + memory retrieval | `ff9d29830eaadd137f02ab67e65aca9559fc1416` | 32/0 over #132 | Backend [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) PASS (333 passed, 2 skipped); Android [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) PENDING |
 | #146 Knowledge Base (pre-refresh HEAD) | `41520c140ac27c699c0830a06f1782d14aec2f27` | 49/0 over main | Android [#46580663154](https://github.com/pitgpt/project-galaxy-android/actions/runs/46580663154) PASS (3/3) |
 
-All comparisons use live branch refs. Several PR metadata `base_sha` fields are stale; the compare results above confirm the active ancestry is not behind. Android CI #46573431636 ran 29m52s; its live Android/Core E2E job ran 27m55s. No workflow remains pending/in progress on #145 HEAD.
+All comparisons use live branch refs. Several PR metadata `base_sha` fields are stale; the compare results above confirm the active ancestry is not behind. Android CI #46573431636 ran 29m52s and validated the previous #145 HEAD only. It does not validate current HEAD `ff9d29830eaadd137f02ab67e65aca9559fc1416`; current exact-head Android CI #46601182649 is PENDING. Backend CI #46601182651 is PASS.
 
 The #145 reliability slice separates the authenticated owner-scoped turn-status rate limiter from the model-turn limiter (Redis namespace `galaxy:lila:turn-status`) and adds regression coverage for recovery after a 429. See [commit 74c939c](https://github.com/pitgpt/project-galaxy-android/commit/74c939c72a5f4aa731c066724058dd83bef50917), [Backend CI](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893), and [Android CI](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636).
 
 The current #145 memory-retrieval slice is commit [`ff9d298`](https://github.com/pitgpt/project-galaxy-android/commit/ff9d29830eaadd137f02ab67e65aca9559fc1416). It adds metadata-aware ranking over the existing encrypted HMAC token index and three regression tests. Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) passed; Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) is pending.
+
+
+Knowledge Base PR #146 current HEAD is `628ae7c1d368966bf311ff6f886b9a67de92bec2`, 50 ahead / 0 behind unchanged main. The preceding #146 HEAD `41520c140ac27c699c0830a06f1782d14aec2f27` passed Android CI #46580663154 (3/3); that run does not validate the current docs commit. No exact-head run for `628ae7c` was returned at this snapshot.
 
 
 Назначение реестра — показывать, откуда взяты архитектурные и статусные утверждения. Сводные документы Knowledge Base не заменяют исходные документы, код или проверочные логи.
