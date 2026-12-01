@@ -236,10 +236,10 @@ class LilaMemoryBackfillBatchResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     state: Literal["progressed", "busy", "complete"]
-    scanned_count: int = Field(ge=0)
-    embedded_count: int = Field(ge=0)
-    skipped_count: int = Field(ge=0)
-    complete: bool
+    scanned_count: int = Field(default=0, ge=0)
+    embedded_count: int = Field(default=0, ge=0)
+    skipped_count: int = Field(default=0, ge=0)
+    complete: bool = False
 
 
 class LilaMemoryBackfillRunResponse(BaseModel):
