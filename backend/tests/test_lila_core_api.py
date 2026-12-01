@@ -60,6 +60,19 @@ class RecordingTurnLimiter:
             raise self.error
 
 
+class RecordingEmbeddingAdapter:
+    provider_id = "local:test-embedding"
+    model_id = "test-embedding-v1"
+
+    def __init__(self):
+        self.inputs = []
+
+    async def embed(self, inputs):
+        values = tuple(inputs)
+        self.inputs.append(values)
+        return tuple((float(index + 1), 1.0) for index, _ in enumerate(values))
+
+
 class LimitAfterFirstTurn:
     """Simulate a turn quota exhausted by a replay after one committed turn."""
 
@@ -237,9 +250,12 @@ def make_client(
     provider_adapter=None,
     lila_store=None,
     identity_repository=None,
+    memory_embedding_adapter=None,
+    backfill_limiter=None,
+    settings=None,
 ):
     app = create_app(
-        settings=make_settings(),
+        settings=settings or make_settings(),
         http_client=FakeHttpClient(),
         authenticator=FakeAuthenticator(),
         lila_core_service=service,
@@ -249,6 +265,8 @@ def make_client(
         lila_provider_adapter=provider_adapter,
         lila_store=lila_store,
         lila_identity_repository=identity_repository,
+        lila_memory_embedding_adapter=memory_embedding_adapter,
+        lila_memory_backfill_rate_limiter=backfill_limiter,
     )
     return TestClient(app)
 
@@ -988,12 +1006,183 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
                 "memory_type": "semantic",
             },
         )
+        backfill_status = client.get("/v1/lila/memory/vector-backfill")
+        backfill_run = client.post(
+            "/v1/lila/memory/vector-backfill",
+            json={"batch_size": 1},
+        )
 
     assert saved.status_code == 401
     assert searched.status_code == 401
     assert deleted.status_code == 401
     assert detailed.status_code == 401
     assert corrected.status_code == 401
+    assert backfill_status.status_code == 401
+    assert backfill_run.status_code == 401
+
+
+def test_lila_memory_backfill_status_is_owner_scoped_and_resumes_after_restart(tmp_path):
+    from dataclasses import replace
+
+    database_path = tmp_path / "lila-backfill-api.sqlite3"
+    store = SqliteLilaStore(database_path, STORE_KEY)
+    for index in range(18):
+        asyncio.run(store.save_memory(
+            principal_id="user-a",
+            memory=MemorySnippet(
+                memory_id=f"owner-a-memory-{index:02d}",
+                content=f"private owner A memory {index}",
+            ),
+        ))
+    asyncio.run(store.save_memory(
+        principal_id="user-b",
+        memory=MemorySnippet(
+            memory_id="owner-b-memory",
+            content="private owner B memory",
+        ),
+    ))
+
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    owner_a = {"Authorization": "Bearer user-a-token"}
+    owner_b = {"Authorization": "Bearer user-b-token"}
+
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=budget,
+        settings=settings,
+    ) as client:
+        initial = client.get("/v1/lila/memory/vector-backfill", headers=owner_a)
+        first = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+            json={"batch_size": 16},
+        )
+        other_owner = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_b,
+        )
+
+    assert initial.status_code == 200
+    assert initial.json() == {
+        "state": "not_started",
+        "scanned_count": 0,
+        "remaining_count": 18,
+        "updated_at_epoch_millis": 0,
+    }
+    assert first.status_code == 200
+    assert first.json()["status"]["state"] == "running"
+    assert first.json()["status"]["scanned_count"] == 16
+    assert first.json()["status"]["remaining_count"] == 2
+    assert first.json()["batch"] == {
+        "state": "progressed",
+        "scanned_count": 16,
+        "embedded_count": 16,
+        "skipped_count": 0,
+        "complete": False,
+    }
+    assert other_owner.status_code == 200
+    assert other_owner.json()["state"] == "not_started"
+    assert other_owner.json()["remaining_count"] == 1
+    assert "owner-a-memory" not in other_owner.text
+    assert "provider_id" not in first.text
+    assert "model_id" not in first.text
+    assert "lease" not in first.text.lower()
+    assert budget.calls == ["user-a"]
+    assert sum(len(call) for call in adapter.inputs) == 16
+    assert all(
+        content.startswith("private owner A")
+        for call in adapter.inputs
+        for content in call
+    )
+
+    # Reopen the same encrypted store and continue from its durable checkpoint.
+    reopened = SqliteLilaStore(database_path, STORE_KEY)
+    with make_client(
+        lila_store=reopened,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=budget,
+        settings=settings,
+    ) as client:
+        resumed = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+        )
+        second = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+            json={"batch_size": 16},
+        )
+        completed = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+            json={"batch_size": 16},
+        )
+
+    assert resumed.status_code == 200
+    assert resumed.json()["state"] == "running"
+    assert resumed.json()["scanned_count"] == 16
+    assert resumed.json()["remaining_count"] == 2
+    assert second.status_code == 200
+    assert second.json()["status"]["state"] == "complete"
+    assert second.json()["status"]["scanned_count"] == 18
+    assert second.json()["status"]["remaining_count"] == 0
+    assert second.json()["batch"]["embedded_count"] == 2
+    assert second.json()["batch"]["complete"] is True
+    assert completed.status_code == 200
+    assert completed.json()["batch"]["state"] == "complete"
+    assert budget.calls == ["user-a", "user-a"]
+    assert sum(len(call) for call in adapter.inputs) == 18
+
+
+def test_lila_memory_backfill_requires_explicit_dimension_and_has_separate_budget(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-backfill-budget.sqlite3", STORE_KEY)
+    memory = MemorySnippet(memory_id="budget-memory", content="budget private memory")
+    asyncio.run(store.save_memory(principal_id="user-a", memory=memory))
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="internal limiter detail",
+        headers={"Retry-After": "60"},
+    ))
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=budget,
+        settings=settings,
+    ) as client:
+        limited = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+
+    assert limited.status_code == 429
+    assert limited.json()["detail"] == "Lila memory backfill budget exceeded"
+    assert limited.headers["Retry-After"] == "60"
+    assert "internal limiter detail" not in limited.text
+    assert adapter.inputs == []
+    assert budget.calls == ["user-a"]
+
+    no_dimensions = replace(make_settings(), lila_memory_embedding_dimensions=None)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        settings=no_dimensions,
+    ) as client:
+        unavailable = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+    assert unavailable.status_code == 503
+    assert adapter.inputs == []
 
 
 def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):

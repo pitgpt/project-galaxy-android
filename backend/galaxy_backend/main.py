@@ -47,6 +47,8 @@ from .lila_core.memory import (
     MemoryLinkTargetNotFound,
     MemoryProvenance,
     MemorySnippet,
+    MemoryVectorBackfillLeaseLost,
+    MemoryVectorBackfillStatus,
     StoredMemoryRecord,
 )
 from .lila_core.provider_registry import validate_provider_endpoint
@@ -107,6 +109,8 @@ VOICE_ID_ALIASES = {
 
 
 MAX_REALTIME_SESSION_RESPONSE_BYTES = 16 * 1024
+LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE = 1
+LILA_MEMORY_BACKFILL_BATCHES_PER_DAY = 32
 
 
 async def _read_bounded_json_response(response: httpx.Response, max_bytes: int) -> Any:
@@ -213,6 +217,38 @@ class LilaMemorySearchResponse(BaseModel):
     memories: list[LilaMemorySearchItem] = Field(default_factory=list, max_length=20)
 
 
+class LilaMemoryBackfillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    batch_size: int = Field(default=16, ge=1, le=16)
+
+
+class LilaMemoryBackfillStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["not_started", "running", "busy", "complete"]
+    scanned_count: int = Field(ge=0)
+    remaining_count: int = Field(ge=0)
+    updated_at_epoch_millis: int = Field(ge=0)
+
+
+class LilaMemoryBackfillBatchResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["progressed", "busy", "complete"]
+    scanned_count: int = Field(ge=0)
+    embedded_count: int = Field(ge=0)
+    skipped_count: int = Field(ge=0)
+    complete: bool
+
+
+class LilaMemoryBackfillRunResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: LilaMemoryBackfillStatusResponse
+    batch: LilaMemoryBackfillBatchResponse
+
+
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -233,6 +269,7 @@ def create_app(
     lila_image_store: SqliteLilaImageStore | None = None,
     lila_image_service: LilaImageGenerationService | None = None,
     lila_image_read_rate_limiter: Any | None = None,
+    lila_memory_backfill_rate_limiter: Any | None = None,
     lila_identity_repository: IdentityRepository | None = None,
 ) -> FastAPI:
     @asynccontextmanager
@@ -351,6 +388,30 @@ def create_app(
             app.state.lila_image_read_rate_limiter = InMemoryLilaTurnRateLimiter(
                 app.state.settings.lila_image_reads_per_minute,
                 app.state.settings.lila_image_reads_per_day,
+            )
+
+        # Backfill performs provider egress, so it has a separate owner budget:
+        # at most one batch/minute and 32 batches/day (512 records at batch size 16).
+        if app.state.settings.environment == "production":
+            app.state.lila_memory_backfill_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill",
+            )
+        elif lila_memory_backfill_rate_limiter is not None:
+            app.state.lila_memory_backfill_rate_limiter = lila_memory_backfill_rate_limiter
+        elif app.state.redis is not None:
+            app.state.lila_memory_backfill_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill",
+            )
+        else:
+            app.state.lila_memory_backfill_rate_limiter = InMemoryLilaTurnRateLimiter(
+                LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
             )
 
         app.state.lila_store = lila_store
@@ -492,6 +553,7 @@ def create_app(
     app.state.lila_image_store = lila_image_store
     app.state.lila_image_service = lila_image_service
     app.state.lila_image_read_rate_limiter = lila_image_read_rate_limiter
+    app.state.lila_memory_backfill_rate_limiter = lila_memory_backfill_rate_limiter
     app.state.lila_provider_http_client_factory = lila_provider_http_client_factory
     app.state.lila_identity_repository = (
         lila_identity_repository
@@ -647,6 +709,160 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from None
         return component
+
+    def require_lila_memory_backfill_profile(request: Request):
+        settings = request.app.state.settings
+        semantic_search = request.app.state.lila_semantic_memory_search
+        embedding_adapter = request.app.state.lila_memory_embedding_adapter
+        dimensions = settings.lila_memory_embedding_dimensions
+        reader = request.app.state.lila_memory_reader
+        status_reader = getattr(reader, "get_memory_vector_backfill_status", None)
+        if (
+            semantic_search is None
+            or embedding_adapter is None
+            or type(dimensions) is not int
+            or not callable(status_reader)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill is not configured",
+            )
+        return semantic_search, embedding_adapter, dimensions, status_reader
+
+    def backfill_status_response(
+        snapshot: MemoryVectorBackfillStatus,
+    ) -> LilaMemoryBackfillStatusResponse:
+        return LilaMemoryBackfillStatusResponse(
+            state=snapshot.state,
+            scanned_count=snapshot.scanned_count,
+            remaining_count=snapshot.remaining_count,
+            updated_at_epoch_millis=snapshot.updated_at_epoch_millis,
+        )
+
+    @app.get(
+        "/v1/lila/memory/vector-backfill",
+        response_model=LilaMemoryBackfillStatusResponse,
+    )
+    async def get_lila_memory_vector_backfill_status(
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        await require_lila_memory_component(request, user_id, writer=False)
+        _, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
+        try:
+            snapshot = await status_reader(
+                principal_id=user_id,
+                provider_id=embedding_adapter.provider_id,
+                model_id=embedding_adapter.model_id,
+                dimensions=dimensions,
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill status is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        response.headers["Cache-Control"] = "no-store"
+        return backfill_status_response(snapshot)
+
+    @app.post(
+        "/v1/lila/memory/vector-backfill",
+        response_model=LilaMemoryBackfillRunResponse,
+    )
+    async def run_lila_memory_vector_backfill(
+        payload: LilaMemoryBackfillRequest,
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        await require_lila_memory_component(request, user_id, writer=False)
+        semantic_search, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
+        try:
+            current = await status_reader(
+                principal_id=user_id,
+                provider_id=embedding_adapter.provider_id,
+                model_id=embedding_adapter.model_id,
+                dimensions=dimensions,
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill status is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        # A completed or currently leased profile is idempotent and consumes no
+        # provider budget. The next explicit request resumes only an expired lease.
+        if current.state in {"busy", "complete"}:
+            batch_state = "busy" if current.state == "busy" else "complete"
+            response.headers["Cache-Control"] = "no-store"
+            return LilaMemoryBackfillRunResponse(
+                status=backfill_status_response(current),
+                batch=LilaMemoryBackfillBatchResponse(
+                    state=batch_state,
+                    complete=batch_state == "complete",
+                ),
+            )
+
+        try:
+            await request.app.state.lila_memory_backfill_rate_limiter.check(user_id)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Lila memory backfill budget exceeded",
+                    headers=exc.headers,
+                ) from None
+            raise
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        try:
+            batch = await semantic_search.backfill_once(
+                principal_id=user_id,
+                dimensions=dimensions,
+                batch_size=payload.batch_size,
+            )
+            snapshot = await status_reader(
+                principal_id=user_id,
+                provider_id=embedding_adapter.provider_id,
+                model_id=embedding_adapter.model_id,
+                dimensions=dimensions,
+            )
+        except MemoryVectorBackfillLeaseLost:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Lila memory changed while backfill was running; refresh status before continuing",
+            ) from None
+        except EmbeddingError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory embedding provider is temporarily unavailable",
+                headers={"Retry-After": "60"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        response.headers["Cache-Control"] = "no-store"
+        return LilaMemoryBackfillRunResponse(
+            status=backfill_status_response(snapshot),
+            batch=LilaMemoryBackfillBatchResponse(
+                state=batch.state,
+                scanned_count=batch.scanned_count,
+                embedded_count=batch.embedded_count,
+                skipped_count=batch.skipped_count,
+                complete=batch.complete,
+            ),
+        )
 
     @app.put(
         "/v1/lila/memories/{memory_id}",

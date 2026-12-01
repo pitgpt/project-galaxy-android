@@ -287,6 +287,33 @@ class MemoryVectorBackfillResult:
             raise ValueError("memory backfill progress is inconsistent")
 
 
+@dataclass(frozen=True)
+class MemoryVectorBackfillStatus:
+    """Owner/profile-scoped progress without exposing IDs, leases, or provider metadata."""
+
+    state: Literal["not_started", "running", "busy", "complete"]
+    scanned_count: int = 0
+    remaining_count: int = 0
+    updated_at_epoch_millis: int = 0
+
+    def __post_init__(self) -> None:
+        if self.state not in {"not_started", "running", "busy", "complete"}:
+            raise ValueError("memory backfill status is invalid")
+        counts = (
+            self.scanned_count,
+            self.remaining_count,
+            self.updated_at_epoch_millis,
+        )
+        if any(type(value) is not int or value < 0 for value in counts):
+            raise ValueError("memory backfill status counts are invalid")
+        if self.state == "not_started" and (
+            self.scanned_count != 0 or self.updated_at_epoch_millis != 0
+        ):
+            raise ValueError("unstarted memory backfill cannot report a checkpoint")
+        if self.state == "complete" and self.remaining_count != 0:
+            raise ValueError("completed memory backfill cannot report remaining records")
+
+
 class MemoryAssociation(BaseModel):
     """One bounded, owner-scoped edge from a retrieved memory to another record."""
 

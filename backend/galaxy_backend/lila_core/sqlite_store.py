@@ -41,6 +41,7 @@ from .memory import (
     MemoryVectorBackfillBatch,
     MemoryVectorBackfillLeaseLost,
     MemoryVectorBackfillResult,
+    MemoryVectorBackfillStatus,
     StoredConversationMessage,
     StoredMemoryRecord,
 )
@@ -1897,6 +1898,84 @@ class SqliteLilaStore:
             entries=tuple(indexed),
             next_cursor=next_cursor,
         )
+
+    async def get_memory_vector_backfill_status(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> MemoryVectorBackfillStatus:
+        """Read only non-sensitive progress for the authenticated owner/profile."""
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        return await asyncio.to_thread(
+            self._get_memory_vector_backfill_status_sync,
+            owner_key,
+            profile_key,
+        )
+
+    def _get_memory_vector_backfill_status_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+    ) -> MemoryVectorBackfillStatus:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            checkpoint = connection.execute(
+                """SELECT lease_until_ms, completed, scanned_count, updated_at_ms
+                FROM lila_memory_vector_backfills
+                WHERE owner_key=? AND profile_key=?""",
+                (owner_key, profile_key),
+            ).fetchone()
+            pending_row = connection.execute(
+                """SELECT COUNT(*) AS remaining_count
+                FROM lila_memories AS m
+                WHERE m.owner_key=?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM lila_memory_vectors AS v
+                      WHERE v.owner_key=m.owner_key
+                        AND v.memory_key=m.memory_key
+                        AND v.profile_key=?
+                  )""",
+                (owner_key, profile_key),
+            ).fetchone()
+            remaining = int(pending_row["remaining_count"])
+            if checkpoint is None:
+                result = MemoryVectorBackfillStatus(
+                    state="not_started",
+                    remaining_count=remaining,
+                )
+            else:
+                now = time.time_ns() // 1_000_000
+                completed = bool(checkpoint["completed"])
+                lease_until = checkpoint["lease_until_ms"]
+                state = (
+                    "complete"
+                    if completed
+                    else "busy"
+                    if lease_until is not None and int(lease_until) > now
+                    else "running"
+                )
+                result = MemoryVectorBackfillStatus(
+                    state=state,
+                    scanned_count=int(checkpoint["scanned_count"]),
+                    remaining_count=0 if completed else remaining,
+                    updated_at_epoch_millis=int(checkpoint["updated_at_ms"]),
+                )
+            connection.execute("COMMIT")
+            return result
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
 
     async def claim_memory_vector_backfill_batch(
         self,

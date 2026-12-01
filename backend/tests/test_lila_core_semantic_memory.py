@@ -1162,3 +1162,99 @@ def test_schema_v9_migration_adds_durable_backfill_checkpoint_without_losing_vec
         "AND name='lila_memory_vector_backfills'"
     ).fetchone() is not None
     database.close()
+
+
+
+def test_memory_vector_backfill_status_is_profile_scoped_and_reports_lease_recovery(tmp_path):
+    path = tmp_path / "semantic-backfill-status.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memories = (
+        MemorySnippet(memory_id="status-memory-a", content="status memory A"),
+        MemorySnippet(memory_id="status-memory-b", content="status memory B"),
+    )
+    for memory in memories:
+        asyncio.run(store.save_memory(principal_id="owner-a", memory=memory))
+    asyncio.run(store.save_memory(
+        principal_id="owner-b",
+        memory=MemorySnippet(memory_id="other-owner", content="other owner memory"),
+    ))
+
+    def read_status(owner, model="embed-status-v1"):
+        return asyncio.run(store.get_memory_vector_backfill_status(
+            principal_id=owner,
+            provider_id="local:status-test",
+            model_id=model,
+            dimensions=2,
+        ))
+
+    initial = read_status("owner-a")
+    other_owner = read_status("owner-b")
+    other_profile = read_status("owner-a", "embed-status-v2")
+    assert initial.state == "not_started"
+    assert initial.scanned_count == 0
+    assert initial.remaining_count == 2
+    assert other_owner.remaining_count == 1
+    assert other_profile.state == "not_started"
+    assert other_profile.remaining_count == 2
+
+    claim = asyncio.run(store.claim_memory_vector_backfill_batch(
+        principal_id="owner-a",
+        provider_id="local:status-test",
+        model_id="embed-status-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    assert read_status("owner-a").state == "busy"
+
+    database = sqlite3.connect(path)
+    database.execute(
+        "UPDATE lila_memory_vector_backfills SET lease_until_ms=0 "
+        "WHERE lease_until_ms IS NOT NULL"
+    )
+    database.commit()
+    database.close()
+    assert read_status("owner-a").state == "running"
+
+    first = asyncio.run(store.complete_memory_vector_backfill_batch(
+        principal_id="owner-a",
+        provider_id="local:status-test",
+        model_id="embed-status-v1",
+        dimensions=2,
+        batch=claim,
+        embeddings=((claim.memories[0], (1.0, 0.0)),),
+    ))
+    assert first.complete is False
+    progress = read_status("owner-a")
+    assert progress.state == "running"
+    assert progress.scanned_count == 1
+    assert progress.remaining_count == 1
+
+    second_claim = asyncio.run(store.claim_memory_vector_backfill_batch(
+        principal_id="owner-a",
+        provider_id="local:status-test",
+        model_id="embed-status-v1",
+        dimensions=2,
+        limit=1,
+    ))
+    second = asyncio.run(store.complete_memory_vector_backfill_batch(
+        principal_id="owner-a",
+        provider_id="local:status-test",
+        model_id="embed-status-v1",
+        dimensions=2,
+        batch=second_claim,
+        embeddings=((second_claim.memories[0], (0.0, 1.0)),),
+    ))
+    assert second.complete is True
+    complete = read_status("owner-a")
+    assert complete.state == "complete"
+    assert complete.scanned_count == 2
+    assert complete.remaining_count == 0
+
+    reopened = SqliteLilaStore(path, KEY)
+    restored = asyncio.run(reopened.get_memory_vector_backfill_status(
+        principal_id="owner-a",
+        provider_id="local:status-test",
+        model_id="embed-status-v1",
+        dimensions=2,
+    ))
+    assert restored == complete

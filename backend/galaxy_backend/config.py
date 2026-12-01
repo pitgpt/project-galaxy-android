@@ -93,6 +93,7 @@ class Settings:
     lila_memory_embedding_model_id: str | None = None
     lila_memory_embedding_api_key: str | None = field(default=None, repr=False)
     lila_memory_embedding_timeout_seconds: float = 15.0
+    lila_memory_embedding_dimensions: int | None = None
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -126,6 +127,7 @@ class Settings:
             self.lila_memory_embedding_base_url,
             self.lila_memory_embedding_model_id,
             self.lila_memory_embedding_api_key,
+            self.lila_memory_embedding_dimensions,
         ))
 
     @property
@@ -252,6 +254,18 @@ class Settings:
             lila_memory_embedding_provider_type = lila_memory_embedding_provider_type.strip().lower() or None
         lila_memory_embedding_base_url = os.getenv("LILA_MEMORY_EMBEDDING_BASE_URL") or None
         lila_memory_embedding_model_id = os.getenv("LILA_MEMORY_EMBEDDING_MODEL_ID") or None
+        dimensions_text = os.getenv("LILA_MEMORY_EMBEDDING_DIMENSIONS") or None
+        lila_memory_embedding_dimensions = None
+        if dimensions_text is not None:
+            if not dimensions_text.isascii() or not dimensions_text.isdecimal():
+                raise RuntimeError(
+                    "LILA_MEMORY_EMBEDDING_DIMENSIONS must be an integer between 1 and 4096"
+                )
+            lila_memory_embedding_dimensions = int(dimensions_text)
+            if not 1 <= lila_memory_embedding_dimensions <= 4096:
+                raise RuntimeError(
+                    "LILA_MEMORY_EMBEDDING_DIMENSIONS must be an integer between 1 and 4096"
+                )
         lila_memory_embedding_api_key, _ = _read_secret_setting(
             "LILA_MEMORY_EMBEDDING_API_KEY", max_bytes=4096
         )
@@ -268,6 +282,7 @@ class Settings:
             lila_memory_embedding_base_url,
             lila_memory_embedding_model_id,
             lila_memory_embedding_api_key,
+            dimensions_text,
         ))
         lila_memory_embedding_complete = bool(
             lila_memory_embedding_provider_type in {"local", "cloud"}
@@ -391,4 +406,5 @@ class Settings:
             lila_memory_embedding_model_id=lila_memory_embedding_model_id,
             lila_memory_embedding_api_key=lila_memory_embedding_api_key,
             lila_memory_embedding_timeout_seconds=lila_memory_embedding_timeout_seconds,
+            lila_memory_embedding_dimensions=lila_memory_embedding_dimensions,
         )
