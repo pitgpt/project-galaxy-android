@@ -2,13 +2,14 @@
 
 **Срез:** 2026-12-01 14:43 MSK. Для обновления статуса см. [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md).
 
-## Latest associative memory retrieval slice — 2026-12-01 14:43 MSK
+## Latest semantic memory retrieval slice — 2026-12-01
 
-- PR #145 HEAD `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`, OPEN / Draft, **44/0** over current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
-- Exact-head Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** at this snapshot. Earlier runs on superseded intermediate SHAs exposed two test-contract mismatches; both were corrected in the branch. They are not current-head results.
+- PR #145 HEAD `6344c10c0de3864818a2e7f89d5e8fa2137137e0`, OPEN / Draft, **46/0** over current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Backend CI [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) passed (**360 passed, 2 skipped**). Android CI [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) is **IN PROGRESS**: unit tests, backend, ComfyUI CPU lifecycle and Windows PowerShell self-tests passed; instrumentation and Live Android/Core E2E are running.
 - Core context now performs bounded one-hop traversal of typed memory links using the authenticated owner on every lookup. It skips `supersedes` edges, already-superseded targets, future-valid targets, duplicates and missing/other-owner records; `contradicts` remains explicitly labeled.
 - OpenAI-compatible and native Ollama adapters receive the same untrusted memory envelope. Internal memory IDs are omitted from provider-visible content. Regression tests cover tenant scoping, bounds, one-hop behavior, temporal validity and both provider prompt formats.
-- Existing HMAC lexical index and metadata ranking remain unchanged; no plaintext FTS5 or vector index was added. Semantic retrieval and consolidation are the next Memory Engine blockers.
+- Adds optional OpenAI-compatible and Ollama embedding adapters, bounded owner-scoped semantic retrieval over the 31 most recent encrypted memory records, cosine ranking and hybrid reciprocal-rank fusion. Embeddings are generated on demand and are not persisted; the operator must explicitly configure the embedding endpoint. No plaintext FTS5, persistent vector index, backfill or consolidation is claimed.
+- Provider outage or malformed embedding responses fall back to the existing lexical/metadata retrieval. Cloud embedding endpoints receive the query and candidate text; local Ollama is recommended for private memory.
 - No merge, base retarget, main change, physical-device verification or user-Windows verification is claimed.
 
 
@@ -44,9 +45,9 @@ PR #130 — каноническая Android chat/provider ветка актив
 | FastAPI / Realtime credentials | Реализованы JWT validation, ephemeral token issuance, quota/session boundaries | Core API развивается рядом, оставаясь отдельной областью | Deployment, production identity provider, HTTPS, observability |
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
 | Lila Core contracts | Отсутствуют в main baseline | Foundation #116; parallel chat #127; canonical Android chat/provider stack #130 | Полный authenticated turn flow и target-device acceptance |
-| Context / history / memory | В main только локальные Room memory records и чат | Owner-scoped encrypted history; typed metadata and bounded associative retrieval in Draft #145 HEAD `d47197f...` | Semantic retrieval/vector index, consolidation, retention/export/delete |
+| Context / history / memory | В main только локальные Room memory records и чат | Owner-scoped encrypted history; typed metadata, bounded associations and query-time semantic retrieval in Draft #145 HEAD `6344c10...` | Persistent encrypted vector index/backfill, consolidation, retention/export/delete |
 | Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
-| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`; identity slice retained; current exact-head CI #46639157032/#46639157240 pending | Physical Android acceptance; same identity revision was exercised on the preceding validated HEAD across Ollama, llama.cpp, explicit fallback, remote history and encrypted Room in API 33 E2E |
+| Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `6344c10c0de3864818a2e7f89d5e8fa2137137e0`; Backend CI #46653322573 PASS; Android CI #46653322560 running | Physical Android acceptance; exact-head Live Android/Core E2E still running |
 | ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...`; #145 now HEAD `d47197f...` with exact-head Android CI pending; preceding #145 HEAD `f8a351f...` passed Android CI #46628908460 | CPU lifecycle and same-conversation encrypted history passed on the preceding validated HEAD; SDXL GPU on RTX 5060 Ti and physical Android remain open |
 | Agentic Runtime | В main отсутствует | Approved design and staged plan in #143 / issue #144 | Не начинать execution implementation до P0-A/B/C и P1 prerequisites |
 | Lila Desktop | В main отсутствует | Draft #117 documentation/foundation only; no separate `pitgpt` Desktop repository found in current repository search | Separate Windows executable and overlay proof-of-concept after Core MVP; no Desktop product code added |
@@ -62,6 +63,8 @@ PR #130 — каноническая Android chat/provider ветка актив
 - Gate remains open for physical-device migration/recovery, backup/restore, hardware Keystore invalidation and power-loss acceptance. Emulator CI does not close these gates.
 
 ### P0-B — model-powered Core chat and identity
+
+- Latest #145 exact HEAD is `6344c10c0de3864818a2e7f89d5e8fa2137137e0`; Backend CI #46653322573 passed (360 passed, 2 skipped); Android CI #46653322560 remains in progress on this exact SHA.
 
 - Current #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917`: Backend CI #46573431893 PASS; Android CI #46573431636 PASS 7/7. Both runs are tied to the exact HEAD.
 - Core owns the immutable `lila.primary` snapshot, SHA-256 revision, authenticated identity endpoint and provider-neutral prompt envelope. Context assembly validates identity before owner-scoped history/memory. Android uses the authenticated identity repository and persists the revision in encrypted Room.

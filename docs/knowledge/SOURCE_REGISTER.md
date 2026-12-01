@@ -1,6 +1,6 @@
 # Source Register
 
-## Latest exact-head evidence — 2026-12-01 14:43 MSK
+## Latest exact-head evidence — 2026-12-01 semantic retrieval refresh
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
@@ -8,12 +8,12 @@
 | #129 provider registry | `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` | 58/0 over #128 | Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS |
 | #130 Android provider/settings + SQLCipher | `8867113c754c9b02187e56339608a66206ac832c` | 80/0 over #129 | Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483) PASS (5/5) |
 | #132 ComfyUI integration | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | 164/0 over #130 | Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) PASS (7/7) |
-| #145 Core identity + typed/metadata/associative memory | `d47197fc896db5bcd32ea95c9ce2cd89bab0df00` | 44/0 over #132 | Backend [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) IN PROGRESS; Android [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) IN PROGRESS |
-| #146 Knowledge Base (pre-update HEAD) | `27e8e138ad9468609fb30f29b8efb8af2760285d` | 51/0 over main | Android [#46601596406](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601596406) PASS (3/3); this update requires a new exact-head run |
+| #145 Core identity + typed/metadata/associative/semantic memory | `6344c10c0de3864818a2e7f89d5e8fa2137137e0` | 46/0 over #132 | Backend [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) PASS (360 passed, 2 skipped); Android [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) IN PROGRESS |
+| #146 Knowledge Base (pre-update HEAD) | `3899ff58123ea1fa31727a7814859fc1c68b1d61` | 52/0 over main | Android [#46639478884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639478884) PASS (3/3); this update requires a new exact-head run |
 
-PR #145 adds bounded one-hop owner-scoped memory association retrieval. It skips `supersedes` and superseded records, withholds future-valid targets, preserves explicit contradictions and does not expose internal memory IDs to providers. Existing HMAC lexical/metadata retrieval is unchanged; semantic search, persistent vector indexing and consolidation are not yet implemented.
+PR #145 adds bounded one-hop owner-scoped memory association retrieval and the first bounded query-time semantic retrieval. OpenAI-compatible `/embeddings` and native Ollama `/api/embed` adapters validate bounded finite vectors; the Core embeds the query plus at most 31 recent owner-scoped encrypted records, filters future/superseded entries and fuses cosine ranking with existing HMAC lexical/metadata ranking. Vectors are not persisted. Persistent encrypted vector indexing/backfill and consolidation are not yet implemented.
 
-All comparisons use live branch refs. PR #145 metadata still reports stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; the live compare confirms 44/0 and is authoritative. All PRs remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+All comparisons use live branch refs. PR #145 metadata still reports stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; the live compare confirms 46/0 and is authoritative. All PRs remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
 
 
 

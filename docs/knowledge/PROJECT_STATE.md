@@ -1,20 +1,20 @@
 # Project State
 
-**Дата снимка:** 2026-12-01 14:43 MSK  
+**Дата снимка:** 2026-12-01 — semantic retrieval refresh  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 10:47 MSK; границы аудита и текущие блокеры приведены ниже.
+**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs; границы аудита и текущие блокеры приведены ниже.
 
 ## Live reconciliation — 2026-12-01 14:43 MSK
 
 - Последний завершённый Galaxy Dev Audit — **#17**, завершён 14:36 MSK: 129 OPEN/Draft PR, 129/129 commit-scoped workflow conclusions PASS на момент аудита; 26 stale `base_sha` metadata. Аудит отдельно отметил P1 security risks; их исправление не входит в текущий memory slice. Branch protection/required checks отключены; настройки не менялись.
 - `main` остаётся `fa790c1cfb30111463d469b00d056f107b448db2`. Ни один PR не слит/не закрыт.
-- Активная цепочка: #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`. Live compare #145→#132: **44 ahead / 0 behind**. PR #145 metadata still contains stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare is authoritative.
-- PR #145 remains OPEN / Draft. Exact-head Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** on the current HEAD. Previous intermediate runs are superseded; their test-contract failures were inspected and corrected in later commits.
+- Активная цепочка: #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `6344c10c0de3864818a2e7f89d5e8fa2137137e0`. Live compare #145→#132: **46 ahead / 0 behind**. PR #145 metadata still contains stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare is authoritative.
+- PR #145 remains OPEN / Draft. Backend CI [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) passed on exact HEAD (**360 passed, 2 skipped**). Android CI [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) is **IN PROGRESS** on the exact current HEAD: unit/backend/ComfyUI/Windows jobs passed; instrumentation and Live Android/Core E2E are running. The immediately preceding SHA `0e23c45...` had one malformed-JSON test fixture failure; commit `6344c10` corrected the fixture and the current exact-head backend tests pass.
 - New Core slice: typed one-hop associative retrieval over existing memory links. Every target is reloaded with the authenticated principal; traversal is bounded, non-recursive and skips missing/other-owner, superseded and future-valid targets. Contradictions stay explicit. Provider prompts omit internal memory IDs and keep memory content in an untrusted user message.
-- The encrypted HMAC lexical index and metadata-aware ranking remain unchanged. No FTS5/vector index or consolidation is claimed. Next independent Memory Engine blocker: semantic retrieval with a provider-neutral embedding contract and privacy-preserving index design.
-- Knowledge Base PR #146 current pre-update HEAD `27e8e138ad9468609fb30f29b8efb8af2760285d`, 51 ahead / 0 behind main; exact-head Android CI [#46601596406](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601596406) passed 3/3. This Knowledge Base commit creates a new #146 HEAD and requires its own exact-head CI.
+- The encrypted HMAC lexical index and metadata-aware ranking remain unchanged. The first semantic retrieval stage now uses provider-neutral OpenAI-compatible/Ollama embedding adapters, cosine ranking and hybrid RRF over at most 31 recent owner-scoped encrypted records. Vectors are generated per query and not persisted; there is no FTS5, persistent vector index or consolidation yet. Next Memory Engine blocker: a persistent encrypted owner-scoped vector index with backfill/recovery and model/dimension versioning.
+- Knowledge Base PR #146 current pre-update HEAD `3899ff58123ea1fa31727a7814859fc1c68b1d61`, 52 ahead / 0 behind main; exact-head Android CI [#46639478884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639478884) passed 3/3. This Knowledge Base refresh creates a new #146 HEAD and requires its own exact-head CI.
 - P0-A physical Android/Keystore/backup restore, live LM Studio/cloud on user Windows and SDXL GPU acceptance remain external target-environment gates; they do not stop independent Core development.
 
 

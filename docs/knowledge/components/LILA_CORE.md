@@ -1,6 +1,24 @@
 # Component: Lila Core
 
-## Latest associative memory retrieval slice — 2026-12-01 14:43 MSK
+## Latest semantic memory retrieval slice — 2026-12-01
+
+PR #145 commit [`6344c10`](https://github.com/pitgpt/project-galaxy-android/commit/6344c10c0de3864818a2e7f89d5e8fa2137137e0) adds the first working semantic retrieval path to the existing Lila Core Memory Engine:
+
+- Adds a provider-neutral `EmbeddingAdapter` contract with OpenAI-compatible `POST /embeddings` and native Ollama `POST /api/embed` adapters.
+- Embedding requests are bounded to 32 inputs, 4,000 characters per input and 128,000 characters per batch. Responses are streamed with a 1 MiB cap; vector count/order, dimension consistency, finite numeric values and a 4,096-dimension ceiling are validated. Redirects are refused and provider response bodies/diagnostics are not exposed in errors.
+- The managed adapter reuses the Core's existing DNS-pinned provider egress factory. Optional operator configuration uses `LILA_MEMORY_EMBEDDING_*`; local endpoints must pass the existing local-port allowlist, cloud endpoints require HTTPS, and API keys can be read from a mounted secret file. The embedding provider is separate from the per-conversation chat model selector at this stage.
+- `SqliteLilaStore.load_recent_memories` retrieves at most 31 records by the authenticated owner's HMAC key, decrypts them through the existing AES-GCM path, verifies authenticated resource IDs and excludes future-valid candidates. Superseded records are excluded before ranking.
+- `SemanticMemorySearch` embeds the query and bounded candidate text on demand, ranks by cosine similarity, and combines semantic and existing lexical/metadata rankings with weighted reciprocal-rank fusion (0.55 lexical / 0.45 semantic).
+- `ContextAssembler` and the existing memory-search API use hybrid retrieval only when an embedding provider is explicitly configured. If the optional provider is unavailable or returns a malformed vector response, normal lexical retrieval remains available.
+- Embedding inputs contain the query and candidate memory text. A configured cloud endpoint therefore receives those texts; local Ollama is the recommended private-memory path. No embedding request is made when the optional setting is absent.
+
+This is an initial bounded semantic search, not a persistent vector index: vectors are generated per query and are not stored. It scans only the 31 most recent owner records; older records are not yet covered. No plaintext FTS5, persistent vector table, embedding backfill or memory consolidation is introduced. The next Memory Engine blocker is a persistent encrypted owner-scoped vector index with bounded backfill/recovery and dimension/model-version handling.
+
+**Exact-head status:** PR #145 HEAD `6344c10c0de3864818a2e7f89d5e8fa2137137e0`, OPEN / Draft, 46 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Backend CI [#46653322573](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322573) passed (**360 passed, 2 skipped**). Android CI [#46653322560](https://github.com/pitgpt/project-galaxy-android/actions/runs/46653322560) is still **IN PROGRESS**: unit tests, backend job, ComfyUI CPU lifecycle and Windows PowerShell self-tests passed; Android instrumentation and Live Android/Core E2E are running.
+
+PR #145 remains OPEN / Draft and is not merged into main. Emulator/CI checks do not claim physical Android verification; Windows self-tests do not claim verification on the user's Windows machine.
+
+## Previous associative memory retrieval slice — 2026-12-01 14:43 MSK
 
 PR #145 commit [`d47197f`](https://github.com/pitgpt/project-galaxy-android/commit/d47197fc896db5bcd32ea95c9ce2cd89bab0df00) adds bounded one-hop associative retrieval to the existing owner-scoped Core context:
 
@@ -12,7 +30,7 @@ PR #145 commit [`d47197f`](https://github.com/pitgpt/project-galaxy-android/comm
 - OpenAI-compatible and native Ollama adapters serialize the same untrusted memory envelope. Internal memory IDs are not sent to the model; associations use the direct-memory source index and relation label.
 - Regression tests cover authenticated-owner propagation, missing and already-direct targets, superseded corrections, contradictory links, one-hop bounds, future validity, and both provider prompt shapes.
 
-The existing encrypted owner-bound HMAC lexical index and metadata ranking are unchanged. FTS5 and a persistent vector index are not introduced by this slice. Semantic retrieval and consolidation remain the next Memory Engine stages.
+The existing encrypted owner-bound HMAC lexical index and metadata ranking are unchanged. The first bounded query-time semantic retrieval is now implemented in the later slice above; a persistent encrypted vector index and consolidation remain open.
 
 **Exact-head status at this Knowledge Base snapshot:** PR #145 HEAD `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`, OPEN / Draft, 44 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** on this exact HEAD. Do not mark the slice exact-head CI-passed until both are terminal.
 

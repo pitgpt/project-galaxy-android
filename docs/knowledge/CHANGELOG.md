@@ -1,5 +1,12 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — bounded semantic memory retrieval
+
+- PR #145 HEAD `6344c10c0de3864818a2e7f89d5e8fa2137137e0` adds OpenAI-compatible and Ollama embedding adapters, bounded vector validation, owner-scoped recent candidate loading and hybrid lexical/semantic ranking.
+- Semantic search is optional and operator-configured. It embeds the query plus at most 31 recent encrypted owner records per request; vectors are not persisted. Cloud embedding endpoints require HTTPS; local endpoints reuse the existing provider egress restrictions.
+- Backend exact-head CI #46653322573 passed (360 passed, 2 skipped). Android exact-head CI #46653322560 remains in progress. No merge or target-device verification is claimed.
+
+
 ## 2026-12-01 14:43 MSK — bounded associative memory retrieval
 
 - Extended existing Lila Core context assembly to follow a bounded one-hop set of typed memory links using authenticated owner-scoped reads.
