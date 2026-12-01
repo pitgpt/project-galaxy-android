@@ -2,17 +2,20 @@
 
 ## Latest exact-head update — 2026-12-02
 
-PR #145 current HEAD `1a0aeec6e542ef06872b5f1e1aa7a40d123b2257` adds three Compose instrumentation tests for the existing Lila memory settings flow:
+PR #145 HEAD `616e7f3d447935761f9e4b95edfefd7486932f64` extends the existing authenticated memory-settings client into the live Android/Core E2E:
 
-- Opening `LilaMemorySettingsScreen` performs GET reads only; the test asserts no backfill POST is emitted by screen entry.
-- One explicit user action sends exactly one bounded POST (batch size 16).
-- After the fake Core status advances, disposing and recreating the screen causes a fresh GET and restores the server-owned scanned/remaining counts without issuing a second POST.
-- BUSY and COMPLETE states disable the batch button.
-- Tests inject a fake request function into the existing `HttpLilaMemoryClient`; they verify Android request/UI behavior, not provider inference or actual embedding egress.
-- Previous HEAD `aad7485a` passed Backend CI [#46757315580](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315580) (387 passed, 2 skipped, 1 warning) and Android CI [#46757315511](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315511) (7/7). Current exact-head Backend [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092) and Android [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) remain IN PROGRESS.
-- PR #145 remains OPEN / Draft. No physical-device verification is claimed.
+- The test creates two unique memories using the existing `HttpLilaMemoryClient` and authenticated Core transport.
+- It reads the durable status, explicitly starts one batch (maximum 16), verifies two embeddings were saved and the Core checkpoint reaches COMPLETE, then verifies a repeated completed request reports zero new work.
+- It searches for one backfilled record through the same authenticated client.
+- The test server configures the existing Core `ManagedEmbeddingAdapter` against native Ollama `/api/embed` with pinned `nomic-embed-text` (768 dimensions). The shell checks route-only diagnostics to prove the embedding endpoint was actually called.
+- Diagnostics retain method, port and path only. No memory text, request body, provider key, token or vector is captured. Test-owned memory records are deleted after the test.
+- Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS. No PASS is claimed yet.
+- Previous HEAD `1a0aeec6` had Backend PASS; its Android run [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) encountered external Maven Central HTTP 429 on the SQLCipher POM after three attempts. Instrumentation passed; the live E2E was still running at last poll.
+- PR #145 remains OPEN / Draft. CI/emulator evidence is not physical-device verification; the user's Windows machine is not verified.
 
-## Назначение## Назначение
+## Назначение
+
+## Назначение
 
 Galaxy Android — мобильный клиент Project Galaxy. Он предоставляет основной пользовательский интерфейс, аутентификацию, локальную историю/кеш, доступ к голосовому транспорту и UI мультимодальных функций. Каноническая идентичность и маршрутизация моделей принадлежат Lila Core, а не Android UI.
 

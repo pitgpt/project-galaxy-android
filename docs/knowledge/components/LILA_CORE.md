@@ -1,16 +1,21 @@
 # Component: Lila Core
 
 
-## Android memory backfill client and instrumentation — 2026-12-02
+## Live authenticated memory backfill through Android/Core — 2026-12-02
 
-PR #145 HEAD `1a0aeec6e542ef06872b5f1e1aa7a40d123b2257` adds emulator instrumentation coverage for the existing Core-owned backfill controls:
+Draft PR #145 HEAD `616e7f3d447935761f9e4b95edfefd7486932f64` extends the existing schema-v10 Memory Engine. No second Core, store, transport or worker is added.
 
-- The new `LilaMemorySettingsScreenInstrumentedTest` exercises the existing screen with an injected `HttpLilaMemoryClient` request function; no second client, store or service is added.
-- Screen entry must issue authenticated GET reads for memory snippets and backfill status, but must never issue the backfill POST.
-- A user tap on “ОБРАБОТАТЬ ПАКЕТ” issues exactly one POST with the bounded batch size (16). The fake server advances its durable status; disposing and recreating the screen re-reads that status and does not issue another batch.
-- BUSY and COMPLETE statuses disable batch execution. The tests verify the client/UI state machine and request boundary; they do not call a real embedding provider.
-- Previous exact-head code HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22` passed Backend CI [#46757315580](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315580) and Android CI [#46757315511](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315511), 7/7 Android jobs. New HEAD `1a0aeec6` has Backend CI [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092) and Android CI [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) IN PROGRESS; no current-head PASS is claimed.
-- PR #145 remains OPEN / Draft. CI/emulator evidence is not physical-device acceptance, and the injected fake is not a real-provider backfill run.
+- The existing API 33 live companion test creates two unique memory records through `HttpLilaMemoryClient`, which reuses the authenticated `HttpLilaProviderCatalog.requestJson` transport and the same verified JWT as Core chat.
+- It reads the owner/profile checkpoint, explicitly runs one bounded batch of 16, asserts 2 scanned / 2 embedded / 0 skipped and COMPLETE state, reads the durable checkpoint again, and repeats POST to verify completed work is idempotent and reports zero new records.
+- It then calls the existing memory search API and verifies the indexed record is returned. The server-side semantic search uses the same encrypted SQLite vector cache.
+- The isolated test composition configures the existing `ManagedEmbeddingAdapter` for local native Ollama `/api/embed`, pinned model `nomic-embed-text`, explicit 768 dimensions and 120-second timeout. The workflow pulls this embedding model in the isolated Ollama container; no client-supplied provider profile or API key is accepted.
+- The shell validates a real `POST 127.0.0.1:11434/api/embed` provider request after the Android test. Diagnostics contain only method, port and path; they never capture request bodies, memory content, tokens, vectors or provider responses.
+- Unique test memory records are deleted in `finally`; the backend database and model runtimes are ephemeral to the CI job.
+- Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS. The live embedding path is implemented, not yet CI-verified.
+- Previous HEAD `1a0aeec6` passed Backend CI [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092). Its Android run [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) remains in progress; the unit-test job failed because Maven Central returned HTTP 429 for the SQLCipher POM after three retries, while instrumentation passed. The old Live E2E was still active at the last poll.
+- PR #145 remains OPEN / Draft, not merged. No production or physical-device backfill is claimed.
+
+
 
 ## Isolated memory backfill API/control and provider budgets — 2026-12-01
 

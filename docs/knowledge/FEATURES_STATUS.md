@@ -1,14 +1,14 @@
 # Features Status
 
 
-## Compose instrumentation for Android memory backfill controls — 2026-12-02
+## Live authenticated Android/Core memory backfill E2E — 2026-12-02
 
-- **Implemented in Draft PR #145** at HEAD `1a0aeec6e542ef06872b5f1e1aa7a40d123b2257`; not merged.
-- Added `app/src/androidTest/java/com/pitgpt/galaxy/ui/LilaMemorySettingsScreenInstrumentedTest.kt` with three emulator tests around the existing `LilaMemorySettingsScreen` and `HttpLilaMemoryClient`.
-- Coverage: screen entry performs only GET requests and never starts backfill; one explicit tap performs one POST with batch size 16; disposing/recreating the screen re-reads the durable server status without automatically issuing another POST; BUSY and COMPLETE disable the batch action.
-- Tests use an injected fake request function to verify the Android UI/client boundary. They do not execute embeddings or claim real-provider backfill.
-- Previous exact-head `aad7485a` passed Backend CI [#46757315580](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315580) (387 passed, 2 skipped, 1 existing warning) and Android CI [#46757315511](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315511) (7/7). New exact-head Backend [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092) and Android [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) are IN PROGRESS on `1a0aeec6`; no PASS is transferred.
-- No physical Android device, user Windows machine or real-provider bulk backfill is verified.
+- **Implemented in Draft PR #145** at HEAD `616e7f3d447935761f9e4b95edfefd7486932f64`; not merged. Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS.
+- The existing API 33 live companion E2E now uses the authenticated Android `HttpLilaMemoryClient` over the existing provider-catalog transport. It creates two unique owner-scoped memories, checks the initial durable checkpoint, executes one explicit 16-record batch, asserts 2 scanned / 2 embedded / 0 skipped, checks COMPLETE status, verifies a repeated completed request returns zero new work, and searches for a backfilled memory.
+- The isolated production-composition test server configures the existing `ManagedEmbeddingAdapter` with native Ollama `/api/embed`, model `nomic-embed-text`, explicit dimension 768 and a bounded 120-second timeout. The workflow pulls this model beside the existing chat model.
+- The live E2E shell validates that a real POST reached Ollama port 11434 path `/api/embed`. Its provider diagnostics retain only method, port and path; request bodies, memory text, credentials and vectors are not logged. The two test-owned memory records are removed in cleanup.
+- This is real authenticated client → Core → encrypted SQLite checkpoint/vector store → native Ollama embedding transport evidence when the exact-head workflow passes. It does not claim production bulk backfill, automatic scheduling, physical Android or user-Windows verification.
+- Previous HEAD `1a0aeec6`: Backend CI [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092) PASS. Android CI [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) is still IN PROGRESS; instrumentation passed, but unit tests hit external Maven Central HTTP 429 for SQLCipher after three attempts. Its Live E2E was still running at the last poll. This does not validate or invalidate the new HEAD.
 
 
 ## Isolated memory backfill API/control quota — 2026-12-01

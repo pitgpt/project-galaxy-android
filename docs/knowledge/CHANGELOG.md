@@ -473,3 +473,14 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - APK artifact #15337176281: 40,294,188 bytes; archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`. Not downloaded or independently re-hashed locally.
 - Remaining target gates: physical Android SQLCipher/Keystore/backup acceptance, live LM Studio and cloud-provider validation on Windows/runtime, SDXL GPU inference on RTX 5060 Ti, and a separate Desktop executable. Agentic Runtime Phase 1 remains gated.
 - Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; all PRs remain OPEN / Draft; no merge, base change, deployment, release, secret/permission change, force-push or user-data operation occurred.
+
+
+## 2026-12-02 — authenticated live memory backfill E2E
+
+- Extended the existing PR #145 API 33 companion E2E to exercise the real authenticated Android memory client against the production-composition Core, encrypted SQLite store and native Ollama embedding endpoint.
+- The workflow now pulls the pinned `nomic-embed-text` model beside the chat model; the test server configures the existing `ManagedEmbeddingAdapter` with explicit 768 dimensions and a bounded timeout.
+- The Android test creates two unique memories, runs one explicit 16-record batch, verifies both embeddings and durable COMPLETE checkpoint, confirms a repeated completed request performs zero new batch work, and retrieves a backfilled memory through the existing search API.
+- The E2E shell requires route-only evidence for POST `127.0.0.1:11434/api/embed`; diagnostics do not capture bodies, prompts, memory text, credentials or vectors. Test-owned memories are removed in cleanup.
+- Current product HEAD: `616e7f3d447935761f9e4b95edfefd7486932f64`. Exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS; implementation is not yet CI-verified.
+- Previous Android run #46767466078 hit external Maven Central HTTP 429 for the SQLCipher POM after three attempts; instrumentation passed, but the overall workflow remained active. No retry or PASS is claimed for that run.
+- PR #145 and Knowledge Base PR #146 remain OPEN / Draft. Main remains unchanged; no merge, base change, deployment, release, secret/permission change, force-push or user-data operation occurred.

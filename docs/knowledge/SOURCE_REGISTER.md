@@ -1,15 +1,19 @@
 # Source Register
 
-## Latest Android memory backfill instrumentation evidence — 2026-12-02
+## Latest live authenticated memory backfill E2E evidence — 2026-12-02
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #145 Lila Core + Android memory controls | `1a0aeec6e542ef06872b5f1e1aa7a40d123b2257` | 57/0 over #132 `f0fb9f74a7cc64759b815cd9e5d8fa2137137e0` | Backend [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092) IN PROGRESS; Android [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) IN PROGRESS |
-| #146 Knowledge Base, pre-refresh | `3fad4e3498023e3f4adffafd871f4506a8d7e38b` | 60/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46757633846](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757633846) PASS (3/3); this documentation commit supersedes that HEAD |
+| #145 Lila Core | `616e7f3d447935761f9e4b95edfefd7486932f64` | 58/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Backend [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) IN PROGRESS; Android [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) IN PROGRESS |
+| #146 Knowledge Base, pre-refresh | `dfe493bed056c02df2916f88d642b57599262166` | 61/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46767716512](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767716512) PASS (3/3); this documentation commit supersedes that HEAD |
 
-The new #145 instrumentation test file is `app/src/androidTest/java/com/pitgpt/galaxy/ui/LilaMemorySettingsScreenInstrumentedTest.kt`. It covers GET-only entry, one explicit bounded POST, durable-status re-read after screen recreation without automatic repeat, and BUSY/COMPLETE button gating. The request function is injected and fake; this is UI/client contract evidence, not a real-provider run.
+The new #145 live Android/Core E2E uses the existing authenticated `HttpLilaMemoryClient`, creates two test-owned memory records, executes one bounded backfill batch, verifies 2 embeddings and a durable COMPLETE checkpoint, verifies completed-request idempotency, and retrieves an indexed memory. The isolated Core composition uses native Ollama `/api/embed` with `nomic-embed-text` (768 dimensions). The shell requires route-only evidence that this endpoint was called; request bodies, memory text, credentials and vectors are never logged. Test-owned records are deleted during cleanup.
 
-Previous #145 HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22` passed Backend CI #46757315580 (387 passed, 2 skipped, 1 warning) and Android CI #46757315511 (7/7). The new HEAD `1a0aeec6` has its own pending exact-head runs above; do not transfer the previous PASS.
+The new exact-head runs are pending; no previous PASS is transferred to `616e7f3d`. On prior HEAD `1a0aeec6`, Backend CI #46767466092 passed; Android CI #46767466078 had a Maven Central HTTP 429 dependency failure in the unit-test job, while instrumentation passed and the live E2E remained active. This is an external dependency outage, not a confirmed source-test failure.
+
+PR #145 remains OPEN / Draft. PR #146 remains OPEN / Draft. Main is unchanged. No physical Android, user-Windows, live LM Studio/cloud-provider or SDXL GPU verification is implied.
+
+
 
 ## Latest durable backfill evidence — 2026-12-01
 

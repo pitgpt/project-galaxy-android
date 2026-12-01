@@ -1,6 +1,6 @@
 # ADR-0001: Canonical Lila identity owned by Lila Core
 
-**Status:** accepted; implemented and exact-head CI-tested in Draft PR #145 at HEAD `ea0859f61892ebee09c9e92176888434d49616bb`; not merged into main  
+**Status:** accepted; identity implementation was exact-head CI-tested at HEAD `ea0859f61892ebee09c9e92176888434d49616bb`. The current Draft PR #145 HEAD is `616e7f3d447935761f9e4b95edfefd7486932f64`; this memory E2E slice leaves identity code unchanged, but current exact-head Backend/Android CI is pending. Not merged into main.  
 **Date:** 2026-11-28  
 **Related:** docs/architecture/LILA_CORE_ARCHITECTURE.md, Draft PR #143, Draft PR #145
 
@@ -57,3 +57,12 @@ Acceptance still requires physical-device validation, user-Windows LM Studio and
 - Exact-head Backend CI #46326872686 PASS; exact-head Android CI #46326872679 PASS 7/7, including identity UI instrumentation and live Android/Core E2E with Ollama, llama.cpp, explicit fallback and ComfyUI CPU image history.
 - The Android CI run lasted 22m31s and completed below the 30-minute delay threshold.
 - Status remains Implemented + exact-head CI-tested in OPEN / Draft #145; not merged into main and not physical-device verified. Live LM Studio on user Windows, live cloud provider, SDXL GPU and Desktop executable remain unverified.
+
+
+## Latest branch verification — 2026-12-02
+
+- Current Draft PR #145 HEAD: `616e7f3d447935761f9e4b95edfefd7486932f64`; live compare with #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`: 58 ahead / 0 behind; merge base equals #132.
+- The canonical identity implementation and Android identity projection are unchanged by this memory-backfill E2E increment.
+- Previous identity exact-head evidence remains the successful run on `ea0859f61892ebee09c9e92176888434d49616bb`; do not transfer that PASS to the new branch HEAD.
+- Current exact-head Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) and Android CI [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) are IN PROGRESS.
+- PR #145 remains OPEN / Draft and is not merged into main. No physical-device identity or backup/restore acceptance is claimed.
