@@ -1097,7 +1097,7 @@ def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_pat
             "/v1/lila/memories/original-preference",
             headers=owner_a,
             json={
-                "content": "The original preference was cloud-first memory",
+                "content": "Nebula telescope calibration is the original memory",
                 "memory_type": "semantic",
                 "status": "confirmed",
             },
@@ -1117,12 +1117,12 @@ def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_pat
         missing_type = client.post(
             "/v1/lila/memories/original-preference/corrections",
             headers=owner_a,
-            json={"content": "The corrected preference is local-first memory"},
+            json={"content": "Local ComfyUI workflow records the corrected preference"},
         )
         assert missing_type.status_code == 422
 
         payload = {
-            "content": "The corrected preference is local-first memory",
+            "content": "Local ComfyUI workflow records the corrected preference",
             "memory_type": "semantic",
             "status": "confirmed",
             "confidence": 0.99,
@@ -1149,23 +1149,23 @@ def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_pat
     reopened = SqliteLilaStore(database_path, STORE_KEY)
     previous = asyncio.run(reopened.search_relevant_memories(
         principal_id="user-a",
-        query="cloud-first memory",
+        query="nebula telescope calibration",
         limit=5,
     ))
     current = asyncio.run(reopened.search_relevant_memories(
         principal_id="user-a",
-        query="local-first memory",
+        query="local ComfyUI workflow",
         limit=5,
     ))
     other_owner = asyncio.run(reopened.search_relevant_memories(
         principal_id="user-b",
-        query="cloud-first memory",
+        query="nebula telescope calibration",
         limit=5,
     ))
 
     assert len(previous) == 1
     assert previous[0].memory_id == "original-preference"
-    assert previous[0].content == "The original preference was cloud-first memory"
+    assert previous[0].content == "Nebula telescope calibration is the original memory"
     assert previous[0].status == "superseded"
     assert len(current) == 1
     assert current[0].memory_id == response["memory_id"]

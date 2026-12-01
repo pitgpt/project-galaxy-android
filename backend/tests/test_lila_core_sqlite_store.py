@@ -232,7 +232,7 @@ def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
         principal_id="owner-a",
         memory=MemorySnippet(
             memory_id="shared-memory",
-            content="original continuity preference",
+            content="nebula telescope calibration notes",
             status="confirmed",
             confidence=0.9,
         ),
@@ -249,7 +249,7 @@ def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
 
     replacement = MemorySnippet(
         memory_id="owner-a-correction",
-        content="corrected continuity preference",
+        content="local ComfyUI workflow settings",
         status="confirmed",
         confidence=0.99,
         links=(
@@ -267,12 +267,12 @@ def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
 
     previous = run(store.search_relevant_memories(
         principal_id="owner-a",
-        query="original continuity preference",
+        query="nebula telescope calibration notes",
         limit=5,
     ))
     corrected = run(store.search_relevant_memories(
         principal_id="owner-a",
-        query="corrected continuity preference",
+        query="local ComfyUI workflow settings",
         limit=5,
     ))
     other_owner = run(store.search_relevant_memories(
@@ -283,7 +283,7 @@ def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
 
     assert len(previous) == 1
     assert previous[0].memory_id == "shared-memory"
-    assert previous[0].content == "original continuity preference"
+    assert previous[0].content == "nebula telescope calibration notes"
     assert previous[0].status == "superseded"
     assert corrected == (replacement,)
     assert corrected[0].links == (
@@ -312,12 +312,12 @@ def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
     reopened = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     restored_previous = run(reopened.search_relevant_memories(
         principal_id="owner-a",
-        query="original continuity preference",
+        query="nebula telescope calibration notes",
         limit=5,
     ))
     restored_corrected = run(reopened.search_relevant_memories(
         principal_id="owner-a",
-        query="corrected continuity preference",
+        query="local ComfyUI workflow settings",
         limit=5,
     ))
     assert restored_previous[0].status == "superseded"
@@ -333,7 +333,7 @@ def test_memory_correction_rolls_back_both_records_on_partial_encryption_failure
         principal_id="owner",
         memory=MemorySnippet(
             memory_id="original",
-            content="original private continuity fact",
+            content="original nebula telescope calibration",
             status="confirmed",
         ),
     ))
@@ -354,7 +354,7 @@ def test_memory_correction_rolls_back_both_records_on_partial_encryption_failure
             previous_memory_id="original",
             replacement=MemorySnippet(
                 memory_id="replacement",
-                content="corrected private continuity fact",
+                content="corrected local workflow deployment",
                 links=(
                     MemoryLink(
                         target_memory_id="original",
@@ -367,12 +367,12 @@ def test_memory_correction_rolls_back_both_records_on_partial_encryption_failure
 
     previous = run(store.search_relevant_memories(
         principal_id="owner",
-        query="original private continuity fact",
+        query="original nebula telescope calibration",
         limit=5,
     ))
     replacement = run(store.search_relevant_memories(
         principal_id="owner",
-        query="corrected private continuity fact",
+        query="corrected local workflow deployment",
         limit=5,
     ))
     assert len(previous) == 1
