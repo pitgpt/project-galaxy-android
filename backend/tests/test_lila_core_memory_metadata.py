@@ -115,3 +115,119 @@ def test_memory_metadata_rejects_invalid_time_ranges_and_self_links():
             content="content",
             links=(MemoryLink(target_memory_id="memory-a", relation="related_to"),),
         )
+
+
+def test_memory_search_ranks_matching_records_by_typed_metadata(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    memories = (
+        MemorySnippet(
+            memory_id="confirmed-high",
+            content="shared retrieval phrase",
+            status="confirmed",
+            confidence=0.98,
+            importance=0.95,
+        ),
+        MemorySnippet(
+            memory_id="hypothesis-mid",
+            content="shared retrieval phrase",
+            status="hypothesis",
+            confidence=0.6,
+            importance=0.4,
+        ),
+        MemorySnippet(
+            memory_id="superseded-high",
+            content="shared retrieval phrase",
+            status="superseded",
+            confidence=0.99,
+            importance=1.0,
+        ),
+    )
+    for memory in memories:
+        run(store.save_memory(principal_id="owner", memory=memory))
+
+    results = run(store.search_relevant_memories(
+        principal_id="owner", query="shared retrieval phrase", limit=5
+    ))
+
+    assert [memory.memory_id for memory in results] == [
+        "confirmed-high",
+        "hypothesis-mid",
+        "superseded-high",
+    ]
+
+
+def test_memory_search_keeps_lexical_relevance_ahead_of_metadata(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="exact-superseded",
+            content="alpha beta gamma delta",
+            status="superseded",
+            confidence=0.0,
+            importance=0.0,
+        ),
+    ))
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="partial-confirmed",
+            content="alpha",
+            status="confirmed",
+            confidence=1.0,
+            importance=1.0,
+        ),
+    ))
+
+    results = run(store.search_relevant_memories(
+        principal_id="owner", query="alpha beta gamma delta", limit=5
+    ))
+
+    assert [memory.memory_id for memory in results] == [
+        "exact-superseded",
+        "partial-confirmed",
+    ]
+
+
+def test_memory_search_respects_validity_without_erasing_expired_history(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    common = {
+        "content": "shared temporal memory",
+        "status": "confirmed",
+        "confidence": 0.9,
+        "importance": 0.8,
+    }
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="currently-valid",
+            **common,
+            valid_from_epoch_millis=1,
+        ),
+    ))
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="expired-history",
+            **common,
+            valid_until_epoch_millis=1,
+        ),
+    ))
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="future-record",
+            **common,
+            valid_from_epoch_millis=9_999_999_999_999,
+        ),
+    ))
+
+    results = run(store.search_relevant_memories(
+        principal_id="owner", query="shared temporal memory", limit=5
+    ))
+
+    assert [memory.memory_id for memory in results] == [
+        "currently-valid",
+        "expired-history",
+    ]
+

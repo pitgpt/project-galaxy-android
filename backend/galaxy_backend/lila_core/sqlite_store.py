@@ -78,6 +78,18 @@ class SqliteLilaStore:
     _MAX_MEMORY_CANDIDATES = 256
     _MAX_MEMORY_TERMS = 256
     _MAX_QUERY_TERMS = 64
+    # Lexical relevance stays dominant; metadata provides a deterministic rerank.
+    _MEMORY_STATUS_RELEVANCE = {
+        "confirmed": 1.0,
+        "preference": 0.9,
+        "hypothesis": 0.65,
+        "unreviewed": 0.55,
+        "stale": 0.25,
+        "superseded": 0.10,
+    }
+    _MEMORY_LEXICAL_WEIGHT = 0.85
+    _MEMORY_METADATA_WEIGHT = 0.15
+    _MEMORY_EXPIRED_VALIDITY_WEIGHT = 0.60
 
     def __init__(self, database_path: str | Path, encryption_key: bytes) -> None:
         path = Path(database_path)
@@ -1206,6 +1218,34 @@ class SqliteLilaStore:
         owner_key = self._owner_key(principal_id)
         return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit)
 
+    @classmethod
+    def _memory_metadata_relevance(
+        cls, memory: MemorySnippet, *, now_epoch_millis: int
+    ) -> float | None:
+        """Return a bounded metadata score, or None before a record becomes valid.
+
+        Unknown confidence is neutral rather than zero. Expired records remain
+        searchable as history, but rank below records whose validity is current.
+        """
+        if (
+            memory.valid_from_epoch_millis is not None
+            and memory.valid_from_epoch_millis > now_epoch_millis
+        ):
+            return None
+
+        confidence = 0.5 if memory.confidence is None else memory.confidence
+        score = (
+            0.70 * cls._MEMORY_STATUS_RELEVANCE[memory.status]
+            + 0.20 * confidence
+            + 0.10 * memory.importance
+        )
+        if (
+            memory.valid_until_epoch_millis is not None
+            and memory.valid_until_epoch_millis < now_epoch_millis
+        ):
+            score *= cls._MEMORY_EXPIRED_VALIDITY_WEIGHT
+        return score
+
     def _search_memories_sync(
         self, owner_key: str, query: str, limit: int
     ) -> tuple[MemorySnippet, ...]:
@@ -1217,7 +1257,7 @@ class SqliteLilaStore:
         try:
             if not query_term_keys:
                 # Preserve empty-query behavior without scanning/decrypting all
-                # memories: only the newest bounded result window is needed.
+                # memories: metadata reranks only the newest bounded result window.
                 rows = connection.execute(
                     "SELECT memory_key, nonce, ciphertext, updated_at_ms "
                     "FROM lila_memories WHERE owner_key=? "
@@ -1272,6 +1312,7 @@ class SqliteLilaStore:
             connection.close()
 
         ranked: list[tuple[float, int, MemorySnippet]] = []
+        now_epoch_millis = int(time.time() * 1000)
         for row in rows:
             memory_key = str(row["memory_key"])
             memory = self._decode_memory(
@@ -1286,9 +1327,19 @@ class SqliteLilaStore:
                 overlap = len(query_term_set & memory_term_set)
                 if overlap == 0:
                     continue
-                score = overlap / len(query_term_set | memory_term_set)
+                lexical_score = overlap / len(query_term_set | memory_term_set)
             else:
-                score = 0.0
+                lexical_score = 0.0
+
+            metadata_score = self._memory_metadata_relevance(
+                memory, now_epoch_millis=now_epoch_millis
+            )
+            if metadata_score is None:
+                continue
+            score = (
+                self._MEMORY_LEXICAL_WEIGHT * lexical_score
+                + self._MEMORY_METADATA_WEIGHT * metadata_score
+            )
             ranked.append((score, int(row["updated_at_ms"]), memory))
 
         ranked.sort(key=lambda item: (-item[0], -item[1], item[2].memory_id))
