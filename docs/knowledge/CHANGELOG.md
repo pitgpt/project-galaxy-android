@@ -1,5 +1,13 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — isolate memory backfill control from chat quota
+
+- PR #145 commit [a55b7643](https://github.com/pitgpt/project-galaxy-android/commit/a55b7643a170f562751f87d1e3be7cc5a971b0c6) adds a separate owner-keyed API/control limiter for GET/POST `/v1/lila/memory/vector-backfill`: 30 requests/minute and 1,440/day, using Redis namespace `galaxy:lila:memory-backfill-api` in production.
+- Backfill status and batch control no longer consume the ordinary chat-turn quota. POST still uses the separate provider-egress budget (1 batch/minute, 32/day); busy/complete responses consume only the API/control budget.
+- Added regressions for chat-quota independence, separation of API/control and embedding budgets, and sanitized rate-limit responses.
+- Previous exact-head `bc462bc4` Backend CI #46731830171 and Android CI #46731830190 passed (7/7); the new `a55b7643` requires its own exact-head CI.
+- No schema migration, automatic worker, Android UI, production backfill, merge or target-environment verification is claimed.
+
 ## 2026-12-01 — authenticated and budgeted memory backfill control
 
 - PR #145 commits [44ee6f38](https://github.com/pitgpt/project-galaxy-android/commit/44ee6f38218da4aef28c3f578150114876a0bce2) and [bc462bc4](https://github.com/pitgpt/project-galaxy-android/commit/bc462bc432ed82458116829755e33b3a98dc0382) add owner-authenticated progress/run routes and a non-sensitive SQLite status projection to the existing Memory Engine.

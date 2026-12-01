@@ -1,14 +1,13 @@
 # Features Status
 
-## Authenticated, budgeted semantic-memory backfill control — 2026-12-01
+## Isolated memory backfill API/control quota — 2026-12-01
 
-- **Implemented in Draft PR #145** at HEAD `bc462bc432ed82458116829755e33b3a98dc0382`; not merged. Exact-head Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) are IN PROGRESS.
-- Adds owner-authenticated `GET/POST /v1/lila/memory/vector-backfill` over the existing schema-v10 checkpoint/lease implementation. GET returns only state, scanned/remaining counts and update time; POST executes one bounded batch of 1–16 records.
-- Provider egress has a separate shared Redis budget in production and process-local budget in development/tests: 1 batch/minute and 32/day per authenticated owner. Completed/active leases return idempotently without spending budget. No scheduler or background worker is added.
-- Backfill requires an explicit exact embedding dimension (`LILA_MEMORY_EMBEDDING_DIMENSIONS=1..4096`) matching the configured model. Existing semantic retrieval remains available when this optional setting is absent; the backfill endpoint fails closed.
-- Regression coverage includes auth, cross-owner isolation, restart/resume, status after completion, rate-limit redaction, missing-dimension rejection and profile-scoped SQLite lease recovery.
-- Previous HEAD `54d36206` passed Backend CI #46718605659 (375 passed, 2 skipped) and Android CI #46718606156 (7/7); those runs do not certify the current HEAD.
-
+- **Implemented in Draft PR #145** at HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6`; not merged. The current commit requires fresh exact-head Backend and Android CI.
+- GET and POST `/v1/lila/memory/vector-backfill` now use an independent owner-keyed API/control limiter: 30 requests/minute and 1,440/day. Production Redis namespace: `galaxy:lila:memory-backfill-api`.
+- Backfill status/control no longer consumes the ordinary model-turn limiter. POST also retains the distinct provider-egress budget of 1 batch/minute and 32/day (`galaxy:lila:memory-backfill)); busy/complete responses consume API budget but not embedding-batch budget.
+- Added regressions proving chat-quota exhaustion does not block status or batch control, API and provider budgets are separate, and limiter internals are redacted.
+- The previous exact HEAD `bc462bc4` passed Backend CI #46731830171 and Android CI #46731830190 (7/7). Do not transfer that evidence to `a55b7643`.
+- No Android progress UI, automatic worker, production backfill, merge, physical-device verification or user-Windows verification is claimed.
 
 ## Durable semantic-memory backfill — 2026-12-01
 

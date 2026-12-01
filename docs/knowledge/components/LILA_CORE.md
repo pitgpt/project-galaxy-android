@@ -1,18 +1,20 @@
 # Component: Lila Core
 
-## Authenticated backfill progress and explicit batch execution — 2026-12-01
+## Isolated memory backfill API/control and provider budgets — 2026-12-01
 
-Draft PR #145 HEAD `bc462bc432ed82458116829755e33b3a98dc0382` extends the existing schema-v10 Memory Engine without adding a second store or worker.
+Draft PR #145 HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6` extends the existing schema-v10 Memory Engine. The change adds no second store, service or worker.
 
-- `GET /v1/lila/memory/vector-backfill` requires the existing validated Bearer JWT. It derives the owner from the server-side principal, resolves the configured embedding profile, and returns only `state`, `scanned_count`, `remaining_count`, and `updated_at_epoch_millis`. Response is `Cache-Control: no-store`.
-- `POST /v1/lila/memory/vector-backfill` accepts only `batch_size` (1–16) and runs one explicit `SemanticMemorySearch.backfill_once` call. There is no implicit background job, unbounded loop or provider call on GET.
-- A separate owner-keyed Redis limiter in production and in-memory test/development limiter cap backfill at 1 batch/minute and 32 batches/day. The normal Lila request limiter remains separate. Rate-limit responses redact internal limiter details; a busy or completed lease is idempotent and does not spend the embedding budget.
-- The operator must set `LILA_MEMORY_EMBEDDING_DIMENSIONS` to the exact model output dimension (1–4096). It is deliberately optional for ordinary semantic retrieval; if absent, backfill status/run routes fail closed rather than guessing a model dimension.
-- The progress projection does not expose principal IDs, HMAC keys, cursor keys, lease digests/tokens, provider IDs, model IDs, URLs, plaintext memory or vector values. Stored vectors remain AES-GCM protected and profile/owner HMAC-scoped.
-- Provider failures return sanitized 503 with retry guidance; a lost lease caused by concurrent memory mutation returns 409 and requires a fresh status read. The durable checkpoint remains the recovery source after process restart.
+- Both `GET` and `POST /v1/lila/memory/vector-backfill` require the existing validated Bearer JWT and derive the owner exclusively from the authenticated server principal.
+- Both routes use a separate owner-keyed API/control limiter: **30 requests/minute and 1,440/day**, Redis namespace `galaxy:lila:memory-backfill-api` in production and an injected/process-local limiter in development/tests.
+- Neither route consumes the ordinary `lila_turn_rate_limiter`. Exhausting model-turn quota therefore does not block backfill progress reads or explicit maintenance control.
+- `POST` additionally uses the existing provider-egress budget: **1 batch/minute and 32/day**, Redis namespace `galaxy:lila:memory-backfill`. Busy/completed responses consume the API/control budget but do not spend the embedding-batch budget.
+- GET remains provider-free. POST still executes at most one explicit batch of 1–16 records; no scheduler, background loop or implicit provider egress is introduced.
+- API-limit responses are sanitized and retain only the safe `Retry-After` header. Limiter infrastructure failures fail closed with a generic 503.
+- The response projection remains limited to state/count/timestamp fields. Principal IDs, HMAC keys, cursor keys, lease data, provider/model IDs, endpoint URLs, plaintext memory and vector values are not exposed.
 
-**Current exact-head evidence:** Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) are still IN PROGRESS on `bc462bc`. Previous HEAD `54d36206` passed Backend #46718605659 (375 passed, 2 skipped) and Android #46718606156 (7/7); do not transfer that evidence to the current commit. PR #145 remains OPEN / Draft and is not merged.
+Regression coverage proves that a rejected chat-turn limiter does not block GET or POST, that the API/control limiter is independent from the provider batch budget, and that control-limit failures are redacted before reaching clients.
 
+**Prior exact-head evidence:** the immediately preceding code HEAD `bc462bc432ed82458116829755e33b3a98dc0382` completed Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) PASS and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) PASS (7/7 jobs). The new HEAD `a55b7643` requires its own exact-head Backend and Android CI; no result is transferred from the parent commit. PR #145 remains OPEN / Draft and is not merged.
 
 ## Durable owner-scoped semantic vector backfill — 2026-12-01
 

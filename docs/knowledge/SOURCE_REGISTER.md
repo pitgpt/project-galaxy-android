@@ -1,16 +1,15 @@
 # Source Register
 
-## Latest authenticated memory-backfill control evidence — 2026-12-01
+## Latest memory backfill quota-isolation evidence — 2026-12-01
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #145 Lila Core | `bc462bc432ed82458116829755e33b3a98dc0382` | 54/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Backend [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) IN PROGRESS; Android [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) IN PROGRESS |
-| #146 Knowledge Base, pre-refresh | `91716d0d87de74d09492db1fc06d0cee7498684b` | 57/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46719396762](https://github.com/pitgpt/project-galaxy-android/actions/runs/46719396762) PASS (3/3); this documentation commit supersedes that HEAD |
+| #145 Lila Core | `a55b7643a170f562751f87d1e3be7cc5a971b0c6` | 55/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Fresh Backend/Android runs must be checked for this SHA; predecessor `bc462bc4` passed Backend #46731830171 and Android #46731830190 (7/7) |
+| #146 Knowledge Base, pre-refresh | `77da120d92dfbd7107404d4314fc9c2599b77567` | 58/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android #46732254835 PASS (3/3); this documentation update supersedes that HEAD |
 
-The #145 code adds authenticated GET progress and one-batch POST control for the existing schema-v10 durable vector backfill. GET is read-only and provider-free. POST is capped at 16 memories and a separate per-owner budget of one batch/minute and 32/day. The profile dimension is explicitly configured; progress responses do not disclose owner IDs, cursors, lease data, provider IDs, model IDs or memory content.
+The new #145 slice adds an independent owner-keyed API/control budget for both backfill routes (30 requests/minute, 1,440/day; production Redis namespace `galaxy:lila:memory-backfill-api`). It is separate from the ordinary chat-turn quota and from the provider-egress batch budget (1 batch/minute, 32/day; namespace `galaxy:lila:memory-backfill`). Busy/complete POST responses consume the API/control budget but no embedding-batch budget. Limiter failures are redacted; Redis failures fail closed.
 
-The current #145 exact-head runs are pending; the prior HEAD `54d36206` passed Backend CI #46718605659 (375 passed, 2 skipped) and Android CI #46718606156 (7/7). Do not report the prior runs as current-head evidence.
-
+The prior #145 HEAD `bc462bc4` exact-head Backend and Android workflows completed PASS. No PASS is attributed to the new `a55b7643` until its own exact-head workflows finish.
 
 ## Latest durable backfill evidence — 2026-12-01
 
