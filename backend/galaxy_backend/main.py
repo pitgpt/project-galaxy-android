@@ -1736,7 +1736,7 @@ def create_app(
         payload: CoreTurnRequest,
         request: Request,
         user_id: Annotated[str, Depends(current_user)],
-        idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
+        idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
     ):
         service: CoreTurnService | None = request.app.state.lila_core_service
         if service is None:
@@ -1756,8 +1756,6 @@ def create_app(
             ) from exc
 
         try:
-            if idempotency_key is None:
-                return await service.handle(payload, principal_id=user_id)
             return await service.handle(
                 payload,
                 principal_id=user_id,

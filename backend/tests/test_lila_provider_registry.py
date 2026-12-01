@@ -1092,7 +1092,7 @@ def test_turn_requires_explicit_selection_when_owner_has_registered_providers(tm
         created = client.post("/v1/lila/providers", headers=auth(), json=create_payload())
         response = client.post(
             "/v1/lila/turns",
-            headers=auth(),
+            headers={**auth(), "Idempotency-Key": "00000000-0000-4000-8000-000000000901"},
             json={"conversation_id": "conversation-1", "message": "Привет"},
         )
 
@@ -1130,7 +1130,7 @@ def test_turn_does_not_silently_fallback_when_selected_provider_is_deleted(tmp_p
         deleted = client.delete("/v1/lila/providers/cloud-main", headers=auth())
         response = client.post(
             "/v1/lila/turns",
-            headers=auth(),
+            headers={**auth(), "Idempotency-Key": "00000000-0000-4000-8000-000000000902"},
             json={"conversation_id": "conversation-1", "message": "Продолжим"},
         )
 
@@ -1866,7 +1866,7 @@ def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path):
         )
         turn = client.post(
             "/v1/lila/turns",
-            headers=auth("a"),
+            headers={**auth("a"), "Idempotency-Key": "00000000-0000-4000-8000-000000000903"},
             json={
                 "conversation_id": "memory-chat",
                 "message": "Which language should you use?",

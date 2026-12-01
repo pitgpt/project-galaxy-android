@@ -189,12 +189,40 @@ def turn_payload(**extra):
     }
 
 
+def turn_headers(token: str = "user-a-token") -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Idempotency-Key": str(uuid4()),
+    }
+
+
 def test_lila_turn_requires_bearer_token():
     service, history, memories, adapter = build_service()
     limiter = RecordingTurnLimiter()
     with make_client(service, limiter) as client:
-        response = client.post("/v1/lila/turns", json=turn_payload())
+        response = client.post(
+            "/v1/lila/turns",
+            headers={"Idempotency-Key": str(uuid4())},
+            json=turn_payload(),
+        )
     assert response.status_code == 401
+    assert limiter.calls == []
+    assert history.calls == []
+    assert memories.calls == []
+    assert adapter.contexts == []
+
+
+def test_lila_turn_requires_idempotency_key_before_rate_limit_or_model():
+    service, history, memories, adapter = build_service()
+    limiter = RecordingTurnLimiter()
+    with make_client(service, limiter) as client:
+        response = client.post(
+            "/v1/lila/turns",
+            headers={"Authorization": "Bearer user-a-token"},
+            json=turn_payload(),
+        )
+
+    assert response.status_code == 422
     assert limiter.calls == []
     assert history.calls == []
     assert memories.calls == []
@@ -206,7 +234,7 @@ def test_lila_turn_rejects_invalid_bearer_token():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer invalid-token"},
+            headers=turn_headers("invalid-token"),
             json=turn_payload(),
         )
     assert response.status_code == 401
@@ -221,7 +249,7 @@ def test_lila_turn_uses_jwt_subject_and_returns_typed_avatar_events():
     with make_client(service, limiter) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
 
@@ -253,7 +281,7 @@ def test_client_cannot_supply_or_override_principal_id():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(principal_id="user-b"),
         )
     assert response.status_code == 422
@@ -267,12 +295,12 @@ def test_same_conversation_id_is_scoped_by_authenticated_user():
     with make_client(service) as client:
         first = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers("user-a-token"),
             json=turn_payload(),
         )
         second = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-b-token"},
+            headers=turn_headers("user-b-token"),
             json=turn_payload(),
         )
 
@@ -299,7 +327,7 @@ def test_lila_turn_fails_closed_when_service_is_not_configured():
     with make_client() as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 503
@@ -313,7 +341,7 @@ def test_provider_failure_is_sanitized_at_api_boundary():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 503
@@ -334,7 +362,7 @@ def test_invalid_provider_output_is_sanitized_as_bad_gateway():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 502
@@ -353,7 +381,7 @@ def test_provider_response_for_another_conversation_is_sanitized():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 502
@@ -373,7 +401,7 @@ def test_lila_turn_rate_limit_rejects_before_context_or_model():
     with make_client(service, limiter) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
 
@@ -391,7 +419,7 @@ def test_lila_turn_rate_limiter_backend_failure_is_sanitized():
     with make_client(service, limiter) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
 
@@ -1050,7 +1078,7 @@ def test_lila_turn_response_contains_core_owned_identity_revision():
     with make_client(service=service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json={"conversation_id": "identity-chat", "message": "Привет"},
         )
 
