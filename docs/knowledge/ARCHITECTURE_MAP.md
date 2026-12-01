@@ -1,5 +1,19 @@
 # Architecture Map
 
+## Memory backfill control flow — 2026-12-01
+
+The backfill control surface is part of the existing Lila Core backend; it does not create an independent memory service:
+
+1. Android or another authorized client calls the authenticated Core API with its existing Bearer JWT.
+2. Core derives the principal from JWT validation. The client cannot choose an owner ID or embedding profile.
+3. GET reads the existing SQLite checkpoint and counts remaining unindexed records for that owner and exact HMAC-scoped embedding profile. It performs no provider egress.
+4. POST validates a batch size of 1–16, checks a separate per-owner budget (1 batch/minute, 32/day), then invokes exactly one existing `SemanticMemorySearch.backfill_once` operation.
+5. The existing store claims a five-minute lease, decrypts owner-scoped records, calls the configured provider-neutral embedding adapter, persists AES-GCM vectors, and advances the HMAC checkpoint with lease compare-and-set.
+6. A later explicit POST resumes from the durable cursor. Active leases return busy; completed profiles return complete without another provider request or budget charge.
+
+The exact vector dimension is an operator setting, `LILA_MEMORY_EMBEDDING_DIMENSIONS`; no model-specific dimension is guessed. Status responses contain only state/count/timestamp fields. Production rate limiting uses a dedicated Redis namespace, isolated from chat-turn quota. No background worker, automatic scheduler, Android-side provider credential or second database is introduced.
+
+
 ## 1. Системная модель
 
 Project Galaxy — экосистема и продуктовая платформа. Lila Core — единое интеллектуальное ядро. Galaxy Android и будущий Lila Desktop — клиентские приложения. Локальные/облачные LLM и мультимодальные сервисы — заменяемые исполнители и инструменты, а не отдельные владельцы личности.

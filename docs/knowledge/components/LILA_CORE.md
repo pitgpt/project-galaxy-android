@@ -1,5 +1,19 @@
 # Component: Lila Core
 
+## Authenticated backfill progress and explicit batch execution — 2026-12-01
+
+Draft PR #145 HEAD `bc462bc432ed82458116829755e33b3a98dc0382` extends the existing schema-v10 Memory Engine without adding a second store or worker.
+
+- `GET /v1/lila/memory/vector-backfill` requires the existing validated Bearer JWT. It derives the owner from the server-side principal, resolves the configured embedding profile, and returns only `state`, `scanned_count`, `remaining_count`, and `updated_at_epoch_millis`. Response is `Cache-Control: no-store`.
+- `POST /v1/lila/memory/vector-backfill` accepts only `batch_size` (1–16) and runs one explicit `SemanticMemorySearch.backfill_once` call. There is no implicit background job, unbounded loop or provider call on GET.
+- A separate owner-keyed Redis limiter in production and in-memory test/development limiter cap backfill at 1 batch/minute and 32 batches/day. The normal Lila request limiter remains separate. Rate-limit responses redact internal limiter details; a busy or completed lease is idempotent and does not spend the embedding budget.
+- The operator must set `LILA_MEMORY_EMBEDDING_DIMENSIONS` to the exact model output dimension (1–4096). It is deliberately optional for ordinary semantic retrieval; if absent, backfill status/run routes fail closed rather than guessing a model dimension.
+- The progress projection does not expose principal IDs, HMAC keys, cursor keys, lease digests/tokens, provider IDs, model IDs, URLs, plaintext memory or vector values. Stored vectors remain AES-GCM protected and profile/owner HMAC-scoped.
+- Provider failures return sanitized 503 with retry guidance; a lost lease caused by concurrent memory mutation returns 409 and requires a fresh status read. The durable checkpoint remains the recovery source after process restart.
+
+**Current exact-head evidence:** Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) are still IN PROGRESS on `bc462bc`. Previous HEAD `54d36206` passed Backend #46718605659 (375 passed, 2 skipped) and Android #46718606156 (7/7); do not transfer that evidence to the current commit. PR #145 remains OPEN / Draft and is not merged.
+
+
 ## Durable owner-scoped semantic vector backfill — 2026-12-01
 
 PR #145 current code HEAD: [54d36206b31770c559c0a6644e505eae3c62e23a](https://github.com/pitgpt/project-galaxy-android/commit/54d36206b31770c559c0a6644e505eae3c62e23a), OPEN / Draft, 52 ahead / 0 behind live base #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. PR metadata still carries stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare confirms the actual merge base is current #132 HEAD.

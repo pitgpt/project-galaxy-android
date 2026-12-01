@@ -1,5 +1,14 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 — authenticated and budgeted memory backfill control
+
+- PR #145 commits [44ee6f38](https://github.com/pitgpt/project-galaxy-android/commit/44ee6f38218da4aef28c3f578150114876a0bce2) and [bc462bc4](https://github.com/pitgpt/project-galaxy-android/commit/bc462bc432ed82458116829755e33b3a98dc0382) add owner-authenticated progress/run routes and a non-sensitive SQLite status projection to the existing Memory Engine.
+- GET reports progress without provider egress. POST executes one batch of up to 16 records and uses a separate owner budget (1/minute, 32/day); completed/active leases are idempotent.
+- Exact model output dimension is operator-configured through `LILA_MEMORY_EMBEDDING_DIMENSIONS`; no default is guessed. Backfill fails closed when it is absent while normal semantic retrieval remains available.
+- Added API auth/owner/restart/budget tests, SQLite lease/status recovery tests and deployment configuration validation. Exact-head Backend CI #46731830171 and Android CI #46731830190 are IN PROGRESS; no current-HEAD PASS is claimed.
+- Prior HEAD `54d36206` completed Backend CI #46718605659 (375 passed, 2 skipped) and Android CI #46718606156 (7/7). No merge, automatic worker, production backfill or physical-device verification is claimed.
+
+
 ## 2026-12-01 — durable owner-scoped semantic memory backfill
 
 - PR #145 commit [54d36206](https://github.com/pitgpt/project-galaxy-android/commit/54d36206b31770c559c0a6644e505eae3c62e23a) adds SQLite schema v10 checkpoint storage, keyed leases, bounded 16-record batches and restartable backfill through the existing SemanticMemorySearch/SqliteLilaStore.
