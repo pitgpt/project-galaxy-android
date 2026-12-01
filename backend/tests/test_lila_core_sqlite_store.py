@@ -464,7 +464,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -865,7 +865,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
     assert page[1].identity_revision is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert "identity_revision" in columns
     database.close()
@@ -910,7 +910,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -952,7 +952,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
     database.close()
 
 
@@ -1013,3 +1013,179 @@ def test_legacy_idempotent_turn_replay_is_explicitly_unattributed(tmp_path):
     ))
     assert cursor is None
     assert history[-1].identity_revision is None
+
+
+def test_memory_vectors_are_encrypted_owner_scoped_profile_bound_and_survive_recreation(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    memory = MemorySnippet(
+        memory_id="vector-memory",
+        content="private semantic vector source phrase",
+    )
+    store = SqliteLilaStore(path, KEY)
+    run(store.save_memory(principal_id="owner-a", memory=memory))
+    saved = run(store.save_memory_vectors(
+        principal_id="owner-a",
+        embeddings=((memory, (0.125, 0.875)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v1",
+    ))
+    assert saved == ("vector-memory",)
+
+    reopened = SqliteLilaStore(path, KEY)
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=(memory,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v1",
+        dimensions=2,
+    )) == {"vector-memory": (0.125, 0.875)}
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-b",
+        memories=(memory,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v1",
+        dimensions=2,
+    )) == {}
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=(memory,),
+        provider_id="cloud:memory-embedding:fedcba9876543210",
+        model_id="nomic-embed-text-v1",
+        dimensions=2,
+    )) == {}
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=(memory,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v2",
+        dimensions=2,
+    )) == {}
+
+    database_bytes = b"".join(
+        candidate.read_bytes()
+        for candidate in (
+            path,
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        )
+        if candidate.exists()
+    )
+    for private_value in (
+        b"private semantic vector source phrase",
+        b"0.125,0.875",
+        b"nomic-embed-text-v1",
+        b"local:memory-embedding",
+    ):
+        assert private_value not in database_bytes
+
+
+def test_memory_vector_index_invalidates_updates_and_rejects_stale_backfill(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    original = MemorySnippet(memory_id="mutable-memory", content="original source")
+    run(store.save_memory(principal_id="owner", memory=original))
+    run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((original, (1.0, 0.0)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    ))
+
+    replacement = MemorySnippet(
+        memory_id="mutable-memory",
+        content="corrected source",
+    )
+    run(store.save_memory(principal_id="owner", memory=replacement))
+    assert run(store.load_memory_vectors(
+        principal_id="owner",
+        memories=(replacement,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+        dimensions=2,
+    )) == {}
+
+    # A slow embedding request based on the old snapshot cannot repopulate stale data.
+    assert run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((original, (1.0, 0.0)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    )) == ()
+    assert run(store.load_memory_vectors(
+        principal_id="owner",
+        memories=(replacement,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+        dimensions=2,
+    )) == {}
+
+
+def test_memory_vector_ciphertext_tampering_fails_closed(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(memory_id="tampered-vector", content="tamper source")
+    run(store.save_memory(principal_id="owner", memory=memory))
+    run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((memory, (0.6, 0.8)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    ))
+
+    owner_key = store._owner_key("owner")
+    memory_key = store._resource_key("memory", memory.memory_id, 128)
+    database = sqlite3.connect(path)
+    try:
+        row = database.execute(
+            "SELECT profile_key, ciphertext FROM lila_memory_vectors "
+            "WHERE owner_key=? AND memory_key=?",
+            (owner_key, memory_key),
+        ).fetchone()
+        assert row is not None
+        corrupted = bytearray(row[1])
+        corrupted[0] ^= 0x01
+        database.execute(
+            "UPDATE lila_memory_vectors SET ciphertext=? "
+            "WHERE owner_key=? AND memory_key=? AND profile_key=?",
+            (bytes(corrupted), owner_key, memory_key, row[0]),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_memory_vectors(
+            principal_id="owner",
+            memories=(memory,),
+            provider_id="local:memory-embedding:0123456789abcdef",
+            model_id="embed-v1",
+            dimensions=2,
+        ))
+
+
+def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(memory_id="legacy-vector-memory", content="legacy memory survives")
+    run(original.save_memory(principal_id="owner", memory=memory))
+
+    database = sqlite3.connect(path)
+    database.execute("DROP TABLE lila_memory_vectors")
+    database.execute("PRAGMA user_version=8")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    run(migrated.initialize())
+    record = run(migrated.get_memory(
+        principal_id="owner",
+        memory_id="legacy-vector-memory",
+    ))
+    assert record is not None
+    assert record.memory.content == "legacy memory survives"
+
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert database.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
+    ).fetchone() is not None
+    database.close()

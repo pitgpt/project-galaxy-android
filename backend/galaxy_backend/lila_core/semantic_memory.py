@@ -22,6 +22,31 @@ class RecentMemoryReader(Protocol):
         ...
 
 
+class PersistentMemoryVectorStore(Protocol):
+    """Encrypted, owner-scoped vector cache implemented by the canonical Lila store."""
+
+    async def load_memory_vectors(
+        self,
+        *,
+        principal_id: str,
+        memories: Sequence[MemorySnippet],
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> dict[str, tuple[float, ...]]:
+        ...
+
+    async def save_memory_vectors(
+        self,
+        *,
+        principal_id: str,
+        embeddings: Sequence[tuple[MemorySnippet, Sequence[float]]],
+        provider_id: str,
+        model_id: str,
+    ) -> Sequence[str]:
+        ...
+
+
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if not left or len(left) != len(right):
         raise EmbeddingAdapterContractError(
@@ -41,11 +66,11 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
 
 
 class SemanticMemorySearch:
-    """Embed a query and a small recent owner-only window; never persist vectors.
+    """Hybrid retrieval with a bounded, encrypted persistent vector cache.
 
-    This is the first semantic retrieval stage. It deliberately avoids a
-    plaintext or unencrypted vector index. A later encrypted persistent index
-    can replace the bounded recent scan without changing the adapter contract.
+    Only the query and missing recent candidates are sent to the embedding
+    provider. Cached vectors are scoped to the authenticated owner and exact
+    provider/model/dimension profile; plaintext vectors are never persisted.
     """
 
     def __init__(
@@ -98,13 +123,76 @@ class SemanticMemorySearch:
         if not candidates:
             return ()
 
-        vectors = validate_embedding_vectors(
-            await self._adapter.embed((query, *(item.content for item in candidates))),
-            expected_count=len(candidates) + 1,
-        )
-        query_vector = vectors[0]
+        load_vectors = getattr(self._reader, "load_memory_vectors", None)
+        save_vectors = getattr(self._reader, "save_memory_vectors", None)
+        vectors_by_id: dict[str, tuple[float, ...]] = {}
+
+        if callable(load_vectors) and callable(save_vectors):
+            query_vector = validate_embedding_vectors(
+                await self._adapter.embed((query,)),
+                expected_count=1,
+            )[0]
+            cached = await load_vectors(
+                principal_id=principal_id,
+                memories=candidates,
+                provider_id=self._adapter.provider_id,
+                model_id=self._adapter.model_id,
+                dimensions=len(query_vector),
+            )
+            for memory in candidates:
+                vector = cached.get(memory.memory_id)
+                if vector is None:
+                    continue
+                normalized = validate_embedding_vectors(
+                    (vector,),
+                    expected_count=1,
+                )[0]
+                if len(normalized) == len(query_vector):
+                    vectors_by_id[memory.memory_id] = normalized
+
+            missing = tuple(
+                memory for memory in candidates
+                if memory.memory_id not in vectors_by_id
+            )
+            if missing:
+                generated = validate_embedding_vectors(
+                    await self._adapter.embed(tuple(memory.content for memory in missing)),
+                    expected_count=len(missing),
+                )
+                if any(len(vector) != len(query_vector) for vector in generated):
+                    raise EmbeddingAdapterContractError(
+                        "Embedding provider changed vector dimensions within one profile"
+                    )
+                saved_ids = set(
+                    await save_vectors(
+                        principal_id=principal_id,
+                        embeddings=tuple(zip(missing, generated, strict=True)),
+                        provider_id=self._adapter.provider_id,
+                        model_id=self._adapter.model_id,
+                    )
+                )
+                for memory, vector in zip(missing, generated, strict=True):
+                    # A concurrent memory correction may invalidate the candidate
+                    # while the provider request is in flight. Only rank vectors
+                    # the store confirms it persisted against the current content.
+                    if memory.memory_id in saved_ids:
+                        vectors_by_id[memory.memory_id] = vector
+        else:
+            generated = validate_embedding_vectors(
+                await self._adapter.embed((query, *(item.content for item in candidates))),
+                expected_count=len(candidates) + 1,
+            )
+            query_vector = generated[0]
+            vectors_by_id = {
+                memory.memory_id: vector
+                for memory, vector in zip(candidates, generated[1:], strict=True)
+            }
+
         ranked = []
-        for memory, vector in zip(candidates, vectors[1:], strict=True):
+        for memory in candidates:
+            vector = vectors_by_id.get(memory.memory_id)
+            if vector is None:
+                continue
             similarity = cosine_similarity(query_vector, vector)
             confidence = 0.5 if memory.confidence is None else memory.confidence
             ranked.append(

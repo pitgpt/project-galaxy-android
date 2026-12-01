@@ -37,7 +37,17 @@ Core не обязан быть одной конкретной языковой
 
 После первичного owner-scoped поиска Core выполняет ограниченное одношаговое раскрытие типизированных связей найденных записей. Каждая цель загружается повторно через API того же аутентифицированного владельца; идентификаторы памяти не передаются модели. В контекст добавляются только явно помеченные отношения и содержимое связанной записи. Связь `supersedes` не возвращает устаревшую запись в активный контекст, а записи со статусом `superseded` исключаются. Связи `contradicts` сохраняются как явное противоречие, а не сливаются в один факт.
 
-Раскрытие ограничено фиксированным числом рёбер и одной глубиной, чтобы циклы и большие графы не раздували контекст. Все фрагменты и связи остаются недоверенными данными, отделёнными от системной идентичности и инструкций. Семантический поиск и долговременный vector index остаются следующим отдельным этапом.
+Раскрытие ограничено фиксированным числом рёбер и одной глубиной, чтобы циклы и большие графы не раздували контекст. Все фрагменты и связи остаются недоверенными данными, отделёнными от системной идентичности и инструкций.
+
+### Persistent semantic vectors
+
+- Backend schema 9 adds `lila_memory_vectors` to the existing `SqliteLilaStore`; vectors are encrypted with the same AES-GCM key hierarchy as memory content. Owner, memory and profile identifiers are HMAC-derived. Provider/model identifiers, source text and vector values are not stored in plaintext.
+- The profile namespace binds provider type, a one-way endpoint fingerprint, configured model ID and vector dimensions. A model or dimension change causes a cache miss and bounded re-embedding; at most four profiles are retained per memory.
+- `SemanticMemorySearch` embeds the query on each request, loads matching encrypted vectors for the current bounded recent window (maximum 31 records), and lazily backfills only missing candidates. Existing candidate vectors are reused across requests and process restarts.
+- Memory updates invalidate cached vectors. A backfill completed after a concurrent correction is rejected by comparing an owner-bound HMAC of the current source content. Superseding a memory removes its cached vector; deleting a memory cascades to its vector rows.
+- Schema 8→9 is additive and preserves existing memories/history. This slice does not perform an unbounded historical backfill: semantic candidate discovery still begins with the 31 most recently updated owner-scoped memories. Broader indexed-history retrieval and consolidation remain future work.
+
+## 3. Функциональные контуры Lila Core
 
 ### Поиск и ранжирование памяти
 

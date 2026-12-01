@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sqlite3
@@ -75,8 +76,10 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 8
+    _SCHEMA_VERSION = 9
     _NONCE_BYTES = 12
+    _MAX_MEMORY_VECTOR_DIMENSIONS = 4_096
+    _MAX_MEMORY_VECTOR_PROFILES = 4
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
     _MAX_MEMORY_TERMS = 256
@@ -195,7 +198,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, 6, 7, self._SCHEMA_VERSION}:
+                elif version not in {1, 2, 3, 4, 5, 6, 7, 8, self._SCHEMA_VERSION}:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -220,6 +223,31 @@ class SqliteLilaStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_lila_memory_terms_owner_memory "
                     "ON lila_memory_terms(owner_key, memory_key)"
+                )
+                # Version 9 adds a persistent semantic index. Profile and source
+                # identifiers are owner-bound HMACs; vector values remain encrypted.
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_memory_vectors (
+                        owner_key TEXT NOT NULL,
+                        memory_key TEXT NOT NULL,
+                        profile_key TEXT NOT NULL CHECK(
+                            length(profile_key)=64 AND profile_key NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        source_digest TEXT NOT NULL CHECK(
+                            length(source_digest)=64 AND source_digest NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        nonce BLOB NOT NULL CHECK(length(nonce)=12),
+                        ciphertext BLOB NOT NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY(owner_key, memory_key, profile_key),
+                        FOREIGN KEY(owner_key, memory_key)
+                            REFERENCES lila_memories(owner_key, memory_key)
+                            ON DELETE CASCADE
+                    ) WITHOUT ROWID"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lila_memory_vectors_owner_profile "
+                    "ON lila_memory_vectors(owner_key, profile_key, memory_key)"
                 )
                 # Version 3 stores encrypted, replayable results for authenticated
                 # idempotency keys. Raw keys, messages, and responses are never indexed.
@@ -1192,6 +1220,11 @@ class SqliteLilaStore:
                       nonce=excluded.nonce, ciphertext=excluded.ciphertext, updated_at_ms=excluded.updated_at_ms""",
                     (owner_key, memory_key, nonce, ciphertext, now, now),
                 )
+                # Content updates invalidate every cached embedding for this memory.
+                connection.execute(
+                    "DELETE FROM lila_memory_vectors WHERE owner_key=? AND memory_key=?",
+                    (owner_key, memory_key),
+                )
                 connection.execute(
                     "DELETE FROM lila_memory_terms WHERE owner_key=? AND memory_key=?",
                     (owner_key, memory_key),
@@ -1325,6 +1358,10 @@ class SqliteLilaStore:
                 if updated.rowcount != 1:
                     raise RuntimeError("The previous memory changed during correction")
 
+                connection.execute(
+                    "DELETE FROM lila_memory_vectors WHERE owner_key=? AND memory_key=?",
+                    (owner_key, previous_key),
+                )
                 connection.execute(
                     """INSERT INTO lila_memories(
                         owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms
@@ -1482,6 +1519,320 @@ class SqliteLilaStore:
                 continue
             memories.append(memory)
         return tuple(memories)
+
+    def _embedding_profile_key(
+        self,
+        owner_key: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> str:
+        if (
+            not isinstance(provider_id, str)
+            or not provider_id.strip()
+            or len(provider_id) > 128
+            or not isinstance(model_id, str)
+            or not model_id.strip()
+            or len(model_id) > 256
+            or isinstance(dimensions, bool)
+            or not isinstance(dimensions, int)
+            or not 1 <= dimensions <= self._MAX_MEMORY_VECTOR_DIMENSIONS
+        ):
+            raise ValueError("memory embedding profile is invalid")
+        material = (
+            provider_id.encode("utf-8")
+            + b"\0"
+            + model_id.encode("utf-8")
+            + b"\0"
+            + str(dimensions).encode("ascii")
+        )
+        return hmac.new(
+            self._index_key,
+            b"memory-embedding-profile-v1\0"
+            + owner_key.encode("ascii")
+            + b"\0"
+            + material,
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _memory_vector_source_digest(self, owner_key: str, content: str) -> str:
+        return hmac.new(
+            self._index_key,
+            b"memory-embedding-source-v1\0"
+            + owner_key.encode("ascii")
+            + b"\0"
+            + content.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    @staticmethod
+    def _validate_memory_vector(vector: Sequence[float]) -> tuple[float, ...]:
+        if (
+            isinstance(vector, (str, bytes))
+            or not isinstance(vector, Sequence)
+            or not 1 <= len(vector) <= SqliteLilaStore._MAX_MEMORY_VECTOR_DIMENSIONS
+        ):
+            raise ValueError("memory embedding vector dimensions are invalid")
+        values: list[float] = []
+        for component in vector:
+            if isinstance(component, bool) or not isinstance(component, (int, float)):
+                raise ValueError("memory embedding vector contains a non-numeric value")
+            value = float(component)
+            if not math.isfinite(value):
+                raise ValueError("memory embedding vector contains a non-finite value")
+            values.append(value)
+        return tuple(values)
+
+    async def load_memory_vectors(
+        self,
+        *,
+        principal_id: str,
+        memories: Sequence[MemorySnippet],
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> dict[str, tuple[float, ...]]:
+        """Load encrypted vectors matching one owner's exact embedding profile."""
+        if isinstance(memories, (str, bytes)) or not isinstance(memories, Sequence):
+            raise ValueError("memory vector candidates must be a sequence")
+        validated = tuple(MemorySnippet.model_validate(memory) for memory in memories)
+        if len(validated) > self._MAX_SEMANTIC_CANDIDATES:
+            raise ValueError("memory vector candidate count exceeds the supported bound")
+        memory_ids = tuple(memory.memory_id for memory in validated)
+        if len(set(memory_ids)) != len(memory_ids):
+            raise ValueError("memory vector candidates must have unique identifiers")
+        if not validated:
+            return {}
+
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        candidates = tuple(
+            (
+                memory.memory_id,
+                self._resource_key("memory", memory.memory_id, 128),
+                self._memory_vector_source_digest(owner_key, memory.content),
+            )
+            for memory in validated
+        )
+        return await asyncio.to_thread(
+            self._load_memory_vectors_sync,
+            owner_key,
+            profile_key,
+            dimensions,
+            candidates,
+        )
+
+    def _load_memory_vectors_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        dimensions: int,
+        candidates: tuple[tuple[str, str, str], ...],
+    ) -> dict[str, tuple[float, ...]]:
+        connection = self._connect()
+        try:
+            vectors: dict[str, tuple[float, ...]] = {}
+            for memory_id, memory_key, source_digest in candidates:
+                row = connection.execute(
+                    "SELECT source_digest, nonce, ciphertext FROM lila_memory_vectors "
+                    "WHERE owner_key=? AND memory_key=? AND profile_key=?",
+                    (owner_key, memory_key, profile_key),
+                ).fetchone()
+                if row is None or not hmac.compare_digest(
+                    str(row["source_digest"]), source_digest
+                ):
+                    continue
+                plaintext = self._decrypt(
+                    row["nonce"],
+                    row["ciphertext"],
+                    self._aad(
+                        "memory_embedding", owner_key, memory_key, profile_key
+                    ),
+                )
+                try:
+                    payload = json.loads(plaintext.decode("utf-8"))
+                    if (
+                        not isinstance(payload, dict)
+                        or type(payload.get("schema_version")) is not int
+                        or payload["schema_version"] != 1
+                        or type(payload.get("dimensions")) is not int
+                        or payload["dimensions"] != dimensions
+                    ):
+                        raise ValueError("invalid vector payload metadata")
+                    vector = self._validate_memory_vector(payload.get("vector"))
+                    if len(vector) != dimensions:
+                        raise ValueError("vector dimension does not match its profile")
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory vector failed validation"
+                    ) from None
+                vectors[memory_id] = vector
+            return vectors
+        finally:
+            connection.close()
+
+    async def save_memory_vectors(
+        self,
+        *,
+        principal_id: str,
+        embeddings: Sequence[tuple[MemorySnippet, Sequence[float]]],
+        provider_id: str,
+        model_id: str,
+    ) -> tuple[str, ...]:
+        """Persist a bounded batch only while its source memories are unchanged."""
+        if isinstance(embeddings, (str, bytes)) or not isinstance(embeddings, Sequence):
+            raise ValueError("memory embeddings must be a sequence")
+        values = tuple(embeddings)
+        if len(values) > self._MAX_SEMANTIC_CANDIDATES:
+            raise ValueError("memory embedding batch exceeds the supported bound")
+        if not values:
+            return ()
+
+        records = []
+        seen_ids: set[str] = set()
+        dimensions: int | None = None
+        owner_key = self._owner_key(principal_id)
+        for item in values:
+            try:
+                raw_memory, raw_vector = item
+            except (TypeError, ValueError):
+                raise ValueError("memory embedding entries must contain a memory and vector") from None
+            memory = MemorySnippet.model_validate(raw_memory)
+            if memory.memory_id in seen_ids:
+                raise ValueError("memory embedding batch contains duplicate identifiers")
+            seen_ids.add(memory.memory_id)
+            vector = self._validate_memory_vector(raw_vector)
+            if dimensions is None:
+                dimensions = len(vector)
+            elif len(vector) != dimensions:
+                raise ValueError("memory embedding batch has inconsistent dimensions")
+            records.append(
+                (
+                    memory.memory_id,
+                    self._resource_key("memory", memory.memory_id, 128),
+                    self._memory_vector_source_digest(owner_key, memory.content),
+                    vector,
+                )
+            )
+
+        await self.initialize()
+        assert dimensions is not None
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        return await asyncio.to_thread(
+            self._save_memory_vectors_sync,
+            owner_key,
+            profile_key,
+            dimensions,
+            tuple(records),
+        )
+
+    def _save_memory_vectors_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        dimensions: int,
+        records: tuple[tuple[str, str, str, tuple[float, ...]], ...],
+    ) -> tuple[str, ...]:
+        connection = self._connect()
+        saved: list[str] = []
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                now = time.time_ns() // 1_000_000
+                for memory_id, memory_key, source_digest, vector in records:
+                    row = connection.execute(
+                        "SELECT nonce, ciphertext FROM lila_memories "
+                        "WHERE owner_key=? AND memory_key=?",
+                        (owner_key, memory_key),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    current = self._decode_memory(
+                        owner_key, memory_key, row["nonce"], row["ciphertext"]
+                    )
+                    if self._resource_key("memory", current.memory_id, 128) != memory_key:
+                        raise LilaStoreIntegrityError(
+                            "Stored Lila memory identifier does not match its authenticated index"
+                        )
+                    if (
+                        current.status == "superseded"
+                        or not hmac.compare_digest(
+                            self._memory_vector_source_digest(owner_key, current.content),
+                            source_digest,
+                        )
+                    ):
+                        continue
+
+                    payload = json.dumps(
+                        {
+                            "schema_version": 1,
+                            "dimensions": dimensions,
+                            "vector": list(vector),
+                        },
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    nonce, ciphertext = self._encrypt(
+                        payload,
+                        self._aad(
+                            "memory_embedding", owner_key, memory_key, profile_key
+                        ),
+                    )
+                    connection.execute(
+                        """INSERT INTO lila_memory_vectors(
+                            owner_key, memory_key, profile_key, source_digest,
+                            nonce, ciphertext, updated_at_ms
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(owner_key, memory_key, profile_key) DO UPDATE SET
+                            source_digest=excluded.source_digest,
+                            nonce=excluded.nonce,
+                            ciphertext=excluded.ciphertext,
+                            updated_at_ms=excluded.updated_at_ms""",
+                        (
+                            owner_key,
+                            memory_key,
+                            profile_key,
+                            source_digest,
+                            nonce,
+                            ciphertext,
+                            now,
+                        ),
+                    )
+                    saved.append(memory_id)
+
+                    profile_rows = connection.execute(
+                        "SELECT profile_key FROM lila_memory_vectors "
+                        "WHERE owner_key=? AND memory_key=? "
+                        "ORDER BY updated_at_ms DESC, profile_key ASC",
+                        (owner_key, memory_key),
+                    ).fetchall()
+                    if len(profile_rows) > self._MAX_MEMORY_VECTOR_PROFILES:
+                        keep = {profile_key}
+                        for profile_row in profile_rows:
+                            candidate_key = str(profile_row["profile_key"])
+                            if candidate_key != profile_key and len(keep) < self._MAX_MEMORY_VECTOR_PROFILES:
+                                keep.add(candidate_key)
+                        for profile_row in profile_rows:
+                            candidate_key = str(profile_row["profile_key"])
+                            if candidate_key not in keep:
+                                connection.execute(
+                                    "DELETE FROM lila_memory_vectors "
+                                    "WHERE owner_key=? AND memory_key=? AND profile_key=?",
+                                    (owner_key, memory_key, candidate_key),
+                                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+        return tuple(saved)
 
     @classmethod
     def _memory_metadata_relevance(

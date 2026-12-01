@@ -1,6 +1,7 @@
 """Bounded provider-neutral embedding adapters for Lila Core memory retrieval."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Sequence
@@ -364,7 +365,12 @@ class ManagedEmbeddingAdapter:
 
     @property
     def provider_id(self) -> str:
-        return self._config.provider_id
+        # Keep cache namespaces distinct across provider type and endpoint without
+        # persisting or exposing the configured URL.
+        endpoint_fingerprint = hashlib.sha256(
+            self._config.base_url.rstrip("/").encode("utf-8")
+        ).hexdigest()[:16]
+        return f"{self._provider_type}:{self._config.provider_id}:{endpoint_fingerprint}"
 
     @property
     def model_id(self) -> str:

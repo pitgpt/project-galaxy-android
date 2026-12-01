@@ -12,6 +12,7 @@ from galaxy_backend.lila_core.embeddings import (
     EmbeddingAdapterContractError,
     EmbeddingProviderRejected,
     EmbeddingProviderUnavailable,
+    ManagedEmbeddingAdapter,
     OllamaEmbeddingAdapter,
     OpenAICompatibleEmbeddingAdapter,
 )
@@ -471,3 +472,85 @@ def test_settings_load_embedding_secret_from_file_without_repr_leak(monkeypatch,
 
     assert settings.lila_memory_embedding_api_key == secret
     assert secret not in repr(settings)
+
+
+def test_semantic_search_persists_vectors_and_reuses_them_after_restart(tmp_path):
+    path = tmp_path / "semantic-memory.sqlite3"
+    memory = MemorySnippet(
+        memory_id="persistent-semantic",
+        content="persistent memory about the Galaxy project",
+    )
+    store = SqliteLilaStore(path, KEY)
+    asyncio.run(store.save_memory(principal_id="owner", memory=memory))
+    adapter = FakeEmbeddingAdapter({
+        "the Galaxy project": (1.0, 0.0),
+        "persistent memory about the Galaxy project": (0.98, 0.02),
+    })
+
+    first = asyncio.run(
+        SemanticMemorySearch(store, adapter).search(
+            principal_id="owner",
+            query="the Galaxy project",
+            limit=4,
+        )
+    )
+    assert [item.memory_id for item in first] == ["persistent-semantic"]
+    assert adapter.inputs == [
+        ("the Galaxy project",),
+        ("persistent memory about the Galaxy project",),
+    ]
+
+    adapter.inputs.clear()
+    reopened = SqliteLilaStore(path, KEY)
+    second = asyncio.run(
+        SemanticMemorySearch(reopened, adapter).search(
+            principal_id="owner",
+            query="the Galaxy project",
+            limit=4,
+        )
+    )
+    assert [item.memory_id for item in second] == ["persistent-semantic"]
+    assert adapter.inputs == [("the Galaxy project",)]
+
+    adapter_v2 = FakeEmbeddingAdapter({
+        "the Galaxy project": (1.0, 0.0),
+        "persistent memory about the Galaxy project": (0.98, 0.02),
+    })
+    adapter_v2.model_id = "test-embedding-model-v2"
+    third = asyncio.run(
+        SemanticMemorySearch(reopened, adapter_v2).search(
+            principal_id="owner",
+            query="the Galaxy project",
+            limit=4,
+        )
+    )
+    assert [item.memory_id for item in third] == ["persistent-semantic"]
+    assert adapter_v2.inputs == [
+        ("the Galaxy project",),
+        ("persistent memory about the Galaxy project",),
+    ]
+
+
+def test_managed_embedding_profile_namespace_is_endpoint_scoped():
+    def factory(*_args):
+        return None
+
+    local = ManagedEmbeddingAdapter(
+        provider_type="local",
+        config=make_config(base_url="http://127.0.0.1:11434"),
+        http_client_factory=factory,
+    )
+    same_local = ManagedEmbeddingAdapter(
+        provider_type="local",
+        config=make_config(base_url="http://127.0.0.1:11434/"),
+        http_client_factory=factory,
+    )
+    cloud = ManagedEmbeddingAdapter(
+        provider_type="cloud",
+        config=make_config(base_url="https://embeddings.vendor.com/v1"),
+        http_client_factory=factory,
+    )
+    assert local.provider_id == same_local.provider_id
+    assert local.provider_id != cloud.provider_id
+    assert "127.0.0.1" not in local.provider_id
+    assert "embeddings.vendor.com" not in cloud.provider_id
