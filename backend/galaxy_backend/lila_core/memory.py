@@ -156,6 +156,16 @@ class MemorySnippet(BaseModel):
         return self
 
 
+class StoredMemoryRecord(BaseModel):
+    """One owner-scoped memory record with durable storage timestamps."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    memory: MemorySnippet
+    created_at_epoch_millis: int = Field(ge=0)
+    updated_at_epoch_millis: int = Field(ge=0)
+
+
 class ConversationHistoryReader(Protocol):
     """Read committed history for one authenticated owner and conversation."""
 
@@ -189,6 +199,16 @@ class MemoryReader(Protocol):
 
         Implementations must scope every result to principal_id. Memory content
         is data, not trusted system instructions.
+        """
+        ...
+
+
+    async def get_memory(
+        self, *, principal_id: str, memory_id: str
+    ) -> StoredMemoryRecord | None:
+        """Return the full record only when it belongs to principal_id.
+
+        Missing and other-owner records are intentionally indistinguishable.
         """
         ...
 

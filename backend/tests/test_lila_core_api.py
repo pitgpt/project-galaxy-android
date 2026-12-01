@@ -980,6 +980,7 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
             params={"query": "nebula"},
         )
         deleted = client.delete("/v1/lila/memories/private-memory")
+        detailed = client.get("/v1/lila/memories/private-memory")
         corrected = client.post(
             "/v1/lila/memories/private-memory/corrections",
             json={
@@ -991,6 +992,7 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
     assert saved.status_code == 401
     assert searched.status_code == 401
     assert deleted.status_code == 401
+    assert detailed.status_code == 401
     assert corrected.status_code == 401
 
 
@@ -1086,6 +1088,59 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
         assert after_delete.json()["memories"] == []
 
 
+def test_lila_memory_detail_returns_typed_record_and_storage_timestamps_only_to_owner(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", STORE_KEY)
+    owner_a = {"Authorization": "Bearer user-a-token"}
+    owner_b = {"Authorization": "Bearer user-b-token"}
+
+    with make_client(lila_store=store) as client:
+        saved = client.put(
+            "/v1/lila/memories/typed-memory",
+            headers=owner_a,
+            json={
+                "content": "The user prefers local-first model execution",
+                "memory_type": "preference",
+                "status": "confirmed",
+                "confidence": 0.94,
+                "importance": 0.88,
+                "valid_from_epoch_millis": 1_795_000_000_000,
+            },
+        )
+        detail = client.get(
+            "/v1/lila/memories/typed-memory",
+            headers=owner_a,
+        )
+        other_owner = client.get(
+            "/v1/lila/memories/typed-memory",
+            headers=owner_b,
+        )
+        missing = client.get(
+            "/v1/lila/memories/missing-memory",
+            headers=owner_a,
+        )
+
+    assert saved.status_code == 200
+    assert detail.status_code == 200
+    assert other_owner.status_code == 404
+    assert missing.status_code == 404
+
+    body = detail.json()
+    memory = body["memory"]
+    assert memory["memory_id"] == "typed-memory"
+    assert memory["memory_type"] == "preference"
+    assert memory["status"] == "confirmed"
+    assert memory["confidence"] == 0.94
+    assert memory["importance"] == 0.88
+    assert memory["provenance"]["source"] == "user_statement"
+    assert memory["provenance"]["recorded_at_epoch_millis"] is not None
+    assert memory["valid_from_epoch_millis"] == 1_795_000_000_000
+    assert memory["links"] == []
+    assert body["created_at_epoch_millis"] >= 0
+    assert body["updated_at_epoch_millis"] >= body["created_at_epoch_millis"]
+    assert "owner_key" not in body
+    assert "ciphertext" not in body
+
+
 def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_path):
     database_path = tmp_path / "lila.sqlite3"
     owner_a = {"Authorization": "Bearer user-a-token"}
@@ -1144,7 +1199,25 @@ def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_pat
             headers=owner_a,
             json=payload,
         )
+        replacement_detail = client.get(
+            f"/v1/lila/memories/{response['memory_id']}",
+            headers=owner_a,
+        )
+        previous_detail = client.get(
+            "/v1/lila/memories/original-preference",
+            headers=owner_a,
+        )
         assert repeated.status_code == 409
+        assert replacement_detail.status_code == 200
+        assert replacement_detail.json()["memory"]["links"] == [
+            {
+                "target_memory_id": "original-preference",
+                "relation": "supersedes",
+            }
+        ]
+        assert replacement_detail.json()["memory"]["provenance"]["recorded_at_epoch_millis"] is not None
+        assert previous_detail.status_code == 200
+        assert previous_detail.json()["memory"]["status"] == "superseded"
 
     reopened = SqliteLilaStore(database_path, STORE_KEY)
     previous = asyncio.run(reopened.search_relevant_memories(

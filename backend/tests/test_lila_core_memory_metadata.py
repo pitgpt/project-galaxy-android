@@ -285,3 +285,37 @@ def test_memory_search_respects_validity_without_erasing_expired_history(tmp_pat
         "expired-history",
     ]
 
+
+
+def test_get_memory_returns_typed_record_and_owner_scoped_storage_timestamps(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(
+        memory_id="reviewable-memory",
+        content="A durable memory can be inspected without losing its metadata",
+        memory_type="identity",
+        status="confirmed",
+        confidence=0.93,
+        importance=0.9,
+    )
+    run(store.save_memory(principal_id="owner-a", memory=memory))
+
+    record = run(store.get_memory(
+        principal_id="owner-a",
+        memory_id="reviewable-memory",
+    ))
+    assert record is not None
+    assert record.memory == memory
+    assert record.created_at_epoch_millis > 0
+    assert record.updated_at_epoch_millis >= record.created_at_epoch_millis
+    assert run(store.get_memory(
+        principal_id="owner-b",
+        memory_id="reviewable-memory",
+    )) is None
+
+    reopened = SqliteLilaStore(path, KEY)
+    restored = run(reopened.get_memory(
+        principal_id="owner-a",
+        memory_id="reviewable-memory",
+    ))
+    assert restored == record

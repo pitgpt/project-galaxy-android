@@ -45,6 +45,7 @@ from .lila_core.memory import (
     MemoryLinkTargetNotFound,
     MemoryProvenance,
     MemorySnippet,
+    StoredMemoryRecord,
 )
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
@@ -783,6 +784,39 @@ def create_app(
                 detail="Lila memory search is temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
+
+    @app.get(
+        "/v1/lila/memories/{memory_id}",
+        response_model=StoredMemoryRecord,
+    )
+    async def get_lila_memory(
+        memory_id: str,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory identifier is invalid",
+            )
+        reader = await require_lila_memory_component(request, user_id, writer=False)
+        try:
+            record = await reader.get_memory(
+                principal_id=user_id,
+                memory_id=memory_id,
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory storage is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Lila memory not found",
+            )
+        return record
 
     @app.delete(
         "/v1/lila/memories/{memory_id}",

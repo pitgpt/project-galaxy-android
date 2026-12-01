@@ -35,6 +35,7 @@ from .memory import (
     MemoryLinkTargetNotFound,
     MemorySnippet,
     StoredConversationMessage,
+    StoredMemoryRecord,
 )
 
 
@@ -1374,6 +1375,46 @@ class SqliteLilaStore:
                 raise
         finally:
             connection.close()
+
+    async def get_memory(
+        self, *, principal_id: str, memory_id: str
+    ) -> StoredMemoryRecord | None:
+        """Read one full typed memory record inside the authenticated owner scope."""
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        memory_key = self._resource_key("memory", memory_id, 128)
+        return await asyncio.to_thread(
+            self._get_memory_sync, owner_key, memory_key
+        )
+
+    def _get_memory_sync(
+        self, owner_key: str, memory_key: str
+    ) -> StoredMemoryRecord | None:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT nonce, ciphertext, created_at_ms, updated_at_ms "
+                "FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                (owner_key, memory_key),
+            ).fetchone()
+        finally:
+            connection.close()
+
+        if row is None:
+            return None
+
+        memory = self._decode_memory(
+            owner_key, memory_key, row["nonce"], row["ciphertext"]
+        )
+        if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+            raise LilaStoreIntegrityError(
+                "Stored Lila memory identifier does not match its authenticated index"
+            )
+        return StoredMemoryRecord(
+            memory=memory,
+            created_at_epoch_millis=int(row["created_at_ms"]),
+            updated_at_epoch_millis=int(row["updated_at_ms"]),
+        )
 
     async def search_relevant_memories(
         self, *, principal_id: str, query: str, limit: int
