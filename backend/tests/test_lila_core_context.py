@@ -310,9 +310,9 @@ async def test_context_expands_owner_scoped_associations_and_excludes_superseded
         ("source", "related_to", "related"),
         ("source", "contradicts", "contradiction"),
     ]
+    # Superseded predecessors are intentionally not loaded into active context.
     assert reader.get_calls == [
         {"principal_id": "authenticated-owner", "memory_id": "related"},
-        {"principal_id": "authenticated-owner", "memory_id": "old"},
         {"principal_id": "authenticated-owner", "memory_id": "contradiction"},
         {"principal_id": "authenticated-owner", "memory_id": "missing"},
     ]
