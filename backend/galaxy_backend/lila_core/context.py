@@ -17,6 +17,8 @@ from .memory import (
     MemorySnippet,
     StoredMemoryRecord,
 )
+from .embeddings import EmbeddingError
+from .semantic_memory import SemanticMemorySearch, merge_memory_rankings
 
 
 class AssembledContext(BaseModel):
@@ -43,6 +45,7 @@ class ContextAssembler:
         history_limit: int = 20,
         memory_limit: int = 8,
         memory_association_limit: int = 8,
+        semantic_memory_search: SemanticMemorySearch | None = None,
     ) -> None:
         if not 0 <= history_limit <= 100:
             raise ValueError("history_limit must be between 0 and 100")
@@ -57,6 +60,7 @@ class ContextAssembler:
         self._history_limit = history_limit
         self._memory_limit = memory_limit
         self._memory_association_limit = memory_association_limit
+        self._semantic_memory_search = semantic_memory_search
 
     async def assemble(
         self,
@@ -102,11 +106,27 @@ class ContextAssembler:
                 query=request.message,
                 limit=self._memory_limit,
             )
-            validated_memories = tuple(
+            lexical_memories = tuple(
                 MemorySnippet.model_validate(memory)
                 for memory in loaded_memories
-            )
-            memories = validated_memories[: self._memory_limit]
+            )[: self._memory_limit]
+            memories = lexical_memories
+            if self._semantic_memory_search is not None and request.message.strip():
+                try:
+                    semantic_memories = await self._semantic_memory_search.search(
+                        principal_id=principal_id,
+                        query=request.message,
+                        limit=self._memory_limit,
+                    )
+                    memories = merge_memory_rankings(
+                        lexical_memories,
+                        semantic_memories,
+                        limit=self._memory_limit,
+                    )
+                except EmbeddingError:
+                    # Memory embeddings are an optional retrieval enhancement.
+                    # A provider outage must not prevent a normal lexical chat turn.
+                    memories = lexical_memories
 
         associations: tuple[MemoryAssociation, ...] = ()
         get_memory = getattr(self._memory_reader, "get_memory", None)

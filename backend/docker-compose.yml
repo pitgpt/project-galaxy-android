@@ -29,6 +29,9 @@ services:
       # Provider credentials are owner-managed and encrypted in the registry.
       # Do not pass the legacy operator key through container environment metadata.
       LILA_PROVIDER_API_KEY: ""
+      # Embedding credentials must be supplied through a mounted secret file,
+      # never through the container environment.
+      LILA_MEMORY_EMBEDDING_API_KEY: ""
     secrets:
       - lila_storage_encryption_key
     extra_hosts:

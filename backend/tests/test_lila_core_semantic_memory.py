@@ -1,0 +1,469 @@
+import asyncio
+import json
+import time
+
+import httpx
+import pytest
+
+from galaxy_backend.config import Settings
+from galaxy_backend.lila_core.context import ContextAssembler
+from galaxy_backend.lila_core.contracts import CoreTurnRequest
+from galaxy_backend.lila_core.embeddings import (
+    EmbeddingAdapterContractError,
+    EmbeddingProviderRejected,
+    EmbeddingProviderUnavailable,
+    OllamaEmbeddingAdapter,
+    OpenAICompatibleEmbeddingAdapter,
+)
+from galaxy_backend.lila_core.identity import CanonicalIdentityRepository
+from galaxy_backend.lila_core.memory import MemorySnippet
+from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig
+from galaxy_backend.lila_core.semantic_memory import (
+    SemanticMemorySearch,
+    cosine_similarity,
+    merge_memory_rankings,
+)
+from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
+
+
+KEY = bytes.fromhex("3031323334353637383961626364656630313233343536373839616263646566")
+
+
+def make_config(**overrides):
+    values = {
+        "provider_id": "memory-embedding",
+        "base_url": "https://embeddings.vendor.com/v1",
+        "model_id": "embed-small",
+        "api_key": "embedding-secret",
+        "timeout_seconds": 7,
+    }
+    values.update(overrides)
+    return OpenAICompatibleConfig(**values)
+
+
+def test_openai_compatible_embedding_adapter_restores_input_order_and_redacts_secret():
+    captured = {}
+
+    async def handler(request):
+        captured["url"] = str(request.url)
+        captured["authorization"] = request.headers.get("Authorization")
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": 1, "embedding": [0.0, 1.0]},
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                ]
+            },
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            adapter = OpenAICompatibleEmbeddingAdapter(client, make_config())
+            return await adapter.embed(("query", "memory")), repr(adapter)
+
+    vectors, representation = asyncio.run(scenario())
+
+    assert vectors == ((1.0, 0.0), (0.0, 1.0))
+    assert "embedding-secret" not in representation
+    assert captured["url"] == "https://embeddings.vendor.com/v1/embeddings"
+    assert captured["authorization"] == "Bearer embedding-secret"
+    assert captured["body"] == {
+        "model": "embed-small",
+        "input": ["query", "memory"],
+    }
+
+
+def test_ollama_embedding_adapter_uses_native_api_embed_shape():
+    captured = {}
+
+    async def handler(request):
+        captured["url"] = str(request.url)
+        captured["authorization"] = request.headers.get("Authorization")
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"embeddings": [[1.0, 0.0], [0.0, 1.0]]},
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            adapter = OllamaEmbeddingAdapter(
+                client,
+                make_config(
+                    base_url="http://127.0.0.1:11434",
+                    model_id="nomic-embed-text",
+                    api_key=None,
+                ),
+            )
+            return await adapter.embed(("query", "memory"))
+
+    vectors = asyncio.run(scenario())
+
+    assert vectors == ((1.0, 0.0), (0.0, 1.0))
+    assert captured["url"] == "http://127.0.0.1:11434/api/embed"
+    assert captured["authorization"] is None
+    assert captured["body"] == {
+        "model": "nomic-embed-text",
+        "input": ["query", "memory"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_type"),
+    [
+        (307, EmbeddingProviderRejected),
+        (401, EmbeddingProviderRejected),
+        (403, EmbeddingProviderRejected),
+        (404, EmbeddingProviderRejected),
+        (429, EmbeddingProviderUnavailable),
+        (503, EmbeddingProviderUnavailable),
+    ],
+)
+def test_embedding_provider_statuses_are_classified_without_response_leakage(
+    status_code, error_type
+):
+    async def handler(request):
+        return httpx.Response(
+            status_code,
+            text="embedding-secret private-provider-diagnostic",
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleEmbeddingAdapter(client, make_config())
+            with pytest.raises(error_type) as captured:
+                await adapter.embed(("query",))
+            assert "embedding-secret" not in str(captured.value)
+            assert "private-provider-diagnostic" not in str(captured.value)
+
+    asyncio.run(scenario())
+
+
+def test_embedding_adapter_rejects_duplicate_indices_and_malformed_vectors():
+    async def duplicate_handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                    {"index": 0, "embedding": [0.0, 1.0]},
+                ]
+            },
+        )
+
+    async def malformed_handler(request):
+        return httpx.Response(200, json={"embeddings": [[1.0, float("nan")]]})
+
+    async def scenario(handler, adapter_type=OpenAICompatibleEmbeddingAdapter, config=None):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = adapter_type(
+                client,
+                config or make_config(
+                    base_url="http://127.0.0.1:11434",
+                    api_key=None,
+                ),
+            )
+            with pytest.raises(EmbeddingAdapterContractError):
+                await adapter.embed(("query", "memory") if adapter_type is OpenAICompatibleEmbeddingAdapter else ("query",))
+
+    asyncio.run(scenario(duplicate_handler))
+    asyncio.run(scenario(malformed_handler, OllamaEmbeddingAdapter))
+
+
+def test_embedding_adapter_rejects_oversized_response_and_input_batches():
+    async def large_handler(request):
+        return httpx.Response(200, content=b" " * (1_048_577))
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(large_handler)) as client:
+            adapter = OpenAICompatibleEmbeddingAdapter(client, make_config())
+            with pytest.raises(EmbeddingAdapterContractError):
+                await adapter.embed(("query",))
+
+    asyncio.run(scenario())
+
+    async def bounded_scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(large_handler)) as client:
+            adapter = OpenAICompatibleEmbeddingAdapter(client, make_config())
+            with pytest.raises(ValueError, match="input count"):
+                await adapter.embed(tuple("x" for _ in range(33)))
+
+    asyncio.run(bounded_scenario())
+
+
+class FakeHistoryReader:
+    async def load_recent_messages(self, *, principal_id, conversation_id, limit):
+        return ()
+
+
+class FakeMemoryReader:
+    def __init__(self, lexical=(), recent=()):
+        self.lexical = tuple(lexical)
+        self.recent = tuple(recent)
+        self.recent_calls = []
+
+    async def search_relevant_memories(self, *, principal_id, query, limit):
+        return self.lexical[:limit]
+
+    async def load_recent_memories(self, *, principal_id, limit):
+        self.recent_calls.append({"principal_id": principal_id, "limit": limit})
+        return self.recent[:limit]
+
+    async def get_memory(self, *, principal_id, memory_id):
+        return None
+
+
+class FakeEmbeddingAdapter:
+    provider_id = "test-embedding"
+    model_id = "test-embedding-model"
+
+    def __init__(self, vectors):
+        self.vectors = vectors
+        self.inputs = []
+
+    async def embed(self, inputs):
+        self.inputs.append(tuple(inputs))
+        return tuple(self.vectors[item] for item in inputs)
+
+
+def test_cosine_similarity_handles_zero_vectors_and_rejects_dimension_mismatch():
+    assert cosine_similarity((0.0, 0.0), (1.0, 0.0)) == 0.0
+    assert cosine_similarity((1.0, 0.0), (0.8, 0.6)) == pytest.approx(0.8)
+    with pytest.raises(EmbeddingAdapterContractError):
+        cosine_similarity((1.0, 0.0), (1.0,))
+
+
+def test_semantic_search_is_owner_scoped_bounded_and_filters_future_and_superseded():
+    future = MemorySnippet(
+        memory_id="future",
+        content="future memory",
+        valid_from_epoch_millis=time.time_ns() // 1_000_000 + 60_000,
+    )
+    superseded = MemorySnippet(
+        memory_id="superseded",
+        content="old memory",
+        status="superseded",
+    )
+    semantic = MemorySnippet(
+        memory_id="semantic",
+        content="semantic project fact",
+        importance=0.9,
+    )
+    unrelated = MemorySnippet(
+        memory_id="unrelated",
+        content="unrelated recipe",
+    )
+    reader = FakeMemoryReader(recent=(future, superseded, unrelated, semantic))
+    adapter = FakeEmbeddingAdapter({
+        "the project context": (1.0, 0.0),
+        "unrelated recipe": (0.0, 1.0),
+        "semantic project fact": (0.99, 0.01),
+    })
+
+    results = asyncio.run(
+        SemanticMemorySearch(reader, adapter).search(
+            principal_id="authenticated-owner",
+            query="the project context",
+            limit=4,
+        )
+    )
+
+    assert [item.memory_id for item in results] == ["semantic", "unrelated"]
+    assert reader.recent_calls == [
+        {"principal_id": "authenticated-owner", "limit": 31}
+    ]
+    assert adapter.inputs == [
+        ("the project context", "unrelated recipe", "semantic project fact")
+    ]
+
+
+def test_semantic_search_rejects_inconsistent_embedding_dimensions():
+    reader = FakeMemoryReader(
+        recent=(MemorySnippet(memory_id="m1", content="one"),)
+    )
+
+    class BadEmbeddingAdapter:
+        provider_id = "bad"
+        model_id = "bad"
+
+        async def embed(self, inputs):
+            return ((1.0, 0.0), (1.0,))
+
+    with pytest.raises(EmbeddingAdapterContractError):
+        asyncio.run(
+            SemanticMemorySearch(reader, BadEmbeddingAdapter()).search(
+                principal_id="owner",
+                query="query",
+                limit=4,
+            )
+        )
+
+
+def test_hybrid_ranking_keeps_lexical_hits_and_adds_semantic_only_hits():
+    lexical = (
+        MemorySnippet(memory_id="lexical", content="lexical match"),
+    )
+    semantic = (
+        MemorySnippet(memory_id="semantic", content="semantic match"),
+        MemorySnippet(memory_id="lexical", content="lexical match"),
+    )
+
+    merged = merge_memory_rankings(lexical, semantic, limit=2)
+
+    assert [item.memory_id for item in merged] == ["lexical", "semantic"]
+
+
+def test_context_uses_hybrid_memory_retrieval_without_changing_provider_contract():
+    lexical = MemorySnippet(memory_id="lexical", content="lexical match")
+    semantic = MemorySnippet(memory_id="semantic", content="semantic match")
+    reader = FakeMemoryReader(
+        lexical=(lexical,),
+        recent=(semantic, lexical),
+    )
+    adapter = FakeEmbeddingAdapter({
+        "same conversation topic": (1.0, 0.0),
+        "semantic match": (0.99, 0.01),
+        "lexical match": (0.0, 1.0),
+    })
+    assembler = ContextAssembler(
+        FakeHistoryReader(),
+        reader,
+        CanonicalIdentityRepository(),
+        memory_limit=2,
+        semantic_memory_search=SemanticMemorySearch(reader, adapter),
+    )
+
+    result = asyncio.run(
+        assembler.assemble(
+            CoreTurnRequest(
+                conversation_id="semantic-conversation",
+                message="same conversation topic",
+            ),
+            principal_id="owner",
+        )
+    )
+
+    assert [item.memory_id for item in result.relevant_memories] == [
+        "lexical",
+        "semantic",
+    ]
+    assert result.messages[-1].content == "same conversation topic"
+
+
+def test_recent_semantic_candidates_are_bounded_and_owner_scoped(tmp_path):
+    store = SqliteLilaStore(tmp_path / "semantic-memory.sqlite3", KEY)
+    for index in range(4):
+        asyncio.run(store.save_memory(
+            principal_id="owner-a",
+            memory=MemorySnippet(
+                memory_id=f"owner-a-{index}",
+                content=f"Private semantic candidate {index}",
+            ),
+        ))
+    asyncio.run(store.save_memory(
+        principal_id="owner-b",
+        memory=MemorySnippet(
+            memory_id="owner-b-only",
+            content="Must never enter owner A's embedding batch",
+        ),
+    ))
+
+    candidates = asyncio.run(store.load_recent_memories(
+        principal_id="owner-a",
+        limit=2,
+    ))
+
+    assert len(candidates) == 2
+    assert all(memory.memory_id.startswith("owner-a-") for memory in candidates)
+    with pytest.raises(ValueError, match="semantic candidate limit"):
+        asyncio.run(store.load_recent_memories(
+            principal_id="owner-a",
+            limit=64,
+        ))
+
+
+def _set_minimal_settings_environment(monkeypatch):
+    monkeypatch.setenv("AUTH_JWKS_URL", "https://issuer.example/.well-known/jwks.json")
+    monkeypatch.setenv("AUTH_ISSUER", "https://issuer.example/")
+    monkeypatch.setenv("AUTH_AUDIENCE", "galaxy-android")
+    monkeypatch.setenv("GALAXY_ENVIRONMENT", "development")
+    for name in (
+        "LILA_DATABASE_PATH",
+        "LILA_STORAGE_ENCRYPTION_KEY",
+        "LILA_STORAGE_ENCRYPTION_KEY_FILE",
+        "LILA_PROVIDER_BASE_URL",
+        "LILA_MODEL_ID",
+        "LILA_PROVIDER_API_KEY",
+        "LILA_PROVIDER_API_KEY_FILE",
+        "LILA_MEMORY_EMBEDDING_PROVIDER_TYPE",
+        "LILA_MEMORY_EMBEDDING_BASE_URL",
+        "LILA_MEMORY_EMBEDDING_MODEL_ID",
+        "LILA_MEMORY_EMBEDDING_API_KEY",
+        "LILA_MEMORY_EMBEDDING_API_KEY_FILE",
+        "LILA_MEMORY_EMBEDDING_TIMEOUT_SECONDS",
+        "LILA_LOCAL_PROVIDER_PORTS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_settings_configure_local_ollama_embeddings_only_with_encrypted_storage(
+    monkeypatch, tmp_path
+):
+    _set_minimal_settings_environment(monkeypatch)
+    monkeypatch.setenv("LILA_DATABASE_PATH", str(tmp_path / "lila.sqlite3"))
+    monkeypatch.setenv("LILA_STORAGE_ENCRYPTION_KEY", "01" * 32)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_PROVIDER_TYPE", "local")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_MODEL_ID", "nomic-embed-text")
+
+    settings = Settings.from_env()
+
+    assert settings.lila_memory_embedding_is_configured is True
+    assert settings.lila_memory_embedding_model_id == "nomic-embed-text"
+    assert settings.lila_memory_embedding_api_key is None
+
+
+def test_settings_reject_memory_embeddings_without_storage_or_with_cloud_cleartext(
+    monkeypatch, tmp_path
+):
+    _set_minimal_settings_environment(monkeypatch)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_PROVIDER_TYPE", "local")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_MODEL_ID", "nomic-embed-text")
+    with pytest.raises(RuntimeError, match="Lila memory embeddings require"):
+        Settings.from_env()
+
+    monkeypatch.setenv("LILA_DATABASE_PATH", str(tmp_path / "lila.sqlite3"))
+    monkeypatch.setenv("LILA_STORAGE_ENCRYPTION_KEY", "01" * 32)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_PROVIDER_TYPE", "cloud")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_BASE_URL", "http://embeddings.vendor.com/v1")
+    with pytest.raises(RuntimeError, match="LILA_MEMORY_EMBEDDING provider endpoint"):
+        Settings.from_env()
+
+
+def test_settings_load_embedding_secret_from_file_without_repr_leak(monkeypatch, tmp_path):
+    _set_minimal_settings_environment(monkeypatch)
+    monkeypatch.setenv("LILA_DATABASE_PATH", str(tmp_path / "lila.sqlite3"))
+    monkeypatch.setenv("LILA_STORAGE_ENCRYPTION_KEY", "01" * 32)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_PROVIDER_TYPE", "cloud")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_BASE_URL", "https://embeddings.vendor.com/v1")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_MODEL_ID", "embed-small")
+    secret = "embedding-secret-from-file"
+    secret_file = tmp_path / "embedding-key"
+    secret_file.write_text(secret + "\n", encoding="ascii")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_API_KEY_FILE", str(secret_file))
+
+    settings = Settings.from_env()
+
+    assert settings.lila_memory_embedding_api_key == secret
+    assert secret not in repr(settings)

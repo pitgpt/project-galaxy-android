@@ -81,6 +81,7 @@ class SqliteLilaStore:
     _MAX_MEMORY_CANDIDATES = 256
     _MAX_MEMORY_TERMS = 256
     _MAX_QUERY_TERMS = 64
+    _MAX_SEMANTIC_CANDIDATES = 31
     # Lexical relevance stays dominant; metadata provides a deterministic rerank.
     _MEMORY_STATUS_RELEVANCE = {
         "confirmed": 1.0,
@@ -1426,6 +1427,61 @@ class SqliteLilaStore:
         await self.initialize()
         owner_key = self._owner_key(principal_id)
         return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit)
+
+    async def load_recent_memories(
+        self, *, principal_id: str, limit: int
+    ) -> Sequence[MemorySnippet]:
+        """Load a bounded, decrypted candidate window for semantic ranking.
+
+        The query is always scoped by the authenticated owner's HMAC key. No
+        plaintext terms, vectors, or cross-owner rows are read into the window.
+        """
+        if not 0 <= limit <= self._MAX_SEMANTIC_CANDIDATES:
+            raise ValueError("semantic candidate limit is outside the supported bound")
+        if limit == 0:
+            return ()
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        return await asyncio.to_thread(
+            self._load_recent_memories_sync,
+            owner_key,
+            limit,
+        )
+
+    def _load_recent_memories_sync(
+        self, owner_key: str, limit: int
+    ) -> tuple[MemorySnippet, ...]:
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT memory_key, nonce, ciphertext FROM lila_memories "
+                "WHERE owner_key=? ORDER BY updated_at_ms DESC, memory_key ASC LIMIT ?",
+                (owner_key, limit),
+            ).fetchall()
+        finally:
+            connection.close()
+
+        now_epoch_millis = int(time.time() * 1000)
+        memories: list[MemorySnippet] = []
+        for row in rows:
+            memory_key = str(row["memory_key"])
+            memory = self._decode_memory(
+                owner_key,
+                memory_key,
+                row["nonce"],
+                row["ciphertext"],
+            )
+            if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila memory identifier does not match its authenticated index"
+                )
+            if self._memory_metadata_relevance(
+                memory,
+                now_epoch_millis=now_epoch_millis,
+            ) is None:
+                continue
+            memories.append(memory)
+        return tuple(memories)
 
     @classmethod
     def _memory_metadata_relevance(

@@ -29,6 +29,8 @@ from .lila_core.contracts import (
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
+from .lila_core.embeddings import EmbeddingError, ManagedEmbeddingAdapter
+from .lila_core.semantic_memory import SemanticMemorySearch, merge_memory_rankings
 from .lila_core.identity import CanonicalIdentityRepository, IdentityRepository, IdentitySnapshot
 from .lila_core.openai_compatible import (
     ModelProviderConfigurationError,
@@ -227,6 +229,7 @@ def create_app(
     lila_store: Any | None = None,
     lila_memory_reader: Any | None = None,
     lila_memory_writer: Any | None = None,
+    lila_memory_embedding_adapter: Any | None = None,
     lila_image_store: SqliteLilaImageStore | None = None,
     lila_image_service: LilaImageGenerationService | None = None,
     lila_image_read_rate_limiter: Any | None = None,
@@ -354,6 +357,8 @@ def create_app(
         app.state.lila_history_reader = lila_history_reader
         app.state.lila_memory_reader = lila_memory_reader or lila_store
         app.state.lila_memory_writer = lila_memory_writer or lila_store
+        app.state.lila_memory_embedding_adapter = lila_memory_embedding_adapter
+        app.state.lila_semantic_memory_search = None
         app.state.lila_provider_adapter = lila_provider_adapter
         app.state.lila_provider_registry = lila_provider_registry
         app.state.lila_image_store = lila_image_store
@@ -409,11 +414,41 @@ def create_app(
                 http_client_factory=app.state.lila_provider_http_client_factory,
                 local_allowed_ports=app.state.settings.lila_local_provider_ports,
             )
+            embedding_adapter = app.state.lila_memory_embedding_adapter
+            if (
+                embedding_adapter is None
+                and app.state.settings.lila_memory_embedding_is_configured
+            ):
+                embedding_config = OpenAICompatibleConfig(
+                    provider_id="memory-embedding",
+                    base_url=app.state.settings.lila_memory_embedding_base_url,
+                    model_id=app.state.settings.lila_memory_embedding_model_id,
+                    api_key=app.state.settings.lila_memory_embedding_api_key,
+                    timeout_seconds=app.state.settings.lila_memory_embedding_timeout_seconds,
+                    system_prompt=app.state.settings.lila_system_prompt,
+                )
+                embedding_adapter = ManagedEmbeddingAdapter(
+                    provider_type=str(app.state.settings.lila_memory_embedding_provider_type),
+                    config=embedding_config,
+                    http_client_factory=app.state.lila_provider_http_client_factory,
+                )
+            app.state.lila_memory_embedding_adapter = embedding_adapter
+            semantic_memory_search = None
+            if (
+                embedding_adapter is not None
+                and callable(getattr(app.state.lila_memory_reader, "load_recent_memories", None))
+            ):
+                semantic_memory_search = SemanticMemorySearch(
+                    app.state.lila_memory_reader,
+                    embedding_adapter,
+                )
+            app.state.lila_semantic_memory_search = semantic_memory_search
             app.state.lila_core_service = CoreTurnService(
                 ContextAssembler(
-                    store,
-                    store,
+                    app.state.lila_history_reader,
+                    app.state.lila_memory_reader,
                     app.state.lila_identity_repository,
+                    semantic_memory_search=semantic_memory_search,
                 ),
                 None,
                 store,
@@ -768,6 +803,25 @@ def create_app(
             validated_memories = [
                 MemorySnippet.model_validate(record) for record in records
             ]
+            semantic_search = request.app.state.lila_semantic_memory_search
+            if semantic_search is not None:
+                try:
+                    semantic_memories = await semantic_search.search(
+                        principal_id=user_id,
+                        query=query.strip(),
+                        limit=limit,
+                    )
+                    validated_memories = list(
+                        merge_memory_rankings(
+                            validated_memories,
+                            semantic_memories,
+                            limit=limit,
+                        )
+                    )
+                except EmbeddingError:
+                    # Keep lexical search available when the optional embedding
+                    # provider is unavailable or violates its response contract.
+                    pass
             # Keep the existing public response contract stable. Provenance,
             # confidence and links remain available inside Core context only.
             memories = [
