@@ -111,6 +111,8 @@ VOICE_ID_ALIASES = {
 MAX_REALTIME_SESSION_RESPONSE_BYTES = 16 * 1024
 LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE = 1
 LILA_MEMORY_BACKFILL_BATCHES_PER_DAY = 32
+LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE = 30
+LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY = 1_440
 
 
 async def _read_bounded_json_response(response: httpx.Response, max_bytes: int) -> Any:
@@ -270,6 +272,7 @@ def create_app(
     lila_image_service: LilaImageGenerationService | None = None,
     lila_image_read_rate_limiter: Any | None = None,
     lila_memory_backfill_rate_limiter: Any | None = None,
+    lila_memory_backfill_api_rate_limiter: Any | None = None,
     lila_identity_repository: IdentityRepository | None = None,
 ) -> FastAPI:
     @asynccontextmanager
@@ -414,6 +417,31 @@ def create_app(
                 LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
             )
 
+        # Status/control calls are bounded independently from both chat turns and
+        # provider-egress batches. GET polling must remain available after chat quota
+        # exhaustion, while repeated busy/complete POSTs still have an API budget.
+        if app.state.settings.environment == "production":
+            app.state.lila_memory_backfill_api_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill-api",
+            )
+        elif lila_memory_backfill_api_rate_limiter is not None:
+            app.state.lila_memory_backfill_api_rate_limiter = lila_memory_backfill_api_rate_limiter
+        elif app.state.redis is not None:
+            app.state.lila_memory_backfill_api_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill-api",
+            )
+        else:
+            app.state.lila_memory_backfill_api_rate_limiter = InMemoryLilaTurnRateLimiter(
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY,
+            )
+
         app.state.lila_store = lila_store
         app.state.lila_history_reader = lila_history_reader
         app.state.lila_memory_reader = lila_memory_reader or lila_store
@@ -554,6 +582,7 @@ def create_app(
     app.state.lila_image_service = lila_image_service
     app.state.lila_image_read_rate_limiter = lila_image_read_rate_limiter
     app.state.lila_memory_backfill_rate_limiter = lila_memory_backfill_rate_limiter
+    app.state.lila_memory_backfill_api_rate_limiter = lila_memory_backfill_api_rate_limiter
     app.state.lila_provider_http_client_factory = lila_provider_http_client_factory
     app.state.lila_identity_repository = (
         lila_identity_repository
@@ -682,12 +711,7 @@ def create_app(
             next_before_sequence=next_cursor,
         )
 
-    async def require_lila_memory_component(
-        request: Request,
-        user_id: str,
-        *,
-        writer: bool,
-    ):
+    def get_lila_memory_component(request: Request, *, writer: bool):
         component = (
             request.app.state.lila_memory_writer
             if writer
@@ -698,6 +722,15 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Lila memory storage is not configured",
             )
+        return component
+
+    async def require_lila_memory_component(
+        request: Request,
+        user_id: str,
+        *,
+        writer: bool,
+    ):
+        component = get_lila_memory_component(request, writer=writer)
         try:
             await request.app.state.lila_turn_rate_limiter.check(user_id)
         except HTTPException:
@@ -709,6 +742,28 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from None
         return component
+
+    async def check_lila_memory_backfill_api_budget(request: Request, user_id: str) -> None:
+        try:
+            await request.app.state.lila_memory_backfill_api_rate_limiter.check(user_id)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Lila memory backfill API rate limit exceeded",
+                    headers=exc.headers,
+                ) from None
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
 
     def require_lila_memory_backfill_profile(request: Request):
         settings = request.app.state.settings
@@ -748,7 +803,8 @@ def create_app(
         response: Response,
         user_id: Annotated[str, Depends(current_user)],
     ):
-        await require_lila_memory_component(request, user_id, writer=False)
+        get_lila_memory_component(request, writer=False)
+        await check_lila_memory_backfill_api_budget(request, user_id)
         _, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
         try:
             snapshot = await status_reader(
@@ -776,7 +832,8 @@ def create_app(
         response: Response,
         user_id: Annotated[str, Depends(current_user)],
     ):
-        await require_lila_memory_component(request, user_id, writer=False)
+        get_lila_memory_component(request, writer=False)
+        await check_lila_memory_backfill_api_budget(request, user_id)
         semantic_search, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
         try:
             current = await status_reader(

@@ -252,6 +252,7 @@ def make_client(
     identity_repository=None,
     memory_embedding_adapter=None,
     backfill_limiter=None,
+    backfill_api_limiter=None,
     settings=None,
 ):
     app = create_app(
@@ -267,6 +268,7 @@ def make_client(
         lila_identity_repository=identity_repository,
         lila_memory_embedding_adapter=memory_embedding_adapter,
         lila_memory_backfill_rate_limiter=backfill_limiter,
+        lila_memory_backfill_api_rate_limiter=backfill_api_limiter,
     )
     return TestClient(app)
 
@@ -1182,6 +1184,104 @@ def test_lila_memory_backfill_requires_explicit_dimension_and_has_separate_budge
             json={"batch_size": 1},
         )
     assert unavailable.status_code == 503
+    assert adapter.inputs == []
+
+
+def test_lila_memory_backfill_control_api_is_independent_from_chat_and_batch_budgets(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-backfill-api-budget-isolation.sqlite3", STORE_KEY)
+    asyncio.run(store.save_memory(
+        principal_id="user-a",
+        memory=MemorySnippet(memory_id="api-budget-memory", content="private backfill content"),
+    ))
+    adapter = RecordingEmbeddingAdapter()
+    chat_limiter = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="chat quota exhausted",
+        headers={"Retry-After": "60"},
+    ))
+    api_limiter = RecordingTurnLimiter()
+    batch_limiter = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+
+    with make_client(
+        turn_limiter=chat_limiter,
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=batch_limiter,
+        backfill_api_limiter=api_limiter,
+        settings=settings,
+    ) as client:
+        status_response = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        batch_response = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+
+    assert status_response.status_code == 200
+    assert status_response.json()["state"] == "not_started"
+    assert batch_response.status_code == 200
+    assert batch_response.json()["status"]["state"] == "complete"
+    assert batch_response.json()["batch"]["embedded_count"] == 1
+    assert chat_limiter.calls == []
+    assert api_limiter.calls == ["user-a", "user-a"]
+    assert batch_limiter.calls == ["user-a"]
+    assert sum(len(call) for call in adapter.inputs) == 1
+
+
+def test_lila_memory_backfill_control_api_has_a_separate_redacted_limit(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-backfill-api-control-limit.sqlite3", STORE_KEY)
+    asyncio.run(store.save_memory(
+        principal_id="user-a",
+        memory=MemorySnippet(memory_id="api-limit-memory", content="private backfill content"),
+    ))
+    adapter = RecordingEmbeddingAdapter()
+    chat_limiter = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="chat quota exhausted",
+    ))
+    api_limiter = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="internal redis key and limiter details",
+        headers={"Retry-After": "17"},
+    ))
+    batch_limiter = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+
+    with make_client(
+        turn_limiter=chat_limiter,
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=batch_limiter,
+        backfill_api_limiter=api_limiter,
+        settings=settings,
+    ) as client:
+        status_response = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        batch_response = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+
+    for response in (status_response, batch_response):
+        assert response.status_code == 429
+        assert response.json()["detail"] == "Lila memory backfill API rate limit exceeded"
+        assert response.headers["Retry-After"] == "17"
+        assert "internal redis key" not in response.text
+        assert "chat quota" not in response.text
+    assert chat_limiter.calls == []
+    assert api_limiter.calls == ["user-a", "user-a"]
+    assert batch_limiter.calls == []
     assert adapter.inputs == []
 
 
