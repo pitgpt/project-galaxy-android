@@ -2,17 +2,117 @@
 
 ## Latest exact-head update — 2026-12-02
 
-PR #145 current code HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22` adds authenticated Android controls for the existing Core memory-vector backfill:
+PR #145 current HEAD `1a0aeec6e542ef06872b5f1e1aa7a40d123b2257` adds three Compose instrumentation tests for the existing Lila memory settings flow:
 
-- Extends the existing `HttpLilaMemoryClient`; it reuses `HttpLilaProviderCatalog.requestJson`, the existing HTTPS/authentication/response-bound transport and the existing GalaxyApplication composition root. No second HTTP client or owner identity is introduced.
-- Adds strict typed parsing for `GET /v1/lila/memory/vector-backfill` and `POST /v1/lila/memory/vector-backfill`. Status fields are limited to state, scanned/remaining counts and update timestamp; batch responses are checked for bounded and internally consistent counts.
-- `POST` accepts only a client batch size in 1..16. It does not accept an owner ID, endpoint, provider/model ID, embedding dimension, API key, cursor or lease token. The Core resolves the authenticated owner and configured embedding profile.
-- The existing `LilaMemorySettingsScreen` now shows not-started/running/busy/complete state, scanned and remaining counts, explicit refresh, and one user-triggered batch action. It never schedules background indexing.
-- The screen fetches the durable status when opened and after memory save/delete. Progress remains server-owned; Android stores no backfill cursor, lease or provider credential.
-- Added client regressions for GET/POST path and method, batch size, valid status/result parsing, malformed counts, inconsistent batch accounting and pre-transport bound rejection; UI helper tests cover state labels and batch summaries.
-- Exact-head Backend/Android CI for this new HEAD was queued when this note was written; do not transfer the prior `a55b7643` PASS to `aad7485a`.
-- PR #145 remains OPEN / Draft. This is GitHub CI work only; no physical-device verification is claimed.
+- Opening `LilaMemorySettingsScreen` performs GET reads only; the test asserts no backfill POST is emitted by screen entry.
+- One explicit user action sends exactly one bounded POST (batch size 16).
+- After the fake Core status advances, disposing and recreating the screen causes a fresh GET and restores the server-owned scanned/remaining counts without issuing a second POST.
+- BUSY and COMPLETE states disable the batch button.
+- Tests inject a fake request function into the existing `HttpLilaMemoryClient`; they verify Android request/UI behavior, not provider inference or actual embedding egress.
+- Previous HEAD `aad7485a` passed Backend CI [#46757315580](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315580) (387 passed, 2 skipped, 1 warning) and Android CI [#46757315511](https://github.com/pitgpt/project-galaxy-android/actions/runs/46757315511) (7/7). Current exact-head Backend [#46767466092](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466092) and Android [#46767466078](https://github.com/pitgpt/project-galaxy-android/actions/runs/46767466078) remain IN PROGRESS.
+- PR #145 remains OPEN / Draft. No physical-device verification is claimed.
 
+## Назначение## Назначение
+
+Galaxy Android — мобильный клиент Project Galaxy. Он предоставляет основной пользовательский интерфейс, аутентификацию, локальную историю/кеш, доступ к голосовому транспорту и UI мультимодальных функций. Каноническая идентичность и маршрутизация моделей принадлежат Lila Core, а не Android UI.
+
+## Фактическая структура в main
+
+Путь пакета: app/src/main/java/com/pitgpt/galaxy/.
+
+- GalaxyApplication.kt — создание application-level зависимостей.
+- MainActivity.kt — Android entry point и настройка окна.
+- core/model — CharacterProfile, ConversationMessage, MemoryItem, RealtimeSessionCredential и связанные доменные структуры.
+- core/repository — абстракции CharacterRepository, ConversationRepository, MemoryRepository, RealtimeSessionProvider.
+- core/usecase — InitializeGalaxy, SendMessage, CreateRealtimeSession и RealtimeSessionLease.
+- data/auth — SupabaseAuthService, SupabaseClientFactory, AndroidKeystoreSessionManager.
+- data/local — GalaxyDatabase, GalaxyDatabaseFactory, Room entities и DAO.
+- data/repository — Room-backed реализации репозиториев.
+- data/remote — GalaxyAccessTokenProvider и HttpRealtimeSessionProvider.
+- data/voice — RealtimeWebRtcClient.
+- ui — GalaxyHome, GalaxyAuthGate, AvatarPortrait и UI-компоненты.
+
+Main остаётся одним Gradle application module. Разделение пакетов существует, но не следует объявлять отдельные Gradle-модули уже созданными.
+
+## Локальные данные в main
+
+Room database:
+- schema version 2;
+- таблицы CharacterEntity, ConversationMessageEntity, MemoryEntity;
+- migration 1→2 добавляет avatarImageUri к character_profiles;
+- exportSchema=false;
+- README main указывает, что database ещё не encrypted.
+
+MemoryItem имеет scope USER, CHARACTER или SHARED, но сама модель не доказывает наличие законченной системы автоматического извлечения памяти, user review, export или deletion.
+
+В открытом PR #130 и последующих integration branches добавляется SQLCipher, Android Keystore database key, миграция plaintext→encrypted и encrypted media. Эти изменения не являются частью базового main до интеграции.
+
+## Аутентификация
+
+Supabase client используется для login/session management. AndroidKeystoreSessionManager сохраняет Supabase UserSession как AES-GCM ciphertext в SharedPreferences с неэкспортируемым Android Keystore key. Ciphertext preferences исключены из backup/device transfer согласно backup rules. Если Keystore key потерян или недоступен, ciphertext не восстанавливается как действующая сессия.
+
+Не путать шифрование auth session с шифрованием всей Room database.
+
+## Голосовой транспорт
+
+RealtimeWebRtcClient:
+- использует native WebRTC stack;
+- получает уже авторизованный краткоживущий credential;
+- требует RECORD_AUDIO permission;
+- управляет PeerConnection, audio tracks и data channel;
+- не должен сохранять raw audio или долгоживущий provider key.
+
+Credential minting и session lease принадлежат backend, не Android. Подробный поток описан в architecture docs.
+
+Наличие WebRTC класса в main не подтверждает физическую проверку на устройстве, стабильность reconnect или полную live voice UX acceptance. Такие результаты отмечать отдельно.
+
+## Открытые интеграционные PR
+
+### PR #127 — Core chat client
+
+Содержит authenticated Android chat adapter, remote turn provider, local Room history reconciliation и chat UI wiring. Exact-head Android CI run #894 passed на SHA 3507a8b35d8006febffd0e72bd81812633dd1ac0. PR остаётся Draft.
+
+### PR #130 — Provider settings and encrypted storage
+
+Добавляет backend config storage, Android provider catalog UI, per-conversation model selection и SQLCipher/encrypted-media foundation. Exact-head Android CI run #715 passed на SHA 31efdeddf71a8582ac9b50c9b5ceb41168f099d9. Это CI ветки PR, не main и не физическое устройство.
+
+### PR #132 — ComfyUI integration
+
+Добавляет image-generation UI в текущую беседу, Core image client, Room/SQLCipher request/job storage, encrypted media integration и instrumentation coverage. Exact-head Android CI run #1028 завершился 7/7 PASS, включая instrumentation, production-authenticated ComfyUI CPU lifecycle и build. Это не физическое устройство и не SDXL inference.
+
+### PR #145 — canonical identity projection and read-only identity screen
+
+The canonical identity projection originated in earlier PR #145 commit `47ecaf36fe0fd0698be40f71458fbf4bbcfc4265` and is retained at current HEAD `aad7485a9349ff6fc310662e202f0799d4a7bf22`. It adds:
+- LilaIdentitySnapshot and the read-only LilaIdentityRepository contract;
+- HttpLilaIdentityRepository using the existing authenticated HttpLilaProviderCatalog transport, with no second HTTP client, bundled persona fallback or local identity authority;
+- strict validation of snapshot schema, exact field set, lila.primary ID, supported schema version, bounded values and canonical SHA-256 revision;
+- agentId and identityRevision in LilaTurnResult, required on normal responses and completed idempotent replay;
+- encrypted Room persistence of each assistant message's identity revision (Room schema 6→7), preserving legacy rows as NULL;
+- remote-history reconciliation that retains a locally stored revision when a legacy remote row has no revision;
+- a read-only `LilaIdentityScreen` reachable from GalaxyHome, displaying Core-owned identity, principles, safety boundaries and revision; errors are visible/retryable and never fall back to local CharacterProfile;
+- wording that separates local character/avatar presentation metadata from canonical identity and model instructions.
+
+Two Compose instrumentation tests cover successful snapshot rendering and fail-closed error handling, diagnostic redaction and retry. Backend CI #170 passed (325 passed, 2 skipped, 1 warning); exact-head Android CI #1060 passed 7/7 jobs, including the instrumentation job and live API 33 Android/Core E2E. The live E2E fetched the canonical snapshot, sent real authenticated turns through Ollama and llama.cpp, exercised explicit fallback, and asserted the same revision across remote history, Room persistence and independent SQLCipher reopen. The same conversation completed a ComfyUI CPU image job and verified encrypted image readback.
+
+The cited identity-screen instrumentation and API 33 E2E are historical Draft-stack emulator evidence for the earlier identity slice. The new current HEAD `aad7485a` has its own queued exact-head CI. No physical-device verification, live LM Studio on the user's Windows machine, SDXL GPU inference or Desktop executable is claimed. PR #145 remains Draft and is not in main.
+
+
+## Обязательные правила
+
+1. UI не должен владеть канонической identity или самостоятельно выбирать произвольный provider.
+2. Owner identity определяется сервером из authenticated session.
+3. Realtime client secrets и provider credentials не сохраняются в открытом виде.
+4. Локальная история и Core history должны иметь явные правила синхронизации, conflict handling и owner scope.
+5. Все изменения Room schema сопровождаются migration tests и recovery tests.
+6. В документах различать JVM unit tests, emulator instrumentation и физическое устройство.
+
+
+## Latest exact-head verification — 2026-11-30 04:03 MSK
+
+- Current identity/client integration HEAD: PR #145 `ea0859f61892ebee09c9e92176888434d49616bb`; compare with #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`: 24 ahead / 0 behind.
+- Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679) passed 7/7 jobs, including instrumentation, live Android/Core E2E, ComfyUI CPU lifecycle and APK build. Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686) passed on the same HEAD.
+- Debug APK artifact [#15337176281](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679/artifacts/15337176281): 40,294,188 bytes; GitHub archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`; expires 2026-12-14 00:28:30 UTC.
+- This remains Draft-stack emulator CI, not a physical Android verification. SQLCipher migration/recovery, hardware Keystore, backup/restore, live LM Studio on user Windows, cloud provider, SDXL GPU and Desktop executable acceptance remain open.
 ## Назначение
 
 Galaxy Android — мобильный клиент Project Galaxy. Он предоставляет основной пользовательский интерфейс, аутентификацию, локальную историю/кеш, доступ к голосовому транспорту и UI мультимодальных функций. Каноническая идентичность и маршрутизация моделей принадлежат Lila Core, а не Android UI.
