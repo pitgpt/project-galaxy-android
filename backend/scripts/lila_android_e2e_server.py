@@ -97,6 +97,13 @@ def main() -> None:
     ollama_url = os.environ["LILA_LIVE_OLLAMA_URL"].rstrip("/")
     llama_cpp_url = os.environ["LILA_LIVE_LLAMA_CPP_URL"].rstrip("/")
     model_id = os.environ["LILA_LIVE_OLLAMA_MODEL"]
+    embedding_model_id = os.environ["LILA_LIVE_OLLAMA_EMBEDDING_MODEL"]
+    embedding_dimensions_text = os.environ["LILA_LIVE_OLLAMA_EMBEDDING_DIMENSIONS"]
+    if not embedding_dimensions_text.isascii() or not embedding_dimensions_text.isdecimal():
+        raise RuntimeError("The Android E2E embedding dimensions must be a decimal integer")
+    embedding_dimensions = int(embedding_dimensions_text)
+    if not 1 <= embedding_dimensions <= 4096:
+        raise RuntimeError("The Android E2E embedding dimensions are outside the supported bound")
     llama_cpp_model_id = os.environ["LILA_LIVE_LLAMA_CPP_MODEL"]
     comfyui_url = os.environ["LILA_LIVE_COMFYUI_URL"].rstrip("/")
     redis_url = os.environ["REDIS_URL"]
@@ -146,6 +153,7 @@ def main() -> None:
         raise RuntimeError("The Android E2E ComfyUI endpoint must use the isolated local CPU server")
     if (
         not model_id.strip()
+        or not embedding_model_id.strip()
         or not llama_cpp_model_id.strip()
         or not Path(tls_cert).is_file()
         or not Path(tls_key).is_file()
@@ -204,6 +212,11 @@ def main() -> None:
             "You are Lila, a concise and friendly Russian-language AI companion. "
             "Answer naturally and briefly."
         ),
+        lila_memory_embedding_provider_type="local",
+        lila_memory_embedding_base_url=ollama_url,
+        lila_memory_embedding_model_id=embedding_model_id,
+        lila_memory_embedding_timeout_seconds=120.0,
+        lila_memory_embedding_dimensions=embedding_dimensions,
     )
 
     config_path.parent.mkdir(parents=True, exist_ok=True)

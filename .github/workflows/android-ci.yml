@@ -177,6 +177,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
           docker exec lila-live-ollama ollama pull qwen2.5:0.5b
+          docker exec lila-live-ollama ollama pull nomic-embed-text
           docker exec lila-live-ollama ollama list
       - name: Run authenticated production-composition model E2E
         working-directory: backend
@@ -374,6 +375,8 @@ jobs:
           LILA_LIVE_COMFYUI_URL: http://127.0.0.1:8188
           LILA_LIVE_LLAMA_CPP_MODEL: qwen2.5-0.5b-llama-cpp
           LILA_LIVE_OLLAMA_MODEL: qwen2.5:0.5b
+          LILA_LIVE_OLLAMA_EMBEDDING_MODEL: nomic-embed-text
+          LILA_LIVE_OLLAMA_EMBEDDING_DIMENSIONS: "768"
           REDIS_URL: redis://127.0.0.1:6379/15
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:

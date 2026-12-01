@@ -76,6 +76,9 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             },
             diagnosticObserver = catalogDiagnostics::add
         )
+        val memoryClient = HttpLilaMemoryClient { method, path, body ->
+            catalog.requestJson(method, path, body)
+        }
         suspend fun <T> catalogStep(name: String, action: suspend () -> T): T {
             try {
                 return action()
@@ -102,6 +105,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
         var generatedImageRequestId: String? = null
         var generatedImageJobId: String? = null
         var generatedImageAssetId: String? = null
+        val backfillMemoryIds = mutableListOf<String>()
 
         try {
             val identity = catalogStep("load-primary-identity") {
@@ -109,6 +113,56 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             }
             assertEquals("lila.primary", identity.agentId)
             assertEquals(1, identity.schemaVersion)
+
+            val memoryEntries = listOf(
+                UUID.randomUUID().toString() to
+                    "The cobalt archive opens at sunrise and stores the Galaxy architecture notes.",
+                UUID.randomUUID().toString() to
+                    "A silver compass points toward the quiet northern observatory."
+            )
+            memoryEntries.forEach { (memoryId, content) ->
+                backfillMemoryIds += memoryId
+                val savedMemory = catalogStep("save-memory-for-backfill") {
+                    memoryClient.save(memoryId, content)
+                }
+                assertEquals(memoryId, savedMemory.memoryId)
+            }
+            val pendingBackfill = catalogStep("read-memory-backfill-before-run") {
+                memoryClient.getBackfillStatus()
+            }
+            assertEquals(LilaMemoryBackfillState.NOT_STARTED, pendingBackfill.state)
+            assertEquals(2, pendingBackfill.remainingCount)
+
+            val backfill = catalogStep("run-authenticated-memory-backfill") {
+                memoryClient.runBackfillBatch(batchSize = 16)
+            }
+            assertEquals(LilaMemoryBackfillBatchState.PROGRESSED, backfill.batch.state)
+            assertEquals(2, backfill.batch.scannedCount)
+            assertEquals(2, backfill.batch.embeddedCount)
+            assertEquals(0, backfill.batch.skippedCount)
+            assertTrue(backfill.batch.complete)
+            assertEquals(LilaMemoryBackfillState.COMPLETE, backfill.status.state)
+            assertEquals(2, backfill.status.scannedCount)
+            assertEquals(0, backfill.status.remainingCount)
+
+            val completedBackfill = catalogStep("read-completed-memory-backfill") {
+                memoryClient.getBackfillStatus()
+            }
+            assertEquals(LilaMemoryBackfillState.COMPLETE, completedBackfill.state)
+            assertEquals(2, completedBackfill.scannedCount)
+            assertEquals(0, completedBackfill.remainingCount)
+
+            val completedReplay = catalogStep("repeat-completed-memory-backfill") {
+                memoryClient.runBackfillBatch(batchSize = 16)
+            }
+            assertEquals(LilaMemoryBackfillBatchState.COMPLETE, completedReplay.batch.state)
+            assertEquals(0, completedReplay.batch.scannedCount)
+            assertTrue(completedReplay.batch.complete)
+
+            val semanticResults = catalogStep("search-backfilled-memory") {
+                memoryClient.search(query = memoryEntries.first().second, limit = 8)
+            }
+            assertTrue(semanticResults.any { it.memoryId == memoryEntries.first().first })
 
             val created = catalogStep("create-provider") {
                 catalog.createProvider(
@@ -678,6 +732,9 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 runCatching { app.comfyUiJobStore.delete(jobId) }
             }
             runCatching { app.conversations.clearForCharacter(storageCharacterId) }
+            backfillMemoryIds.forEach { memoryId ->
+                runCatching { memoryClient.delete(memoryId) }
+            }
             runCatching { catalog.deleteProvider(llamaCppProviderId) }
             runCatching { catalog.deleteProvider(providerId) }
         }
