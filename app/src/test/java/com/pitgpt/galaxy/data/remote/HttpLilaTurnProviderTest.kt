@@ -308,6 +308,85 @@ class HttpLilaTurnProviderTest {
     }
 
     @Test
+    fun reconcilesRateLimitedReplayToItsPreviouslyCommittedResponse() = runBlocking {
+        val turn = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns"),
+            429,
+            """{"detail":"Lila turn rate limit exceeded"}"""
+        )
+        val status = FakeConnection(
+            URL("https://api.example.test/v1/lila/conversations/conversation-1/turns/$idempotencyKey"),
+            200,
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("status", "completed")
+                .put(
+                    "response",
+                    JSONObject()
+                        .put("conversation_id", "conversation-1")
+                        .put("text", "Ответ уже сохранён")
+                        .put("agent_id", "lila.primary")
+                        .put("identity_revision", identityRevision)
+                        .put("provider_id", "cloud-primary")
+                        .put("model_id", "model-a")
+                )
+                .toString()
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "supabase-access-token" },
+            connectionFactory = { url ->
+                if (url.path.endsWith("/$idempotencyKey")) status else turn
+            }
+        )
+
+        val result = provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+
+        assertEquals("Ответ уже сохранён", result.text)
+        assertEquals("lila.primary", result.agentId)
+        assertEquals(identityRevision, result.identityRevision)
+        assertEquals("cloud-primary", result.providerId)
+        assertEquals("model-a", result.modelId)
+        assertEquals("POST", turn.requestMethod)
+        assertEquals("GET", status.requestMethod)
+        assertEquals(idempotencyKey, turn.requestHeaders["Idempotency-Key"])
+        assertTrue(turn.disconnected)
+        assertTrue(status.disconnected)
+    }
+
+    @Test
+    fun preservesRateLimitWhenIdempotencyStatusDoesNotExist() = runBlocking {
+        val turn = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns"),
+            429,
+            """{"detail":"Lila turn rate limit exceeded"}"""
+        )
+        val status = FakeConnection(
+            URL("https://api.example.test/v1/lila/conversations/conversation-1/turns/$idempotencyKey"),
+            404,
+            """{"detail":"Not found"}"""
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "supabase-access-token" },
+            connectionFactory = { url ->
+                if (url.path.endsWith("/$idempotencyKey")) status else turn
+            }
+        )
+
+        val error = expectApiError {
+            provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+        }
+
+        assertEquals(429, error.httpStatus)
+        assertTrue(error.message.orEmpty().contains("лимит", ignoreCase = true))
+        assertEquals("POST", turn.requestMethod)
+        assertEquals("GET", status.requestMethod)
+        assertTrue(turn.disconnected)
+        assertTrue(status.disconnected)
+    }
+
+    @Test
     fun readsCompletedTurnStatusWithoutPostingAnotherGeneration() = runBlocking {
         val status = FakeConnection(
             URL("https://api.example.test/v1/lila/conversations/00000000-0000-4000-8000-000000000501/turns/$idempotencyKey"),
