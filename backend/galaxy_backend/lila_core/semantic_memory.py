@@ -46,6 +46,18 @@ class PersistentMemoryVectorStore(Protocol):
     ) -> Sequence[str]:
         ...
 
+    async def load_indexed_memory_candidates(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        limit: int,
+    ) -> Sequence[tuple[MemorySnippet, Sequence[float]]]:
+        """Load one bounded page of already-indexed records for this owner/profile."""
+        ...
+
 
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if not left or len(left) != len(right):
@@ -79,12 +91,18 @@ class SemanticMemorySearch:
         adapter: EmbeddingAdapter,
         *,
         candidate_limit: int = 31,
+        historical_candidate_limit: int = 128,
     ) -> None:
         if not 1 <= candidate_limit <= 31:
             raise ValueError("semantic candidate limit must be between 1 and 31")
+        if not 1 <= historical_candidate_limit <= 128:
+            raise ValueError(
+                "historical semantic candidate limit must be between 1 and 128"
+            )
         self._reader = reader
         self._adapter = adapter
         self._candidate_limit = candidate_limit
+        self._historical_candidate_limit = historical_candidate_limit
 
     async def search(
         self,
@@ -120,77 +138,141 @@ class SemanticMemorySearch:
                 or memory.valid_from_epoch_millis <= now_epoch_millis
             )
         )
-        if not candidates:
-            return ()
 
         load_vectors = getattr(self._reader, "load_memory_vectors", None)
         save_vectors = getattr(self._reader, "save_memory_vectors", None)
-        vectors_by_id: dict[str, tuple[float, ...]] = {}
+        load_indexed_candidates = getattr(
+            self._reader, "load_indexed_memory_candidates", None
+        )
+        persistent_cache = callable(load_vectors) and callable(save_vectors)
+        if not candidates and not (
+            persistent_cache and callable(load_indexed_candidates)
+        ):
+            return ()
 
-        if callable(load_vectors) and callable(save_vectors):
+        vectors_by_id: dict[str, tuple[float, ...]] = {}
+        memories_by_id = {memory.memory_id: memory for memory in candidates}
+
+        if persistent_cache:
             query_vector = validate_embedding_vectors(
                 await self._adapter.embed((query,)),
                 expected_count=1,
             )[0]
-            cached = await load_vectors(
-                principal_id=principal_id,
-                memories=candidates,
-                provider_id=self._adapter.provider_id,
-                model_id=self._adapter.model_id,
-                dimensions=len(query_vector),
-            )
-            for memory in candidates:
-                vector = cached.get(memory.memory_id)
-                if vector is None:
-                    continue
-                normalized = validate_embedding_vectors(
-                    (vector,),
-                    expected_count=1,
-                )[0]
-                if len(normalized) == len(query_vector):
-                    vectors_by_id[memory.memory_id] = normalized
 
-            missing = tuple(
-                memory for memory in candidates
-                if memory.memory_id not in vectors_by_id
-            )
-            if missing:
-                generated = validate_embedding_vectors(
-                    await self._adapter.embed(tuple(memory.content for memory in missing)),
-                    expected_count=len(missing),
+            if candidates:
+                cached = await load_vectors(
+                    principal_id=principal_id,
+                    memories=candidates,
+                    provider_id=self._adapter.provider_id,
+                    model_id=self._adapter.model_id,
+                    dimensions=len(query_vector),
                 )
-                if any(len(vector) != len(query_vector) for vector in generated):
+                for memory in candidates:
+                    vector = cached.get(memory.memory_id)
+                    if vector is None:
+                        continue
+                    normalized = validate_embedding_vectors(
+                        (vector,),
+                        expected_count=1,
+                    )[0]
+                    if len(normalized) == len(query_vector):
+                        vectors_by_id[memory.memory_id] = normalized
+
+                missing = tuple(
+                    memory for memory in candidates
+                    if memory.memory_id not in vectors_by_id
+                )
+                if missing:
+                    generated = validate_embedding_vectors(
+                        await self._adapter.embed(
+                            tuple(memory.content for memory in missing)
+                        ),
+                        expected_count=len(missing),
+                    )
+                    if any(
+                        len(vector) != len(query_vector)
+                        for vector in generated
+                    ):
+                        raise EmbeddingAdapterContractError(
+                            "Embedding provider changed vector dimensions within one profile"
+                        )
+                    saved_ids = set(
+                        await save_vectors(
+                            principal_id=principal_id,
+                            embeddings=tuple(
+                                zip(missing, generated, strict=True)
+                            ),
+                            provider_id=self._adapter.provider_id,
+                            model_id=self._adapter.model_id,
+                        )
+                    )
+                    for memory, vector in zip(
+                        missing, generated, strict=True
+                    ):
+                        # A concurrent correction may invalidate this candidate
+                        # while the provider request is in flight.
+                        if memory.memory_id in saved_ids:
+                            vectors_by_id[memory.memory_id] = vector
+
+            if callable(load_indexed_candidates):
+                indexed = await load_indexed_candidates(
+                    principal_id=principal_id,
+                    provider_id=self._adapter.provider_id,
+                    model_id=self._adapter.model_id,
+                    dimensions=len(query_vector),
+                    limit=self._historical_candidate_limit,
+                )
+                if isinstance(indexed, (str, bytes)) or not isinstance(indexed, Sequence):
                     raise EmbeddingAdapterContractError(
-                        "Embedding provider changed vector dimensions within one profile"
+                        "Persistent memory index returned an invalid candidate page"
                     )
-                saved_ids = set(
-                    await save_vectors(
-                        principal_id=principal_id,
-                        embeddings=tuple(zip(missing, generated, strict=True)),
-                        provider_id=self._adapter.provider_id,
-                        model_id=self._adapter.model_id,
-                    )
-                )
-                for memory, vector in zip(missing, generated, strict=True):
-                    # A concurrent memory correction may invalidate the candidate
-                    # while the provider request is in flight. Only rank vectors
-                    # the store confirms it persisted against the current content.
-                    if memory.memory_id in saved_ids:
-                        vectors_by_id[memory.memory_id] = vector
+                for entry in tuple(indexed)[: self._historical_candidate_limit]:
+                    try:
+                        raw_memory, raw_vector = entry
+                    except (TypeError, ValueError):
+                        raise EmbeddingAdapterContractError(
+                            "Persistent memory index returned an invalid candidate"
+                        ) from None
+                    memory = MemorySnippet.model_validate(raw_memory)
+                    if (
+                        memory.status == "superseded"
+                        or (
+                            memory.valid_from_epoch_millis is not None
+                            and memory.valid_from_epoch_millis > now_epoch_millis
+                        )
+                    ):
+                        continue
+                    normalized = validate_embedding_vectors(
+                        (raw_vector,),
+                        expected_count=1,
+                    )[0]
+                    if len(normalized) != len(query_vector):
+                        raise EmbeddingAdapterContractError(
+                            "Persistent memory index returned an incompatible vector dimension"
+                        )
+                    # The store decrypts and validates the current source record
+                    # against its HMAC digest. Prefer that current snapshot if a
+                    # correction raced with the recent-window read.
+                    memories_by_id[memory.memory_id] = memory
+                    vectors_by_id[memory.memory_id] = normalized
         else:
             generated = validate_embedding_vectors(
-                await self._adapter.embed((query, *(item.content for item in candidates))),
+                await self._adapter.embed(
+                    (query, *(item.content for item in candidates))
+                ),
                 expected_count=len(candidates) + 1,
             )
             query_vector = generated[0]
             vectors_by_id = {
                 memory.memory_id: vector
-                for memory, vector in zip(candidates, generated[1:], strict=True)
+                for memory, vector in zip(
+                    candidates, generated[1:], strict=True
+                )
             }
 
         ranked = []
-        for memory in candidates:
-            vector = vectors_by_id.get(memory.memory_id)
+        for memory_id, memory in memories_by_id.items():
+            vector = vectors_by_id.get(memory_id)
             if vector is None:
                 continue
             similarity = cosine_similarity(query_vector, vector)

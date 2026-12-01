@@ -228,6 +228,35 @@ class FakeMemoryReader:
         return None
 
 
+class FakePersistentMemoryReader(FakeMemoryReader):
+    def __init__(self, lexical=(), recent=(), indexed=()):
+        super().__init__(lexical=lexical, recent=recent)
+        self.indexed = tuple(indexed)
+        self.indexed_calls = []
+
+    async def load_memory_vectors(
+        self, *, principal_id, memories, provider_id, model_id, dimensions
+    ):
+        return {}
+
+    async def save_memory_vectors(
+        self, *, principal_id, embeddings, provider_id, model_id
+    ):
+        return tuple(memory.memory_id for memory, _ in embeddings)
+
+    async def load_indexed_memory_candidates(
+        self, *, principal_id, provider_id, model_id, dimensions, limit
+    ):
+        self.indexed_calls.append({
+            "principal_id": principal_id,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "dimensions": dimensions,
+            "limit": limit,
+        })
+        return self.indexed[:limit]
+
+
 class FakeEmbeddingAdapter:
     provider_id = "test-embedding"
     model_id = "test-embedding-model"
@@ -363,6 +392,53 @@ def test_context_uses_hybrid_memory_retrieval_without_changing_provider_contract
         "semantic",
     ]
     assert result.messages[-1].content == "same conversation topic"
+
+
+def test_semantic_search_uses_indexed_history_when_recent_window_is_empty():
+    future = MemorySnippet(
+        memory_id="future-indexed",
+        content="future indexed fact",
+        valid_from_epoch_millis=time.time_ns() // 1_000_000 + 60_000,
+    )
+    superseded = MemorySnippet(
+        memory_id="superseded-indexed",
+        content="superseded indexed fact",
+        status="superseded",
+    )
+    historical = MemorySnippet(
+        memory_id="historical-indexed",
+        content="old but already indexed project fact",
+        importance=0.9,
+    )
+    reader = FakePersistentMemoryReader(indexed=(
+        (future, (0.99, 0.01)),
+        (superseded, (0.98, 0.02)),
+        (historical, (0.97, 0.03)),
+    ))
+    adapter = FakeEmbeddingAdapter({
+        "current project question": (1.0, 0.0),
+    })
+
+    results = asyncio.run(
+        SemanticMemorySearch(reader, adapter).search(
+            principal_id="authenticated-owner",
+            query="current project question",
+            limit=3,
+        )
+    )
+
+    assert [item.memory_id for item in results] == ["historical-indexed"]
+    assert reader.recent_calls == [
+        {"principal_id": "authenticated-owner", "limit": 31}
+    ]
+    assert reader.indexed_calls == [{
+        "principal_id": "authenticated-owner",
+        "provider_id": "test-embedding",
+        "model_id": "test-embedding-model",
+        "dimensions": 2,
+        "limit": 128,
+    }]
+    assert adapter.inputs == [("current project question",)]
 
 
 def test_recent_semantic_candidates_are_bounded_and_owner_scoped(tmp_path):
@@ -529,6 +605,104 @@ def test_semantic_search_persists_vectors_and_reuses_them_after_restart(tmp_path
         ("the Galaxy project",),
         ("persistent memory about the Galaxy project",),
     ]
+
+
+def test_semantic_search_retrieves_indexed_history_beyond_recent_window_owner_scoped(tmp_path):
+    path = tmp_path / "historical-semantic-memory.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    provider_id = "test-embedding"
+    model_id = "test-embedding-model"
+    historical = MemorySnippet(
+        memory_id="historical-match",
+        content="an older indexed memory about the project",
+        importance=1.0,
+    )
+    asyncio.run(store.save_memory(
+        principal_id="owner-a",
+        memory=historical,
+    ))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="owner-a",
+        embeddings=((historical, (1.0, 0.0)),),
+        provider_id=provider_id,
+        model_id=model_id,
+    ))
+
+    # Ensure all following records are newer than the historical record.
+    time.sleep(0.003)
+    for index in range(31):
+        recent = MemorySnippet(
+            memory_id=f"recent-{index}",
+            content=f"recent unrelated memory {index}",
+        )
+        asyncio.run(store.save_memory(
+            principal_id="owner-a",
+            memory=recent,
+        ))
+        asyncio.run(store.save_memory_vectors(
+            principal_id="owner-a",
+            embeddings=((recent, (0.0, 1.0)),),
+            provider_id=provider_id,
+            model_id=model_id,
+        ))
+
+    other_owner = MemorySnippet(
+        memory_id="owner-b-only",
+        content="owner B private historical match",
+        importance=1.0,
+    )
+    asyncio.run(store.save_memory(
+        principal_id="owner-b",
+        memory=other_owner,
+    ))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="owner-b",
+        embeddings=((other_owner, (0.999, 0.001)),),
+        provider_id=provider_id,
+        model_id=model_id,
+    ))
+
+    recent_ids = {
+        item.memory_id
+        for item in asyncio.run(store.load_recent_memories(
+            principal_id="owner-a",
+            limit=31,
+        ))
+    }
+    assert "historical-match" not in recent_ids
+
+    adapter = FakeEmbeddingAdapter({
+        "historical project query": (1.0, 0.0),
+    })
+    results = asyncio.run(
+        SemanticMemorySearch(store, adapter).search(
+            principal_id="owner-a",
+            query="historical project query",
+            limit=1,
+        )
+    )
+
+    assert [item.memory_id for item in results] == ["historical-match"]
+    assert adapter.inputs == [("historical project query",)]
+
+    owner_b_candidates = asyncio.run(store.load_indexed_memory_candidates(
+        principal_id="owner-b",
+        provider_id=provider_id,
+        model_id=model_id,
+        dimensions=2,
+        limit=128,
+    ))
+    assert [memory.memory_id for memory, _ in owner_b_candidates] == [
+        "owner-b-only"
+    ]
+    with pytest.raises(ValueError, match="indexed semantic candidate limit"):
+        asyncio.run(store.load_indexed_memory_candidates(
+            principal_id="owner-a",
+            provider_id=provider_id,
+            model_id=model_id,
+            dimensions=2,
+            limit=129,
+        ))
 
 
 def test_managed_embedding_profile_namespace_is_endpoint_scoped():
