@@ -33,6 +33,10 @@ import androidx.compose.ui.unit.sp
 import com.pitgpt.galaxy.data.remote.GalaxyApiException
 import com.pitgpt.galaxy.data.remote.HttpLilaMemoryClient
 import com.pitgpt.galaxy.data.remote.LilaMemorySnippet
+import com.pitgpt.galaxy.data.remote.LilaMemoryBackfillBatch
+import com.pitgpt.galaxy.data.remote.LilaMemoryBackfillBatchState
+import com.pitgpt.galaxy.data.remote.LilaMemoryBackfillState
+import com.pitgpt.galaxy.data.remote.LilaMemoryBackfillStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -42,6 +46,25 @@ private val MemoryScreenMuted = Color(0xFF9AA8C5)
 
 internal fun lilaMemoryDeleteNotice(deleted: Boolean): String =
     if (deleted) "Воспоминание удалено." else "Запись уже отсутствует или недоступна."
+
+internal fun lilaMemoryBackfillStatusLabel(status: LilaMemoryBackfillStatus?): String =
+    when (status?.state) {
+        LilaMemoryBackfillState.NOT_STARTED -> "ЕЩЁ НЕ ЗАПУЩЕНО"
+        LilaMemoryBackfillState.RUNNING -> "МОЖНО ПРОДОЛЖИТЬ"
+        LilaMemoryBackfillState.BUSY -> "СЕЙЧАС ВЫПОЛНЯЕТСЯ"
+        LilaMemoryBackfillState.COMPLETE -> "ИНДЕКСАЦИЯ ЗАВЕРШЕНА"
+        null -> "СТАТУС НЕ ЗАГРУЖЕН"
+    }
+
+internal fun lilaMemoryBackfillBatchNotice(batch: LilaMemoryBackfillBatch): String =
+    when (batch.state) {
+        LilaMemoryBackfillBatchState.PROGRESSED ->
+            "Пакет обработан: проверено ${batch.scannedCount}, создано embeddings ${batch.embeddedCount}, пропущено ${batch.skippedCount}."
+        LilaMemoryBackfillBatchState.BUSY ->
+            "Индексация уже выполняется. Обнови состояние перед следующим запуском."
+        LilaMemoryBackfillBatchState.COMPLETE ->
+            "Все подходящие воспоминания уже проиндексированы."
+    }
 
 @Composable
 fun LilaMemorySettingsScreen(
@@ -58,6 +81,11 @@ fun LilaMemorySettingsScreen(
     var isSaving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var backfillStatus by remember { mutableStateOf<LilaMemoryBackfillStatus?>(null) }
+    var isBackfillLoading by remember { mutableStateOf(true) }
+    var isBackfillRunning by remember { mutableStateOf(false) }
+    var backfillError by remember { mutableStateOf<String?>(null) }
+    var backfillNotice by remember { mutableStateOf<String?>(null) }
 
     suspend fun reload() {
         isLoading = true
@@ -74,7 +102,25 @@ fun LilaMemorySettingsScreen(
         }
     }
 
-    LaunchedEffect(Unit) { reload() }
+    suspend fun reloadBackfillStatus() {
+        isBackfillLoading = true
+        backfillError = null
+        try {
+            backfillStatus = client.getBackfillStatus()
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            backfillError = (exception as? GalaxyApiException)?.message
+                ?: "Не удалось загрузить состояние индексации памяти."
+        } finally {
+            isBackfillLoading = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        reload()
+        reloadBackfillStatus()
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
@@ -97,6 +143,86 @@ fun LilaMemorySettingsScreen(
             color = MemoryScreenMuted,
             fontSize = 12.sp
         )
+
+        Card(shape = RoundedCornerShape(16.dp)) {
+            Column(
+                Modifier.fillMaxWidth().padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("ИНДЕКСАЦИЯ ВЕКТОРОВ", fontWeight = FontWeight.Bold)
+                Text(
+                    lilaMemoryBackfillStatusLabel(backfillStatus),
+                    color = MemoryScreenText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                backfillStatus?.let { status ->
+                    Text(
+                        "Обработано: ${status.scannedCount} · Осталось: ${status.remainingCount}",
+                        color = MemoryScreenMuted,
+                        fontSize = 12.sp
+                    )
+                    if (status.updatedAtEpochMillis > 0L) {
+                        Text(
+                            "Прогресс хранится в Core и восстановится после перезапуска.",
+                            color = MemoryScreenMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Text(
+                    "Один запуск обрабатывает не более 16 записей. Индексация выполняется только по твоей команде.",
+                    color = MemoryScreenMuted,
+                    fontSize = 11.sp
+                )
+                backfillError?.let {
+                    Text(it, color = Color(0xFFFF9B9B), fontSize = 12.sp)
+                }
+                backfillNotice?.let {
+                    Text(it, color = Color(0xFF75E2BD), fontSize = 11.sp)
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        enabled = !isBackfillLoading && !isBackfillRunning,
+                        onClick = { scope.launch { reloadBackfillStatus() } }
+                    ) {
+                        Text("ОБНОВИТЬ", color = MemoryScreenText)
+                    }
+                    Button(
+                        enabled = !isBackfillLoading && !isBackfillRunning && !isSaving &&
+                            backfillStatus != null &&
+                            backfillStatus?.state != LilaMemoryBackfillState.BUSY &&
+                            backfillStatus?.state != LilaMemoryBackfillState.COMPLETE,
+                        onClick = {
+                            scope.launch {
+                                isBackfillRunning = true
+                                backfillError = null
+                                backfillNotice = null
+                                try {
+                                    val result = client.runBackfillBatch()
+                                    backfillStatus = result.status
+                                    backfillNotice = lilaMemoryBackfillBatchNotice(result.batch)
+                                } catch (exception: CancellationException) {
+                                    throw exception
+                                } catch (exception: Exception) {
+                                    backfillError = (exception as? GalaxyApiException)?.message
+                                        ?: "Не удалось продолжить индексацию памяти."
+                                } finally {
+                                    isBackfillRunning = false
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(if (isBackfillRunning) "ИНДЕКСАЦИЯ…" else "ОБРАБОТАТЬ ПАКЕТ")
+                    }
+                }
+            }
+        }
 
         OutlinedTextField(
             value = query,
@@ -149,6 +275,7 @@ fun LilaMemorySettingsScreen(
                                     editingMemoryId = null
                                     notice = "Воспоминание сохранено в Lila Core."
                                     reload()
+                                    reloadBackfillStatus()
                                 } catch (exception: CancellationException) {
                                     throw exception
                                 } catch (exception: Exception) {
@@ -236,6 +363,7 @@ fun LilaMemorySettingsScreen(
                             pendingDelete = null
                             notice = lilaMemoryDeleteNotice(deleted)
                             reload()
+                            reloadBackfillStatus()
                         } catch (exception: CancellationException) {
                             throw exception
                         } catch (exception: Exception) {

@@ -103,6 +103,130 @@ class HttpLilaMemoryClientTest {
     }
 
     @Test
+    fun backfillStatusUsesAuthenticatedGetAndParsesOnlyProgressFields() = runBlocking {
+        var observedMethod = ""
+        var observedPath = ""
+        var observedBody: JSONObject? = JSONObject().put("unexpected", true)
+        val client = HttpLilaMemoryClient { method, path, body ->
+            observedMethod = method
+            observedPath = path
+            observedBody = body
+            JSONObject()
+                .put("state", "running")
+                .put("scanned_count", 32)
+                .put("remaining_count", 68)
+                .put("updated_at_epoch_millis", 1_700_000_000_000L)
+        }
+
+        val status = client.getBackfillStatus()
+
+        assertEquals("GET", observedMethod)
+        assertEquals("/v1/lila/memory/vector-backfill", observedPath)
+        assertNull(observedBody)
+        assertEquals(LilaMemoryBackfillState.RUNNING, status.state)
+        assertEquals(32, status.scannedCount)
+        assertEquals(68, status.remainingCount)
+        assertEquals(1_700_000_000_000L, status.updatedAtEpochMillis)
+    }
+
+    @Test
+    fun runBackfillSubmitsOneBoundedBatchAndParsesResult() = runBlocking {
+        var observedMethod = ""
+        var observedPath = ""
+        var observedBatchSize = 0
+        val client = HttpLilaMemoryClient { method, path, body ->
+            observedMethod = method
+            observedPath = path
+            observedBatchSize = body?.getInt("batch_size") ?: 0
+            JSONObject()
+                .put(
+                    "status",
+                    JSONObject()
+                        .put("state", "running")
+                        .put("scanned_count", 16)
+                        .put("remaining_count", 24)
+                        .put("updated_at_epoch_millis", 1_700_000_000_000L)
+                )
+                .put(
+                    "batch",
+                    JSONObject()
+                        .put("state", "progressed")
+                        .put("scanned_count", 16)
+                        .put("embedded_count", 14)
+                        .put("skipped_count", 2)
+                        .put("complete", false)
+                )
+        }
+
+        val result = client.runBackfillBatch()
+
+        assertEquals("POST", observedMethod)
+        assertEquals("/v1/lila/memory/vector-backfill", observedPath)
+        assertEquals(16, observedBatchSize)
+        assertEquals(LilaMemoryBackfillState.RUNNING, result.status.state)
+        assertEquals(LilaMemoryBackfillBatchState.PROGRESSED, result.batch.state)
+        assertEquals(14, result.batch.embeddedCount)
+        assertEquals(2, result.batch.skippedCount)
+    }
+
+    @Test
+    fun malformedBackfillCountsAreRejectedBeforeUiCanDisplayThem() = runBlocking {
+        val client = HttpLilaMemoryClient { _, _, _ ->
+            JSONObject()
+                .put("state", "running")
+                .put("scanned_count", -1)
+                .put("remaining_count", 10)
+                .put("updated_at_epoch_millis", 1_700_000_000_000L)
+        }
+
+        val rejected = runCatching { client.getBackfillStatus() }.isFailure
+
+        assertTrue(rejected)
+    }
+
+    @Test
+    fun inconsistentBackfillBatchIsRejected() = runBlocking {
+        val client = HttpLilaMemoryClient { _, _, _ ->
+            JSONObject()
+                .put(
+                    "status",
+                    JSONObject()
+                        .put("state", "running")
+                        .put("scanned_count", 16)
+                        .put("remaining_count", 24)
+                        .put("updated_at_epoch_millis", 1_700_000_000_000L)
+                )
+                .put(
+                    "batch",
+                    JSONObject()
+                        .put("state", "progressed")
+                        .put("scanned_count", 16)
+                        .put("embedded_count", 13)
+                        .put("skipped_count", 2)
+                        .put("complete", false)
+                )
+        }
+
+        val rejected = runCatching { client.runBackfillBatch() }.isFailure
+
+        assertTrue(rejected)
+    }
+
+    @Test
+    fun backfillBatchSizeIsBoundedBeforeCallingTransport() = runBlocking {
+        var called = false
+        val client = HttpLilaMemoryClient { _, _, _ ->
+            called = true
+            JSONObject()
+        }
+
+        val rejected = runCatching { client.runBackfillBatch(batchSize = 17) }.isFailure
+
+        assertTrue(rejected)
+        assertFalse(called)
+    }
+
+    @Test
     fun deletePreservesFalseWhenMemoryIsAlreadyAbsentOrNotOwned() = runBlocking {
         val client = HttpLilaMemoryClient { method, _, _ ->
             assertEquals("DELETE", method)
