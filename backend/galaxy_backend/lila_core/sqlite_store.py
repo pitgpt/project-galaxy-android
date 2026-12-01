@@ -272,10 +272,10 @@ class SqliteLilaStore:
                                 AND cursor_memory_key NOT GLOB '*[^0-9a-f]*'
                             )
                         ),
-                        lease_token_digest TEXT CHECK(
-                            lease_token_digest IS NULL OR (
-                                length(lease_token_digest)=64
-                                AND lease_token_digest NOT GLOB '*[^0-9a-f]*'
+                        lease_digest TEXT CHECK(
+                            lease_digest IS NULL OR (
+                                length(lease_digest)=64
+                                AND lease_digest NOT GLOB '*[^0-9a-f]*'
                             )
                         ),
                         lease_until_ms INTEGER,
@@ -284,8 +284,8 @@ class SqliteLilaStore:
                         updated_at_ms INTEGER NOT NULL,
                         PRIMARY KEY(owner_key, profile_key),
                         CHECK(
-                            (lease_token_digest IS NULL AND lease_until_ms IS NULL)
-                            OR (lease_token_digest IS NOT NULL AND lease_until_ms IS NOT NULL)
+                            (lease_digest IS NULL AND lease_until_ms IS NULL)
+                            OR (lease_digest IS NOT NULL AND lease_until_ms IS NOT NULL)
                         )
                     ) WITHOUT ROWID"""
                 )
@@ -1213,7 +1213,7 @@ class SqliteLilaStore:
         connection.execute(
             """UPDATE lila_memory_vector_backfills
             SET cursor_memory_key=NULL,
-                lease_token_digest=NULL,
+                lease_digest=NULL,
                 lease_until_ms=NULL,
                 completed=0,
                 scanned_count=0,
@@ -1920,7 +1920,7 @@ class SqliteLilaStore:
             owner_key, provider_id, model_id, dimensions
         )
         lease_token = secrets.token_hex(32)
-        lease_token_digest = hmac.new(
+        lease_digest = hmac.new(
             self._index_key,
             b"memory-vector-backfill-lease-v1\0"
             + owner_key.encode("ascii")
@@ -1935,7 +1935,7 @@ class SqliteLilaStore:
             owner_key,
             profile_key,
             lease_token,
-            lease_token_digest,
+            lease_digest,
             limit,
         )
 
@@ -1944,7 +1944,7 @@ class SqliteLilaStore:
         owner_key: str,
         profile_key: str,
         lease_token: str,
-        lease_token_digest: str,
+        lease_digest: str,
         limit: int,
     ) -> MemoryVectorBackfillBatch:
         connection = self._connect()
@@ -1953,7 +1953,7 @@ class SqliteLilaStore:
             try:
                 now = time.time_ns() // 1_000_000
                 checkpoint = connection.execute(
-                    """SELECT cursor_memory_key, lease_token_digest,
+                    """SELECT cursor_memory_key, lease_digest,
                               lease_until_ms, completed
                     FROM lila_memory_vector_backfills
                     WHERE owner_key=? AND profile_key=?""",
@@ -1963,7 +1963,7 @@ class SqliteLilaStore:
                     connection.execute(
                         """INSERT INTO lila_memory_vector_backfills(
                             owner_key, profile_key, cursor_memory_key,
-                            lease_token_digest, lease_until_ms, completed,
+                            lease_digest, lease_until_ms, completed,
                             scanned_count, updated_at_ms
                         ) VALUES(?, ?, NULL, NULL, NULL, 0, 0, ?)""",
                         (owner_key, profile_key, now),
@@ -1976,7 +1976,7 @@ class SqliteLilaStore:
                     cursor_key = checkpoint["cursor_memory_key"]
                     completed = int(checkpoint["completed"])
                     lease_until = checkpoint["lease_until_ms"]
-                    active_lease = checkpoint["lease_token_digest"]
+                    active_lease = checkpoint["lease_digest"]
 
                 if completed:
                     connection.execute("COMMIT")
@@ -2007,7 +2007,7 @@ class SqliteLilaStore:
                 if not rows:
                     connection.execute(
                         """UPDATE lila_memory_vector_backfills
-                        SET lease_token_digest=NULL, lease_until_ms=NULL,
+                        SET lease_digest=NULL, lease_until_ms=NULL,
                             completed=1, updated_at_ms=?
                         WHERE owner_key=? AND profile_key=?""",
                         (now, owner_key, profile_key),
@@ -2032,10 +2032,10 @@ class SqliteLilaStore:
                 has_more = len(rows) > limit
                 connection.execute(
                     """UPDATE lila_memory_vector_backfills
-                    SET lease_token_digest=?, lease_until_ms=?, updated_at_ms=?
+                    SET lease_digest=?, lease_until_ms=?, updated_at_ms=?
                     WHERE owner_key=? AND profile_key=?""",
                     (
-                        lease_token_digest,
+                        lease_digest,
                         now + self._MEMORY_VECTOR_BACKFILL_LEASE_MS,
                         now,
                         owner_key,
@@ -2078,6 +2078,11 @@ class SqliteLilaStore:
             raise ValueError("memory backfill embeddings exceed the claimed batch")
 
         claimed_by_id = {memory.memory_id: memory for memory in batch.memories}
+        expected_cursor = self._resource_key(
+            "memory", batch.memories[-1].memory_id, 128
+        )
+        if not hmac.compare_digest(expected_cursor, batch.cursor_memory_key):
+            raise ValueError("memory backfill cursor does not match the claimed batch")
         normalized: list[tuple[MemorySnippet, tuple[float, ...]]] = []
         seen_ids: set[str] = set()
         for item in values:
@@ -2098,7 +2103,7 @@ class SqliteLilaStore:
         profile_key = self._embedding_profile_key(
             owner_key, provider_id, model_id, dimensions
         )
-        lease_token_digest = hmac.new(
+        lease_digest = hmac.new(
             self._index_key,
             b"memory-vector-backfill-lease-v1\0"
             + owner_key.encode("ascii")
@@ -2120,7 +2125,7 @@ class SqliteLilaStore:
             self._advance_memory_vector_backfill_checkpoint_sync,
             owner_key,
             profile_key,
-            lease_token_digest,
+            lease_digest,
             batch.cursor_memory_key,
             batch.has_more,
             batch.scanned_count,
@@ -2137,7 +2142,7 @@ class SqliteLilaStore:
         self,
         owner_key: str,
         profile_key: str,
-        lease_token_digest: str,
+        lease_digest: str,
         cursor_memory_key: str,
         has_more: bool,
         scanned_count: int,
@@ -2147,15 +2152,15 @@ class SqliteLilaStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 checkpoint = connection.execute(
-                    """SELECT lease_token_digest FROM lila_memory_vector_backfills
+                    """SELECT lease_digest FROM lila_memory_vector_backfills
                     WHERE owner_key=? AND profile_key=?""",
                     (owner_key, profile_key),
                 ).fetchone()
                 if (
                     checkpoint is None
-                    or checkpoint["lease_token_digest"] is None
+                    or checkpoint["lease_digest"] is None
                     or not hmac.compare_digest(
-                        str(checkpoint["lease_token_digest"]), lease_token_digest
+                        str(checkpoint["lease_digest"]), lease_digest
                     )
                 ):
                     raise MemoryVectorBackfillLeaseLost(
@@ -2165,12 +2170,12 @@ class SqliteLilaStore:
                 updated = connection.execute(
                     """UPDATE lila_memory_vector_backfills
                     SET cursor_memory_key=?,
-                        lease_token_digest=NULL,
+                        lease_digest=NULL,
                         lease_until_ms=NULL,
                         completed=?,
                         scanned_count=scanned_count+?,
                         updated_at_ms=?
-                    WHERE owner_key=? AND profile_key=? AND lease_token_digest=?""",
+                    WHERE owner_key=? AND profile_key=? AND lease_digest=?""",
                     (
                         cursor_memory_key,
                         0 if has_more else 1,
@@ -2178,7 +2183,7 @@ class SqliteLilaStore:
                         now,
                         owner_key,
                         profile_key,
-                        lease_token_digest,
+                        lease_digest,
                     ),
                 )
                 if updated.rowcount != 1:

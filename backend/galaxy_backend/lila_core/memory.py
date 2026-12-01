@@ -245,6 +245,8 @@ class MemoryVectorBackfillBatch:
                 or self.scanned_count != len(self.memories)
                 or self.scanned_count < 1
                 or type(self.has_more) is not bool
+                or any(not isinstance(memory, MemorySnippet) for memory in self.memories)
+                or len({memory.memory_id for memory in self.memories}) != len(self.memories)
             ):
                 raise ValueError("memory backfill batch bounds are invalid")
         elif (

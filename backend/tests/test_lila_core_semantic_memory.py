@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import time
 
 import httpx
@@ -962,7 +963,7 @@ def test_semantic_memory_backfill_is_bounded_durable_and_owner_profile_scoped(tm
     database = sqlite3.connect(path)
     try:
         checkpoint = database.execute(
-            "SELECT cursor_memory_key, lease_token_digest, completed, scanned_count "
+            "SELECT cursor_memory_key, lease_digest, completed, scanned_count "
             "FROM lila_memory_vector_backfills"
         ).fetchone()
         assert checkpoint is not None
