@@ -1,5 +1,15 @@
 # Knowledge Base Changelog
 
+## 2026-12-01 08:03 MSK — P0-B retry reconciliation exact-head refresh
+
+- Rechecked the latest available Galaxy Dev Audit (#13, 06:44 MSK), active PR metadata, live branch ancestry, and exact-head GitHub Actions for the current product chain. No newer Audit #14 report was found in the current run context.
+- Confirmed PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` is OPEN / Draft and 29 ahead / 0 behind #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Exact-head Backend CI #46573431893 passed 1/1 and Android CI #46573431636 passed 7/7. The Android workflow took 29m52s and Live Android/Core E2E 27m55s, both below the 30-minute threshold.
+- Recorded the separate per-user status-read limiter and Redis namespace `galaxy:lila:turn-status`, plus the regression proving a completed turn can be recovered after POST 429 without a second model call.
+- Revalidated active branch ancestry: #125→#121 6/0; #126→#125 39/0; #128→#126 4/0; #129→#128 58/0; #130→#129 80/0; #132→#130 164/0; #145→#132 29/0; #146→main 48/0.
+- No product code was changed in this Knowledge Base refresh; no PR was merged/closed, no base or repository setting changed, and no secret, deployment, release or user data was touched. Physical Android, live Windows LM Studio/cloud provider and SDXL GPU acceptance remain open.
+
+
 ## 2026-12-01 — Android chat branch selection and live-state refresh
 
 - Rechecked the latest Galaxy Dev Audit, live PR heads, active branch ancestry and exact-head workflow runs.

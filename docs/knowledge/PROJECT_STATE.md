@@ -1,16 +1,30 @@
 # Project State
 
-**Дата снимка:** 2026-12-01 04:03 MSK  
+**Дата снимка:** 2026-12-01 08:03 MSK  
 **Репозиторий:** pitgpt/project-galaxy-android  
 **Основной commit:** fa790c1cfb30111463d469b00d056f107b448db2  
 **Default branch:** main  
-**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 04:03 MSK; границы аудита и текущие блокеры приведены ниже.
+**Статус снимка:** перепроверен по живым refs, текущим PR, changed paths и exact-head GitHub Actions runs на 2026-12-01 08:03 MSK; границы аудита и текущие блокеры приведены ниже.
 
 ## Резюме
 
 Project Galaxy — Android companion platform. В main существует базовая Android-реализация и FastAPI backend для аутентифицированной выдачи короткоживущих Realtime credentials и управления сессиями.
 
 Большая часть следующего поколения Lila Core — provider-neutral turn processing, долговременная owner-scoped history/memory, registry локальных/облачных провайдеров, Core identity snapshot и ComfyUI integration — развивается в открытых Draft PR. Эти изменения нельзя считать частью main, пока они не интегрированы.
+
+## Live reconciliation — 2026-12-01 08:03 MSK
+
+- Latest standalone Galaxy Dev Audit located in this run: Audit #13, completed 06:44 MSK. It reported 129 OPEN/Draft PRs and 129/129 commit-scoped workflow conclusions PASS at its cutoff. Detailed inspection covered 34 jobs; this is not step-level verification of every job in all 129 PRs. The audit found 26 stale PR `base_sha` metadata values and disabled `main` branch protection/required checks (`protected=false`, `protection.enabled=false`, enforcement off, no required contexts/rulesets). These repository settings remain untouched. No later Audit #14 report was found in the current run context.
+- `main` remains `fa790c1cfb30111463d469b00d056f107b448db2`. No PR was merged or closed.
+- Live branch-ref ancestry for the active product chain is aligned: #125→#121 **6/0**; #126→#125 **39/0**; #128→#126 **4/0**; #129→#128 **58/0**; #130→#129 **80/0**; #132→#130 **164/0**; #145→#132 **29/0**. PR #146→main is **48/0**. These live comparisons are authoritative over stale historical PR `base_sha` fields.
+- Current active heads: #128 `f96f9704c317c4d6bc7758b35391d6076f424a63`; #129 `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`; #130 `8867113c754c9b02187e56339608a66206ac832c`; #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21`; #145 `74c939c72a5f4aa731c066724058dd83bef50917`; #146 `5de4453390883b040177b7d7eba1d7be2adda071`.
+- PR #145 remains OPEN / Draft, base branch #132, 29 ahead / 0 behind. Exact-head Backend CI [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) passed **1/1**; exact-head Android CI [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) passed **7/7**, including instrumentation, Windows PowerShell self-tests, authenticated Ollama + llama.cpp + ComfyUI Android/Core E2E, production ComfyUI CPU lifecycle and APK build.
+- Android CI #46573431636 ran 29m52s; its Live Android/Core E2E job ran 27m55s. Both completed below the 30-minute delay threshold. No workflow remains queued or in progress on #145 HEAD.
+- The latest P0-B reliability slice makes the authenticated turn-status read use a separate per-user limiter/Redis namespace (`galaxy:lila:turn-status`) so an exhausted model-turn quota cannot block recovery of an already committed answer. The route remains authenticated, owner-scoped and rate-limited. The Android client reconciles a post-send HTTP 429 using the same idempotency key; completed results are replayed, not-found preserves the original 429, and pending/unknown outcomes are not regenerated.
+- PR #130 exact-head Android CI #46314995483 passed **5/5**; #132 exact-head Android CI #46320982330 passed **7/7**; #129 Backend CI #46309976608 and #128 Backend CI #46303867073 each passed **1/1**. PR #146 exact-head Android CI [#46551109279](https://github.com/pitgpt/project-galaxy-android/actions/runs/46551109279) passed **3/3**.
+- P0-A implementation (SQLCipher, Keystore-wrapped DB key, WAL, fail-closed key recovery, plaintext migration/recovery, backup exclusions and encrypted media) exists in the OPEN/Draft #130→#132→#145 stack and passes emulator/instrumentation CI. It is not in `main`; main still has the unencrypted Room v2 baseline. Physical-device migration/recovery, Keystore invalidation and backup/restore remain unverified.
+- P0-C live LM Studio and a live cloud-provider endpoint on the user's Windows machine remain unverified. The existing `scripts/galaxy-live-e2e.ps1` supports the Windows LM Studio default and an HTTPS cloud-provider mode; its PowerShell self-tests are CI evidence, not a live user-machine run.
+- P1 ComfyUI CPU lifecycle and same-conversation history pass in CI; SDXL/GPU inference on RTX 5060 Ti remains unverified. Lila Desktop remains documentation-only; no executable or separate Desktop repository is claimed. Agentic Runtime Phase 1 remains gated behind P0/P1 acceptance.
 
 ## Live reconciliation — 2026-12-01 04:03 MSK
 

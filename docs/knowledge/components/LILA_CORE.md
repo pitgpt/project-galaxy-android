@@ -1,5 +1,17 @@
 # Component: Lila Core
 
+## Latest exact-head reliability update — 2026-12-01 08:03 MSK
+
+PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` separates model-turn quota from status-reconciliation quota:
+
+- Production creates a Redis-backed per-user status limiter under the independent namespace `galaxy:lila:turn-status`.
+- Development/tests use a distinct injected or in-memory status limiter.
+- The status endpoint remains authenticated, owner-scoped and rate-limited, using the existing configured per-user minute/day limits.
+- Regression test `test_turn_status_reconciliation_uses_separate_quota_after_turn_limit` commits one turn, observes HTTP 429 on replay, retrieves the completed response through GET status and asserts the model adapter was called exactly once.
+- Android handles a post-send 429 by reconciling the same idempotency key; it never creates a second model call for a completed result and preserves pending/unknown ambiguity.
+- Exact-head Backend CI [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) passed 1/1; exact-head Android CI [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) passed 7/7. PR remains OPEN / Draft, not merged into main.
+
+
 ## Назначение
 
 Lila Core — provider-neutral identity, context and coordination layer shared by Galaxy Android, future Lila Desktop and other clients. It is not a particular LLM, UI application or separate persona. The same Core identity must survive model/provider and client changes.

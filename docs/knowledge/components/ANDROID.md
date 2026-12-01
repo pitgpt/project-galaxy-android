@@ -1,5 +1,17 @@
 # Component: Galaxy Android
 
+## Latest exact-head update — 2026-12-01 08:03 MSK
+
+PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` adds the final P0-B retry-reconciliation hardening in the active Draft stack:
+
+- After a turn POST body has been sent, Android treats HTTP 429 as a reconciliation trigger unless the response explicitly says the request is retry-safe.
+- It queries the existing authenticated, owner-scoped status endpoint using the same conversation ID and idempotency key.
+- A completed result is returned from durable Core storage without another model call; a not-found result preserves the original 429; pending/unknown outcomes remain non-retryable.
+- Core's status-read endpoint has a separate per-user rate limiter, so an exhausted generation quota cannot also block recovery. The GET path is still authenticated, owner-scoped and rate-limited.
+- Exact-head Android CI [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) passed 7/7, including instrumentation and live API 33 Android/Core E2E; Backend CI [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) passed 1/1. This is emulator/CI evidence, not physical-device verification.
+- Android CI took 29m52s and its live Android/Core E2E job 27m55s; both completed below the 30-minute threshold.
+
+
 ## Назначение
 
 Galaxy Android — мобильный клиент Project Galaxy. Он предоставляет основной пользовательский интерфейс, аутентификацию, локальную историю/кеш, доступ к голосовому транспорту и UI мультимодальных функций. Каноническая идентичность и маршрутизация моделей принадлежат Lila Core, а не Android UI.
