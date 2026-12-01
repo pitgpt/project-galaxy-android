@@ -40,6 +40,9 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryCorrectionConflict,
+    MemoryLink,
+    MemoryLinkTargetNotFound,
     MemoryProvenance,
     MemorySnippet,
 )
@@ -175,6 +178,14 @@ class LilaMemoryUpsertResponse(BaseModel):
 
     memory_id: str = Field(min_length=1, max_length=128)
     saved: bool = True
+
+
+class LilaMemoryCorrectionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    previous_memory_id: str = Field(min_length=1, max_length=128)
+    memory_id: str = Field(min_length=1, max_length=128)
+    corrected: bool = True
 
 
 class LilaMemoryDeleteResponse(BaseModel):
@@ -646,6 +657,95 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from None
         return LilaMemoryUpsertResponse(memory_id=memory.memory_id, saved=True)
+
+    @app.post(
+        "/v1/lila/memories/{memory_id}/corrections",
+        response_model=LilaMemoryCorrectionResponse,
+    )
+    async def correct_lila_memory(
+        memory_id: str,
+        payload: LilaMemoryContentRequest,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory identifier is invalid",
+            )
+        if "memory_type" not in payload.model_fields_set:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="memory_type is required for a memory correction",
+            )
+        if payload.status == "superseded":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="A correction cannot itself be marked superseded",
+            )
+
+        writer = await require_lila_memory_component(request, user_id, writer=True)
+        corrected_memory_id = uuid.uuid4().hex
+        try:
+            replacement = MemorySnippet(
+                memory_id=corrected_memory_id,
+                content=payload.content,
+                memory_type=payload.memory_type,
+                status=payload.status,
+                confidence=payload.confidence,
+                importance=payload.importance,
+                provenance=MemoryProvenance(
+                    source="user_statement",
+                    recorded_at_epoch_millis=int(time.time() * 1000),
+                ),
+                valid_from_epoch_millis=payload.valid_from_epoch_millis,
+                valid_until_epoch_millis=payload.valid_until_epoch_millis,
+                links=(
+                    MemoryLink(
+                        target_memory_id=memory_id,
+                        relation="supersedes",
+                    ),
+                ),
+            )
+        except ValidationError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory correction is invalid",
+            ) from None
+
+        try:
+            corrected = await writer.correct_memory(
+                principal_id=user_id,
+                previous_memory_id=memory_id,
+                replacement=replacement,
+            )
+        except MemoryCorrectionConflict:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Lila memory has already been corrected",
+            ) from None
+        except MemoryLinkTargetNotFound:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Lila memory correction references an unavailable record",
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory storage is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        if not corrected:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Lila memory not found",
+            )
+        return LilaMemoryCorrectionResponse(
+            previous_memory_id=memory_id,
+            memory_id=corrected_memory_id,
+            corrected=True,
+        )
 
     @app.get(
         "/v1/lila/memories/search",

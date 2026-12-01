@@ -14,6 +14,7 @@ from galaxy_backend.lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryLink,
     MemorySnippet,
 )
 from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
@@ -979,10 +980,18 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
             params={"query": "nebula"},
         )
         deleted = client.delete("/v1/lila/memories/private-memory")
+        corrected = client.post(
+            "/v1/lila/memories/private-memory/corrections",
+            json={
+                "content": "A corrected private memory",
+                "memory_type": "semantic",
+            },
+        )
 
     assert saved.status_code == 401
     assert searched.status_code == 401
     assert deleted.status_code == 401
+    assert corrected.status_code == 401
 
 
 def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
@@ -1075,6 +1084,98 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
         )
         assert after_delete.status_code == 200
         assert after_delete.json()["memories"] == []
+
+
+def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_path):
+    database_path = tmp_path / "lila.sqlite3"
+    owner_a = {"Authorization": "Bearer user-a-token"}
+    owner_b = {"Authorization": "Bearer user-b-token"}
+    store = SqliteLilaStore(database_path, STORE_KEY)
+
+    with make_client(lila_store=store) as client:
+        saved = client.put(
+            "/v1/lila/memories/original-preference",
+            headers=owner_a,
+            json={
+                "content": "The original preference was cloud-first memory",
+                "memory_type": "semantic",
+                "status": "confirmed",
+            },
+        )
+        assert saved.status_code == 200
+
+        cross_owner = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_b,
+            json={
+                "content": "A private correction from another owner",
+                "memory_type": "semantic",
+            },
+        )
+        assert cross_owner.status_code == 404
+
+        missing_type = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_a,
+            json={"content": "The corrected preference is local-first memory"},
+        )
+        assert missing_type.status_code == 422
+
+        payload = {
+            "content": "The corrected preference is local-first memory",
+            "memory_type": "semantic",
+            "status": "confirmed",
+            "confidence": 0.99,
+            "importance": 0.95,
+        }
+        corrected = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_a,
+            json=payload,
+        )
+        assert corrected.status_code == 200
+        response = corrected.json()
+        assert response["previous_memory_id"] == "original-preference"
+        assert response["memory_id"] != "original-preference"
+        assert response["corrected"] is True
+
+        repeated = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_a,
+            json=payload,
+        )
+        assert repeated.status_code == 409
+
+    reopened = SqliteLilaStore(database_path, STORE_KEY)
+    previous = run(reopened.search_relevant_memories(
+        principal_id="user-a",
+        query="cloud-first memory",
+        limit=5,
+    ))
+    current = run(reopened.search_relevant_memories(
+        principal_id="user-a",
+        query="local-first memory",
+        limit=5,
+    ))
+    other_owner = run(reopened.search_relevant_memories(
+        principal_id="user-b",
+        query="cloud-first memory",
+        limit=5,
+    ))
+
+    assert len(previous) == 1
+    assert previous[0].memory_id == "original-preference"
+    assert previous[0].content == "The original preference was cloud-first memory"
+    assert previous[0].status == "superseded"
+    assert len(current) == 1
+    assert current[0].memory_id == response["memory_id"]
+    assert current[0].links == (
+        MemoryLink(
+            target_memory_id="original-preference",
+            relation="supersedes",
+        ),
+    )
+    assert other_owner == ()
 
 
 @pytest.mark.parametrize(

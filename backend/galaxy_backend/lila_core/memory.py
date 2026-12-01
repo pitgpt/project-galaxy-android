@@ -20,6 +20,14 @@ class IdempotentTurnInProgress(RuntimeError):
     """The original request owns this key but has not reached a durable result."""
 
 
+class MemoryCorrectionConflict(RuntimeError):
+    """A memory already has a correction or the replacement ID is not available."""
+
+
+class MemoryLinkTargetNotFound(LookupError):
+    """A memory link target is not visible inside the authenticated owner's store."""
+
+
 class ConversationMessage(BaseModel):
     """A committed conversational message; system instructions are not stored here."""
 
@@ -252,6 +260,21 @@ class MemoryWriter(Protocol):
     """Create, replace, and delete memories for one authenticated owner."""
 
     async def save_memory(self, *, principal_id: str, memory: MemorySnippet) -> None:
+        ...
+
+    async def correct_memory(
+        self,
+        *,
+        principal_id: str,
+        previous_memory_id: str,
+        replacement: MemorySnippet,
+    ) -> bool:
+        """Atomically preserve the previous record and append its superseding correction.
+
+        Return False when the previous record is not owned by principal_id.
+        A second correction of an already superseded record raises
+        MemoryCorrectionConflict.
+        """
         ...
 
     async def delete_memory(self, *, principal_id: str, memory_id: str) -> bool:

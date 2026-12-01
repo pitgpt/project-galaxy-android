@@ -31,6 +31,8 @@ from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryCorrectionConflict,
+    MemoryLinkTargetNotFound,
     MemorySnippet,
     StoredConversationMessage,
 )
@@ -1144,8 +1146,18 @@ class SqliteLilaStore:
             payload, self._aad("memory", owner_key, memory_key)
         )
         term_keys = self._term_keys(owner_key, validated.content)
+        link_keys = tuple(
+            self._resource_key("memory", link.target_memory_id, 128)
+            for link in validated.links
+        )
         await asyncio.to_thread(
-            self._save_memory_sync, owner_key, memory_key, nonce, ciphertext, term_keys
+            self._save_memory_sync,
+            owner_key,
+            memory_key,
+            nonce,
+            ciphertext,
+            term_keys,
+            link_keys,
         )
 
     def _save_memory_sync(
@@ -1155,12 +1167,22 @@ class SqliteLilaStore:
         nonce: bytes,
         ciphertext: bytes,
         term_keys: tuple[str, ...],
+        link_keys: tuple[str, ...] = (),
     ) -> None:
         now = int(time.time() * 1000)
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                for target_key in link_keys:
+                    target = connection.execute(
+                        "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                        (owner_key, target_key),
+                    ).fetchone()
+                    if target is None:
+                        raise MemoryLinkTargetNotFound(
+                            "Memory link target is not available to this owner"
+                        )
                 connection.execute(
                     """INSERT INTO lila_memories(owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms)
                     VALUES(?, ?, ?, ?, ?, ?)
@@ -1178,6 +1200,152 @@ class SqliteLilaStore:
                     ((owner_key, memory_key, term_key) for term_key in indexed_terms),
                 )
                 connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+
+    async def correct_memory(
+        self,
+        *,
+        principal_id: str,
+        previous_memory_id: str,
+        replacement: MemorySnippet,
+    ) -> bool:
+        validated = MemorySnippet.model_validate(replacement)
+        if validated.memory_id == previous_memory_id:
+            raise ValueError("a correction must use a new memory identifier")
+        if not any(
+            link.target_memory_id == previous_memory_id
+            and link.relation == "supersedes"
+            for link in validated.links
+        ):
+            raise ValueError("a correction must link to the previous memory as superseded")
+
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        previous_key = self._resource_key("memory", previous_memory_id, 128)
+        replacement_key = self._resource_key("memory", validated.memory_id, 128)
+        payload = validated.model_dump_json().encode("utf-8")
+        replacement_nonce, replacement_ciphertext = self._encrypt(
+            payload, self._aad("memory", owner_key, replacement_key)
+        )
+        term_keys = self._term_keys(owner_key, validated.content)
+        link_keys = tuple(
+            self._resource_key("memory", link.target_memory_id, 128)
+            for link in validated.links
+        )
+        return await asyncio.to_thread(
+            self._correct_memory_sync,
+            owner_key,
+            previous_key,
+            replacement_key,
+            replacement_nonce,
+            replacement_ciphertext,
+            term_keys,
+            link_keys,
+        )
+
+    def _correct_memory_sync(
+        self,
+        owner_key: str,
+        previous_key: str,
+        replacement_key: str,
+        replacement_nonce: bytes,
+        replacement_ciphertext: bytes,
+        term_keys: tuple[str, ...],
+        link_keys: tuple[str, ...],
+    ) -> bool:
+        now = int(time.time() * 1000)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                previous_row = connection.execute(
+                    "SELECT nonce, ciphertext FROM lila_memories "
+                    "WHERE owner_key=? AND memory_key=?",
+                    (owner_key, previous_key),
+                ).fetchone()
+                if previous_row is None:
+                    connection.execute("COMMIT")
+                    return False
+
+                previous = self._decode_memory(
+                    owner_key,
+                    previous_key,
+                    previous_row["nonce"],
+                    previous_row["ciphertext"],
+                )
+                if previous.status == "superseded":
+                    raise MemoryCorrectionConflict(
+                        "The selected memory already has a correction"
+                    )
+
+                replacement_row = connection.execute(
+                    "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                    (owner_key, replacement_key),
+                ).fetchone()
+                if replacement_row is not None:
+                    raise MemoryCorrectionConflict(
+                        "The replacement memory identifier is already in use"
+                    )
+
+                for target_key in link_keys:
+                    if target_key == previous_key:
+                        continue
+                    target = connection.execute(
+                        "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                        (owner_key, target_key),
+                    ).fetchone()
+                    if target is None:
+                        raise MemoryLinkTargetNotFound(
+                            "Memory link target is not available to this owner"
+                        )
+
+                superseded = previous.model_copy(update={"status": "superseded"})
+                previous_payload = superseded.model_dump_json().encode("utf-8")
+                previous_nonce, previous_ciphertext = self._encrypt(
+                    previous_payload,
+                    self._aad("memory", owner_key, previous_key),
+                )
+                updated = connection.execute(
+                    "UPDATE lila_memories SET nonce=?, ciphertext=?, updated_at_ms=? "
+                    "WHERE owner_key=? AND memory_key=?",
+                    (
+                        previous_nonce,
+                        previous_ciphertext,
+                        now,
+                        owner_key,
+                        previous_key,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("The previous memory changed during correction")
+
+                connection.execute(
+                    """INSERT INTO lila_memories(
+                        owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms
+                    ) VALUES(?, ?, ?, ?, ?, ?)""",
+                    (
+                        owner_key,
+                        replacement_key,
+                        replacement_nonce,
+                        replacement_ciphertext,
+                        now,
+                        now,
+                    ),
+                )
+                indexed_terms = term_keys or ("",)
+                connection.executemany(
+                    "INSERT INTO lila_memory_terms(owner_key, memory_key, term_key) VALUES(?, ?, ?)",
+                    (
+                        (owner_key, replacement_key, term_key)
+                        for term_key in indexed_terms
+                    ),
+                )
+                connection.execute("COMMIT")
+                return True
             except BaseException:
                 connection.execute("ROLLBACK")
                 raise

@@ -7,7 +7,12 @@ import sqlite3
 import pytest
 from pydantic import ValidationError
 
-from galaxy_backend.lila_core.memory import MemoryLink, MemoryProvenance, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    MemoryLink,
+    MemoryLinkTargetNotFound,
+    MemoryProvenance,
+    MemorySnippet,
+)
 from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 
 KEY = bytes.fromhex("3031323334353637383961626364656630313233343536373839616263646566")
@@ -39,6 +44,14 @@ def test_typed_memory_metadata_round_trips_encrypted_and_owner_scoped(tmp_path):
         ),
     )
     store = SqliteLilaStore(path, KEY)
+    for target_id, target_content in (
+        ("decision-7", "reference node seven"),
+        ("project-galaxy", "reference node eight"),
+    ):
+        run(store.save_memory(
+            principal_id="owner-a",
+            memory=MemorySnippet(memory_id=target_id, content=target_content),
+        ))
     run(store.save_memory(principal_id="owner-a", memory=memory))
 
     reopened = SqliteLilaStore(path, KEY)
@@ -62,6 +75,47 @@ def test_typed_memory_metadata_round_trips_encrypted_and_owner_scoped(tmp_path):
     assert b"private-source-reference-42" not in database_bytes
     assert b"user_statement" not in database_bytes
     assert b"project continuity decision" not in database_bytes
+
+
+def test_memory_links_must_resolve_inside_the_same_owner_scope(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner-a",
+        memory=MemorySnippet(memory_id="private-target", content="private anchor node"),
+    ))
+
+    with pytest.raises(MemoryLinkTargetNotFound):
+        run(store.save_memory(
+            principal_id="owner-b",
+            memory=MemorySnippet(
+                memory_id="cross-owner-link",
+                content="should not link across owners",
+                links=(
+                    MemoryLink(
+                        target_memory_id="private-target",
+                        relation="related_to",
+                    ),
+                ),
+            ),
+        ))
+
+    linked = MemorySnippet(
+        memory_id="owner-a-link",
+        content="owner scoped linked fact",
+        links=(
+            MemoryLink(
+                target_memory_id="private-target",
+                relation="supports",
+            ),
+        ),
+    )
+    run(store.save_memory(principal_id="owner-a", memory=linked))
+    restored = run(store.search_relevant_memories(
+        principal_id="owner-a",
+        query="owner scoped linked fact",
+        limit=5,
+    ))
+    assert restored == (linked,)
 
 
 def test_legacy_memory_payload_gets_explicit_unknown_metadata_defaults(tmp_path):

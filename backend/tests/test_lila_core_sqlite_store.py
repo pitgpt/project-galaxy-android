@@ -10,6 +10,8 @@ from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryCorrectionConflict,
+    MemoryLink,
     MemorySnippet,
 )
 from galaxy_backend.lila_core.sqlite_store import (
@@ -222,6 +224,160 @@ def test_memory_upsert_and_delete_are_owner_scoped(tmp_path):
     assert run(store.search_relevant_memories(
         principal_id="owner-b", query="second", limit=5
     ))[0].content == "second fact"
+
+
+def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner-a",
+        memory=MemorySnippet(
+            memory_id="shared-memory",
+            content="original continuity preference",
+            status="confirmed",
+            confidence=0.9,
+        ),
+    ))
+    run(store.save_memory(
+        principal_id="owner-b",
+        memory=MemorySnippet(
+            memory_id="shared-memory",
+            content="owner b independent preference",
+            status="confirmed",
+            confidence=0.8,
+        ),
+    ))
+
+    replacement = MemorySnippet(
+        memory_id="owner-a-correction",
+        content="corrected continuity preference",
+        status="confirmed",
+        confidence=0.99,
+        links=(
+            MemoryLink(
+                target_memory_id="shared-memory",
+                relation="supersedes",
+            ),
+        ),
+    )
+    assert run(store.correct_memory(
+        principal_id="owner-a",
+        previous_memory_id="shared-memory",
+        replacement=replacement,
+    )) is True
+
+    previous = run(store.search_relevant_memories(
+        principal_id="owner-a",
+        query="original continuity preference",
+        limit=5,
+    ))
+    corrected = run(store.search_relevant_memories(
+        principal_id="owner-a",
+        query="corrected continuity preference",
+        limit=5,
+    ))
+    other_owner = run(store.search_relevant_memories(
+        principal_id="owner-b",
+        query="owner b independent preference",
+        limit=5,
+    ))
+
+    assert len(previous) == 1
+    assert previous[0].memory_id == "shared-memory"
+    assert previous[0].content == "original continuity preference"
+    assert previous[0].status == "superseded"
+    assert corrected == (replacement,)
+    assert corrected[0].links == (
+        MemoryLink(target_memory_id="shared-memory", relation="supersedes"),
+    )
+    assert len(other_owner) == 1
+    assert other_owner[0].content == "owner b independent preference"
+    assert other_owner[0].status == "confirmed"
+
+    with pytest.raises(MemoryCorrectionConflict):
+        run(store.correct_memory(
+            principal_id="owner-a",
+            previous_memory_id="shared-memory",
+            replacement=MemorySnippet(
+                memory_id="second-correction",
+                content="must not branch from an already superseded record",
+                links=(
+                    MemoryLink(
+                        target_memory_id="shared-memory",
+                        relation="supersedes",
+                    ),
+                ),
+            ),
+        ))
+
+    reopened = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    restored_previous = run(reopened.search_relevant_memories(
+        principal_id="owner-a",
+        query="original continuity preference",
+        limit=5,
+    ))
+    restored_corrected = run(reopened.search_relevant_memories(
+        principal_id="owner-a",
+        query="corrected continuity preference",
+        limit=5,
+    ))
+    assert restored_previous[0].status == "superseded"
+    assert restored_corrected[0].links == replacement.links
+
+
+def test_memory_correction_rolls_back_both_records_on_partial_encryption_failure(
+    tmp_path,
+    monkeypatch,
+):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="original",
+            content="original private continuity fact",
+            status="confirmed",
+        ),
+    ))
+    original_encrypt = store._encrypt
+    calls = 0
+
+    def fail_when_superseding_previous(plaintext, aad):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected correction encryption failure")
+        return original_encrypt(plaintext, aad)
+
+    monkeypatch.setattr(store, "_encrypt", fail_when_superseding_previous)
+    with pytest.raises(RuntimeError, match="injected correction encryption failure"):
+        run(store.correct_memory(
+            principal_id="owner",
+            previous_memory_id="original",
+            replacement=MemorySnippet(
+                memory_id="replacement",
+                content="corrected private continuity fact",
+                links=(
+                    MemoryLink(
+                        target_memory_id="original",
+                        relation="supersedes",
+                    ),
+                ),
+            ),
+        ))
+    monkeypatch.setattr(store, "_encrypt", original_encrypt)
+
+    previous = run(store.search_relevant_memories(
+        principal_id="owner",
+        query="original private continuity fact",
+        limit=5,
+    ))
+    replacement = run(store.search_relevant_memories(
+        principal_id="owner",
+        query="corrected private continuity fact",
+        limit=5,
+    ))
+    assert len(previous) == 1
+    assert previous[0].status == "confirmed"
+    assert replacement == ()
 
 
 def test_concurrent_turn_appends_keep_each_pair_atomic(tmp_path):
