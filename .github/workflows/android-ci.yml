@@ -68,6 +68,8 @@ jobs:
           java-version: '17'
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+      - name: Test merged-manifest backup verifier
+        run: python3 scripts/tests/verify-android-backup-manifest-test.py
       - name: Enable KVM group permissions
         if: hashFiles('app/src/androidTest/**/*') != ''
         run: |
@@ -83,6 +85,9 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: bash scripts/gradle-maven-429-retry.sh ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.notClass=com.pitgpt.galaxy.data.remote.LiveLilaCoreAndroidE2EInstrumentedTest
+      - name: Verify merged backup manifest wiring
+        if: always()
+        run: python3 scripts/verify-android-backup-manifest.py
       - name: Upload emulator diagnostics
         if: always() && hashFiles('app/src/androidTest/**/*') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
