@@ -1348,7 +1348,7 @@ def test_schema_v9_migration_adds_durable_backfill_checkpoint_without_losing_vec
     )) == {"v9-memory": (0.6, 0.8)}
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name='lila_memory_vector_backfills'"
