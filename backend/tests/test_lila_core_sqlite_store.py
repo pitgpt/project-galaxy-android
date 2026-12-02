@@ -1189,3 +1189,152 @@ def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
         "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
     ).fetchone() is not None
     database.close()
+
+
+def test_verified_backup_restores_encrypted_history_and_memory_from_wal_snapshot(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="shared",
+        user_message="private backup question",
+        assistant_message="private backup answer",
+    ))
+    run(store.append_turn(
+        principal_id="owner-b",
+        conversation_id="shared",
+        user_message="owner b private question",
+        assistant_message="owner b private answer",
+    ))
+    run(store.save_memory(
+        principal_id="owner-a",
+        memory=MemorySnippet(memory_id="backup-memory", content="private backup memory"),
+    ))
+
+    # Keep a read transaction open while SQLite snapshots the live WAL database.
+    reader = sqlite3.connect(source_path)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM lila_messages").fetchone()
+        manifest = run(store.create_backup(backup_path))
+    finally:
+        reader.close()
+
+    assert manifest["schema_version"] == 10
+    assert backup_path.exists()
+    manifest_path = tmp_path / "backup.sqlite3.manifest.json"
+    assert manifest_path.exists()
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+    assert not (tmp_path / "backup.sqlite3-wal").exists()
+    assert not (tmp_path / "backup.sqlite3-shm").exists()
+
+    backup_bytes = backup_path.read_bytes()
+    for plaintext in (
+        b"owner-a",
+        b"owner-b",
+        b"private backup question",
+        b"private backup answer",
+        b"private backup memory",
+    ):
+        assert plaintext not in backup_bytes
+
+    restored = run(SqliteLilaStore.restore_backup(
+        backup_path, restored_path, KEY
+    ))
+    assert restored["database_sha256"] == manifest["database_sha256"]
+    recovered = SqliteLilaStore(restored_path, KEY)
+    owner_a = run(recovered.load_recent_messages(
+        principal_id="owner-a", conversation_id="shared", limit=10
+    ))
+    owner_b = run(recovered.load_recent_messages(
+        principal_id="owner-b", conversation_id="shared", limit=10
+    ))
+    assert [message.content for message in owner_a] == [
+        "private backup question", "private backup answer"
+    ]
+    assert [message.content for message in owner_b] == [
+        "owner b private question", "owner b private answer"
+    ]
+    assert run(recovered.search_relevant_memories(
+        principal_id="owner-a", query="backup memory", limit=8
+    ))[0].content == "private backup memory"
+    assert run(recovered.search_relevant_memories(
+        principal_id="owner-b", query="backup memory", limit=8
+    )) == ()
+
+
+def test_backup_restore_rejects_wrong_key_and_manifest_tampering(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="hello", assistant_message="world",
+    ))
+    run(SqliteLilaStore(source_path, KEY).create_backup(backup_path))
+    restored_path = tmp_path / "restored.sqlite3"
+    wrong_key = bytes.fromhex(
+        "6665646362613938373635343332313066656463626139383736353433323130"
+    )
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, wrong_key))
+    assert not restored_path.exists()
+
+    manifest_path = tmp_path / "backup.sqlite3.manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    manifest["created_at_ms"] += 1
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+        encoding="ascii",
+    )
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert not restored_path.exists()
+
+
+def test_backup_restore_rejects_database_tampering_and_never_overwrites(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="hello", assistant_message="world",
+    ))
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.create_backup(backup_path))
+
+    with pytest.raises(FileExistsError):
+        run(store.create_backup(backup_path))
+
+    restored_path = tmp_path / "restored.sqlite3"
+    restored_path.write_bytes(b"preserve-existing-file")
+    with pytest.raises(FileExistsError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert restored_path.read_bytes() == b"preserve-existing-file"
+
+    with backup_path.open("r+b") as backup_file:
+        backup_file.seek(-1, os.SEEK_END)
+        last_byte = backup_file.read(1)
+        backup_file.seek(-1, os.SEEK_END)
+        backup_file.write(bytes([last_byte[0] ^ 0x01]))
+    restored_path.unlink()
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert not restored_path.exists()
+
+
+def test_backup_rejects_non_private_destination_directory(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).initialize())
+    shared_directory = tmp_path / "shared"
+    shared_directory.mkdir()
+    shared_directory.chmod(0o755)
+    try:
+        with pytest.raises(RuntimeError, match="private to the service account"):
+            run(SqliteLilaStore(source_path, KEY).create_backup(
+                shared_directory / "backup.sqlite3"
+            ))
+    finally:
+        shared_directory.chmod(0o700)

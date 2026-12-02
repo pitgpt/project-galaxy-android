@@ -84,6 +84,9 @@ class SqliteLilaStore:
     """
 
     _SCHEMA_VERSION = 10
+    _BACKUP_FORMAT = "lila-core-sqlite"
+    _BACKUP_MANIFEST_VERSION = 1
+    _MAX_BACKUP_MANIFEST_BYTES = 4_096
     _NONCE_BYTES = 12
     _MAX_MEMORY_VECTOR_DIMENSIONS = 4_096
     _MAX_MEMORY_VECTOR_PROFILES = 4
@@ -121,6 +124,9 @@ class SqliteLilaStore:
         encryption_subkey = hmac.new(master, b"lila-storage-encryption-v1", hashlib.sha256).digest()
         self._index_key = hmac.new(master, b"lila-storage-index-v1", hashlib.sha256).digest()
         self._cipher = AESGCM(encryption_subkey)
+        self._backup_manifest_key = hmac.new(
+            master, b"lila-backup-manifest-v1", hashlib.sha256
+        ).digest()
         self._path = path
         self._initialized = False
         self._init_lock = Lock()
@@ -130,6 +136,489 @@ class SqliteLilaStore:
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._ensure_initialized_sync)
+
+    async def create_backup(self, destination: str | Path) -> dict[str, int | str]:
+        """Create an authenticated, single-file SQLite snapshot and signed manifest.
+
+        SQLite's online backup API includes committed WAL data. The destination
+        is never overwritten; both files are published atomically within a
+        private directory. The manifest key is derived from, but never stores,
+        the caller-supplied storage key.
+        """
+        await self.initialize()
+        return await asyncio.to_thread(self._create_backup_sync, Path(destination))
+
+    @classmethod
+    async def restore_backup(
+        cls,
+        backup_path: str | Path,
+        destination_path: str | Path,
+        encryption_key: bytes,
+    ) -> dict[str, int | str]:
+        """Restore a verified backup to a new path without replacing live data."""
+        return await asyncio.to_thread(
+            cls._restore_backup_sync,
+            Path(backup_path),
+            Path(destination_path),
+            encryption_key,
+        )
+
+    def _create_backup_sync(self, destination: Path) -> dict[str, int | str]:
+        if not destination.is_absolute():
+            raise ValueError("Lila backup destination must be an absolute path")
+        destination = Path(os.path.abspath(destination))
+        if destination == self._path:
+            raise ValueError("Lila backup must not replace the live database")
+        manifest_path = Path(f"{destination}.manifest.json")
+        if manifest_path == self._path:
+            raise ValueError("Lila backup manifest conflicts with the live database")
+
+        parent = destination.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._validate_private_directory(parent)
+        if os.path.lexists(destination) or os.path.lexists(manifest_path):
+            raise FileExistsError("Lila backup destination already exists")
+        self._validate_private_regular_file(self._path)
+
+        token = secrets.token_hex(12)
+        temporary_database = parent / f".{destination.name}.{token}.tmp"
+        temporary_manifest = parent / f".{destination.name}.{token}.manifest.tmp"
+        published: list[Path] = []
+        try:
+            descriptor = os.open(
+                temporary_database,
+                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.fchmod(descriptor, 0o600)
+            os.close(descriptor)
+
+            source = self._connect()
+            target: sqlite3.Connection | None = None
+            try:
+                target = sqlite3.connect(
+                    str(temporary_database), timeout=5.0, isolation_level=None
+                )
+                source.backup(target, pages=128, sleep=0.05)
+                journal_mode = str(
+                    target.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                ).lower()
+                if journal_mode != "delete":
+                    raise LilaStoreIntegrityError("Lila backup journal mode is invalid")
+                version = int(target.execute("PRAGMA user_version").fetchone()[0])
+                if version != self._SCHEMA_VERSION:
+                    raise LilaStoreIntegrityError("Lila backup schema version is unsupported")
+                integrity = tuple(
+                    str(row[0]).lower()
+                    for row in target.execute("PRAGMA integrity_check").fetchall()
+                )
+                if integrity != ("ok",):
+                    raise LilaStoreIntegrityError("Lila backup database failed integrity validation")
+                if target.execute("PRAGMA foreign_key_check").fetchall():
+                    raise LilaStoreIntegrityError("Lila backup database has foreign-key violations")
+                key_row = target.execute(
+                    "SELECT key_check FROM lila_meta WHERE singleton=1"
+                ).fetchone()
+                if key_row is None or not hmac.compare_digest(
+                    bytes(key_row[0]), self._key_check()
+                ):
+                    raise LilaStoreIntegrityError("Lila backup storage key does not match")
+            finally:
+                if target is not None:
+                    target.close()
+                source.close()
+
+            for suffix in ("-wal", "-shm"):
+                if os.path.lexists(Path(f"{temporary_database}{suffix}")):
+                    raise LilaStoreIntegrityError("Lila backup is not a self-contained snapshot")
+            self._validate_private_regular_file(temporary_database)
+            self._verify_backup_database(temporary_database, self._key_check())
+            self._fsync_file(temporary_database)
+            digest, size = self._sha256_file(temporary_database)
+
+            fields: dict[str, int | str] = {
+                "format": self._BACKUP_FORMAT,
+                "version": self._BACKUP_MANIFEST_VERSION,
+                "schema_version": self._SCHEMA_VERSION,
+                "created_at_ms": int(time.time() * 1000),
+                "database_size": size,
+                "database_sha256": digest,
+            }
+            canonical = json.dumps(
+                fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("ascii")
+            signature = hmac.new(
+                self._backup_manifest_key,
+                b"lila-backup-manifest-v1\0" + canonical,
+                hashlib.sha256,
+            ).hexdigest()
+            manifest = json.dumps(
+                {**fields, "signature": signature},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("ascii")
+            descriptor = os.open(
+                temporary_manifest,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                os.fchmod(descriptor, 0o600)
+                self._write_all(descriptor, manifest)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+            # The manifest is the commit marker. If publication is interrupted,
+            # restore rejects an orphaned database without a valid sidecar.
+            os.replace(temporary_database, destination)
+            published.append(destination)
+            os.replace(temporary_manifest, manifest_path)
+            published.append(manifest_path)
+            self._fsync_directory(parent)
+            return {
+                **fields,
+                "backup_path": str(destination),
+                "manifest_path": str(manifest_path),
+            }
+        except BaseException:
+            for path in reversed(published):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
+        finally:
+            for path in (temporary_database, temporary_manifest):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    @classmethod
+    def _restore_backup_sync(
+        cls,
+        backup_path: Path,
+        destination_path: Path,
+        encryption_key: bytes,
+    ) -> dict[str, int | str]:
+        if not isinstance(encryption_key, (bytes, bytearray)) or len(encryption_key) != 32:
+            raise ValueError("Lila storage encryption key must contain exactly 32 bytes")
+        master = bytes(encryption_key)
+        if not backup_path.is_absolute() or not destination_path.is_absolute():
+            raise ValueError("Lila backup and restore paths must be absolute")
+        backup_path = Path(os.path.abspath(backup_path))
+        destination_path = Path(os.path.abspath(destination_path))
+        manifest_path = Path(f"{backup_path}.manifest.json")
+        if destination_path in {backup_path, manifest_path}:
+            raise ValueError("Lila restore destination conflicts with its backup source")
+
+        cls._validate_private_regular_file(backup_path)
+        for suffix in ("-wal", "-shm"):
+            if os.path.lexists(Path(f"{backup_path}{suffix}")):
+                raise LilaStoreIntegrityError("Lila backup is not a self-contained snapshot")
+        manifest = cls._read_backup_manifest(manifest_path, master)
+        digest, size = cls._sha256_file(backup_path)
+        if size != manifest["database_size"] or not hmac.compare_digest(
+            digest, str(manifest["database_sha256"])
+        ):
+            raise LilaStoreIntegrityError("Lila backup digest does not match its manifest")
+
+        index_key = hmac.new(master, b"lila-storage-index-v1", hashlib.sha256).digest()
+        expected_key_check = hmac.new(
+            index_key, b"lila-store-key-check-v1", hashlib.sha256
+        ).digest()
+        cls._verify_backup_database(backup_path, expected_key_check)
+
+        parent = destination_path.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cls._validate_private_directory(parent)
+        if os.path.lexists(destination_path):
+            raise FileExistsError("Lila restore destination already exists")
+        temporary_restore = parent / (
+            f".{destination_path.name}.{secrets.token_hex(12)}.restore.tmp"
+        )
+        descriptor = os.open(
+            temporary_restore,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            cls._copy_file_to_descriptor(backup_path, descriptor)
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+        try:
+            cls._validate_private_regular_file(temporary_restore)
+            restored_digest, restored_size = cls._sha256_file(temporary_restore)
+            if restored_size != size or not hmac.compare_digest(restored_digest, digest):
+                raise LilaStoreIntegrityError("Restored Lila database failed digest validation")
+            cls._verify_backup_database(temporary_restore, expected_key_check)
+            os.replace(temporary_restore, destination_path)
+            cls._fsync_directory(parent)
+        finally:
+            try:
+                temporary_restore.unlink()
+            except FileNotFoundError:
+                pass
+
+        return {
+            "format": str(manifest["format"]),
+            "version": int(manifest["version"]),
+            "schema_version": int(manifest["schema_version"]),
+            "created_at_ms": int(manifest["created_at_ms"]),
+            "database_size": size,
+            "database_sha256": digest,
+            "restored_path": str(destination_path),
+        }
+
+    @classmethod
+    def _read_backup_manifest(
+        cls, manifest_path: Path, encryption_key: bytes
+    ) -> dict[str, int | str]:
+        raw = cls._read_private_bytes(
+            manifest_path, maximum_bytes=cls._MAX_BACKUP_MANIFEST_BYTES
+        )
+
+        def reject_duplicate_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate manifest key")
+                result[key] = value
+            return result
+
+        try:
+            manifest = json.loads(
+                raw.decode("ascii"), object_pairs_hook=reject_duplicate_keys
+            )
+        except (UnicodeDecodeError, ValueError, TypeError):
+            raise LilaStoreIntegrityError("Lila backup manifest is invalid") from None
+        required = {
+            "format",
+            "version",
+            "schema_version",
+            "created_at_ms",
+            "database_size",
+            "database_sha256",
+            "signature",
+        }
+        if not isinstance(manifest, dict) or set(manifest) != required:
+            raise LilaStoreIntegrityError("Lila backup manifest is invalid")
+        if (
+            manifest["format"] != cls._BACKUP_FORMAT
+            or type(manifest["version"]) is not int
+            or manifest["version"] != cls._BACKUP_MANIFEST_VERSION
+            or type(manifest["schema_version"]) is not int
+            or manifest["schema_version"] != cls._SCHEMA_VERSION
+            or type(manifest["created_at_ms"]) is not int
+            or manifest["created_at_ms"] <= 0
+            or type(manifest["database_size"]) is not int
+            or manifest["database_size"] <= 0
+            or not isinstance(manifest["database_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", manifest["database_sha256"]) is None
+            or not isinstance(manifest["signature"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", manifest["signature"]) is None
+        ):
+            raise LilaStoreIntegrityError("Lila backup manifest is invalid")
+
+        fields = {key: manifest[key] for key in required if key != "signature"}
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        manifest_key = hmac.new(
+            encryption_key, b"lila-backup-manifest-v1", hashlib.sha256
+        ).digest()
+        expected = hmac.new(
+            manifest_key,
+            b"lila-backup-manifest-v1\0" + canonical,
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, manifest["signature"]):
+            raise LilaStoreIntegrityError("Lila backup manifest authentication failed")
+        return fields
+
+    @classmethod
+    def _verify_backup_database(cls, path: Path, expected_key_check: bytes) -> None:
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=5.0
+            )
+            integrity = tuple(
+                str(row[0]).lower()
+                for row in connection.execute("PRAGMA integrity_check").fetchall()
+            )
+            if integrity != ("ok",):
+                raise LilaStoreIntegrityError("Lila backup database failed integrity validation")
+            if int(connection.execute("PRAGMA user_version").fetchone()[0]) != cls._SCHEMA_VERSION:
+                raise LilaStoreIntegrityError("Lila backup schema version is unsupported")
+            if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "delete":
+                raise LilaStoreIntegrityError("Lila backup is not a single-file database")
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise LilaStoreIntegrityError("Lila backup database has foreign-key violations")
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if not {"lila_messages", "lila_memories", "lila_meta"}.issubset(tables):
+                raise LilaStoreIntegrityError("Lila backup database schema is incomplete")
+            row = connection.execute(
+                "SELECT key_check FROM lila_meta WHERE singleton=1"
+            ).fetchone()
+            if row is None or not hmac.compare_digest(
+                bytes(row[0]), expected_key_check
+            ):
+                raise LilaStoreIntegrityError("Lila backup storage key does not match")
+        except sqlite3.Error:
+            raise LilaStoreIntegrityError(
+                "Lila backup database failed integrity validation"
+            ) from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+    @staticmethod
+    def _validate_private_directory(path: Path) -> None:
+        if path.is_symlink():
+            raise RuntimeError("Lila backup directory must not be a symbolic link")
+        try:
+            directory_stat = path.stat()
+        except OSError:
+            raise RuntimeError("Lila backup directory is unavailable") from None
+        if (
+            not stat.S_ISDIR(directory_stat.st_mode)
+            or stat.S_IMODE(directory_stat.st_mode) & 0o077
+            or (
+                hasattr(os, "geteuid")
+                and directory_stat.st_uid != os.geteuid()
+            )
+        ):
+            raise RuntimeError("Lila backup directory must be private to the service account")
+
+    @staticmethod
+    def _validate_private_regular_file(path: Path) -> None:
+        try:
+            file_stat = path.lstat()
+        except OSError:
+            raise LilaStoreIntegrityError("Lila backup file is unavailable") from None
+        if (
+            not stat.S_ISREG(file_stat.st_mode)
+            or file_stat.st_nlink != 1
+            or stat.S_IMODE(file_stat.st_mode) & 0o077
+            or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+        ):
+            raise LilaStoreIntegrityError("Lila backup file must be private and regular")
+
+    @classmethod
+    def _read_private_bytes(cls, path: Path, *, maximum_bytes: int) -> bytes:
+        try:
+            descriptor = os.open(
+                path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            )
+        except OSError:
+            raise LilaStoreIntegrityError("Lila backup manifest is unavailable") from None
+        try:
+            file_stat = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_nlink != 1
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+                or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+                or file_stat.st_size > maximum_bytes
+            ):
+                raise LilaStoreIntegrityError("Lila backup manifest is not a private bounded file")
+            data = bytearray()
+            while len(data) <= maximum_bytes:
+                chunk = os.read(descriptor, min(1024, maximum_bytes + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > maximum_bytes:
+                raise LilaStoreIntegrityError("Lila backup manifest exceeds its size limit")
+            return bytes(data)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _write_all(descriptor: int, data: bytes) -> None:
+        remaining = memoryview(data)
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("Unable to write Lila backup file")
+            remaining = remaining[written:]
+
+    @classmethod
+    def _copy_file_to_descriptor(cls, source: Path, destination_descriptor: int) -> None:
+        source_descriptor = os.open(
+            source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            file_stat = os.fstat(source_descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_nlink != 1
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+                or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+            ):
+                raise LilaStoreIntegrityError("Lila backup source is not a private regular file")
+            while True:
+                chunk = os.read(source_descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                cls._write_all(destination_descriptor, chunk)
+        finally:
+            os.close(source_descriptor)
+
+    @classmethod
+    def _sha256_file(cls, path: Path) -> tuple[str, int]:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        )
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            file_stat = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_nlink != 1
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+                or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+            ):
+                raise LilaStoreIntegrityError("Lila backup file must be private and regular")
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+        finally:
+            os.close(descriptor)
+        return digest.hexdigest(), size
+
+    @staticmethod
+    def _fsync_file(path: Path) -> None:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     def _ensure_initialized_sync(self) -> None:
         with self._init_lock:
