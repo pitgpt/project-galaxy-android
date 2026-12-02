@@ -634,3 +634,8 @@ SQLite schema v12 adds an HMAC chain for each owner-scoped conversation. Each me
 The v11→v12 migration backfills existing rows without renumbering legacy sequence values, requiring only strict monotonicity so valid legacy conversations whose first retained sequence is greater than one remain readable. A detected gap, missing seal, invalid MAC, or head mismatch fails closed.
 
 This does not detect deletion of an entire conversation together with its seal, rollback of the entire database to an earlier valid snapshot, or deletion of memory rows. Those need an external monotonic checkpoint/store-wide inventory. Full transcript verification is currently O(conversation length) on reads and appends.
+
+
+### Backup compatibility caveat — schema v12
+
+The live database migrator supports v11→v12, but signed backup-manifest validation currently accepts only schema v12. Previously created v11 backup artifacts are not yet restorable through the new verifier. Backward-compatible restore-time migration is a required next P0 slice; it must verify the original v11 manifest and encrypted records, migrate only an isolated temporary copy, then publish using the existing no-replace semantics.
