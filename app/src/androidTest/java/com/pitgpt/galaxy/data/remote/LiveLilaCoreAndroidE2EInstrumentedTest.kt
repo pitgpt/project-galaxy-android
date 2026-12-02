@@ -3,6 +3,14 @@ package com.pitgpt.galaxy.data.remote
 import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.util.Base64
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -26,8 +34,10 @@ import com.pitgpt.galaxy.data.providers.comfyui.ComfyUiNodeInput
 import com.pitgpt.galaxy.data.providers.comfyui.ComfyUiWorkflowTemplate
 import com.pitgpt.galaxy.ui.lilaFallbackNoticeText
 import com.pitgpt.galaxy.ui.mergeRemoteHistory
+import com.pitgpt.galaxy.ui.LilaMemorySettingsScreen
 import java.io.File
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -36,6 +46,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -46,6 +57,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class LiveLilaCoreAndroidE2EInstrumentedTest {
+    @get:Rule
+    val composeRule = createComposeRule()
+
     @Test
     fun authenticatedAndroidClientSwitchesProvidersAndCommitsSqlCipherHistory() = runBlocking {
         val arguments = InstrumentationRegistry.getArguments()
@@ -70,6 +84,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
         val tokenProvider = GalaxyAccessTokenProvider { accessToken }
         val catalogRequestIds = mutableListOf<String>()
         val catalogDiagnostics = mutableListOf<LilaRequestDiagnostic>()
+        val memoryRequests = Collections.synchronizedList(mutableListOf<MemoryRequestTrace>())
         val catalog = HttpLilaProviderCatalog(
             baseUrl = baseUrl,
             accessTokenProvider = tokenProvider,
@@ -79,6 +94,11 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             diagnosticObserver = catalogDiagnostics::add
         )
         val memoryClient = HttpLilaMemoryClient { method, path, body ->
+            memoryRequests += MemoryRequestTrace(
+                method = method,
+                route = memoryRequestRoute(path),
+                batchSize = body?.optInt("batch_size")
+            )
             catalog.requestJson(method, path, body)
         }
         val app = InstrumentationRegistry.getInstrumentation()
@@ -114,7 +134,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             identityAgentId = identity.agentId,
             identityRevision = identity.identityRevision,
             catalogRequestIds = catalogRequestIds,
-            catalogDiagnostics = catalogDiagnostics
+            catalogDiagnostics = catalogDiagnostics,
+            memoryRequests = memoryRequests
         )
 
         try {
@@ -152,7 +173,14 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
         val identityRevision: String,
         val catalogRequestIds: MutableList<String>,
         val catalogDiagnostics: MutableList<LilaRequestDiagnostic>,
+        val memoryRequests: MutableList<MemoryRequestTrace>,
         val cleanup: LiveE2eCleanup = LiveE2eCleanup()
+    )
+
+    private data class MemoryRequestTrace(
+        val method: String,
+        val route: String,
+        val batchSize: Int?
     )
 
     private data class LiveE2eCleanup(
@@ -807,44 +835,95 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             assertEquals(memoryId, savedMemory.memoryId)
         }
 
-        val pending = memoryStep(state, "read-memory-backfill-before-run") {
-            state.memoryClient.getBackfillStatus()
-        }
-        assertEquals(LilaMemoryBackfillState.NOT_STARTED, pending.state)
-        assertEquals(2, pending.remainingCount)
+        state.memoryRequests.clear()
+        val screenVisible = mutableStateOf(true)
+        try {
+            composeRule.setContent {
+                if (screenVisible.value) {
+                    LilaMemorySettingsScreen(
+                        client = state.memoryClient,
+                        onBack = {}
+                    )
+                }
+            }
 
-        val backfill = memoryStep(state, "run-authenticated-memory-backfill") {
-            state.memoryClient.runBackfillBatch(batchSize = 16)
-        }
-        assertEquals(LilaMemoryBackfillBatchState.PROGRESSED, backfill.batch.state)
-        assertEquals(2, backfill.batch.scannedCount)
-        assertEquals(2, backfill.batch.embeddedCount)
-        assertEquals(0, backfill.batch.skippedCount)
-        assertTrue(backfill.batch.complete)
-        assertEquals(LilaMemoryBackfillState.COMPLETE, backfill.status.state)
-        assertEquals(2, backfill.status.scannedCount)
-        assertEquals(0, backfill.status.remainingCount)
+            composeRule.waitUntil(30_000) {
+                composeRule.onAllNodesWithText("ЕЩЁ НЕ ЗАПУЩЕНО")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("ИНДЕКСАЦИЯ ВЕКТОРОВ").assertIsDisplayed()
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").assertIsEnabled()
+            assertMemoryScreenRequestCounts(
+                state = state,
+                expectedScreenLoads = 1,
+                expectedBatchPosts = 0
+            )
 
-        val completed = memoryStep(state, "read-completed-memory-backfill") {
-            state.memoryClient.getBackfillStatus()
-        }
-        assertEquals(LilaMemoryBackfillState.COMPLETE, completed.state)
-        assertEquals(2, completed.scannedCount)
-        assertEquals(0, completed.remainingCount)
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").performClick()
+            composeRule.waitUntil(120_000) {
+                composeRule.onAllNodesWithText(
+                    "Пакет обработан: проверено 2, создано embeddings 2, пропущено 0."
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("ИНДЕКСАЦИЯ ЗАВЕРШЕНА").assertIsDisplayed()
+            composeRule.onNodeWithText("Обработано: 2 · Осталось: 0").assertIsDisplayed()
+            assertMemoryScreenRequestCounts(
+                state = state,
+                expectedScreenLoads = 1,
+                expectedBatchPosts = 1
+            )
 
-        val replay = memoryStep(state, "repeat-completed-memory-backfill") {
-            state.memoryClient.runBackfillBatch(batchSize = 16)
+            composeRule.runOnIdle { screenVisible.value = false }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle { screenVisible.value = true }
+            composeRule.waitUntil(30_000) {
+                composeRule.onAllNodesWithText("ИНДЕКСАЦИЯ ЗАВЕРШЕНА")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").assertIsNotEnabled()
+            composeRule.onNodeWithText("Обработано: 2 · Осталось: 0").assertIsDisplayed()
+            assertMemoryScreenRequestCounts(
+                state = state,
+                expectedScreenLoads = 2,
+                expectedBatchPosts = 1
+            )
+        } finally {
+            composeRule.setContent { }
         }
-        assertEquals(LilaMemoryBackfillBatchState.COMPLETE, replay.batch.state)
-        assertEquals(0, replay.batch.scannedCount)
-        assertEquals(0, replay.batch.embeddedCount)
-        assertEquals(0, replay.batch.skippedCount)
-        assertTrue(replay.batch.complete)
 
         val semanticResults = memoryStep(state, "search-backfilled-memory") {
             state.memoryClient.search(query = memoryEntries.first().second, limit = 8)
         }
         assertTrue(semanticResults.any { it.memoryId == memoryEntries.first().first })
+    }
+
+    private fun assertMemoryScreenRequestCounts(
+        state: LiveE2eState,
+        expectedScreenLoads: Int,
+        expectedBatchPosts: Int
+    ) {
+        val requests = synchronized(state.memoryRequests) { state.memoryRequests.toList() }
+        assertEquals(
+            expectedScreenLoads,
+            requests.count { it.method == "GET" && it.route == "memories.search" }
+        )
+        assertEquals(
+            expectedScreenLoads,
+            requests.count { it.method == "GET" && it.route == "memory.backfill" }
+        )
+        val batchPosts = requests.filter {
+            it.method == "POST" && it.route == "memory.backfill"
+        }
+        assertEquals(expectedBatchPosts, batchPosts.size)
+        assertTrue(batchPosts.all { it.batchSize == 16 })
+        assertTrue(requests.none { it.route == "other" })
+    }
+
+    private fun memoryRequestRoute(path: String): String = when {
+        path.startsWith("/v1/lila/memories/search") -> "memories.search"
+        path == "/v1/lila/memory/vector-backfill" -> "memory.backfill"
+        path.startsWith("/v1/lila/memories/") -> "memories.item"
+        else -> "other"
     }
 
     private suspend fun <T> memoryStep(
