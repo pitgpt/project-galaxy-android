@@ -1,3 +1,11 @@
+## 2026-12-03 — Authenticated transcript completeness
+
+- Added SQLite schema v12 per-conversation HMAC chains and authenticated transcript heads.
+- Added fail-closed checks on history reads, normal/idempotent appends, backup, and restore.
+- Added v11 migration backfill and regressions for middle deletion, tail truncation, missing seals, and legacy sequence preservation.
+- Code commit: [`dc07dd4476b7`](https://github.com/pitgpt/project-galaxy-android/commit/dc07dd4476b7a91aec9ff1c5fa10682c395b90e2). Exact-head Backend CI: [#46975672977](https://github.com/pitgpt/project-galaxy-android/actions/runs/46975672977) (status must be checked separately).
+- Remaining limitations: no whole-database anti-rollback, no whole-conversation deletion inventory, and no memory-row deletion inventory.
+
 # Knowledge Base Changelog
 
 ## 2026-12-02 — prevent backup/restore destination races
