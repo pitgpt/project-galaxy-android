@@ -497,3 +497,11 @@ When adding a new subsystem:
 - The first exact-head run for the slice, #46895936231, reported 402 passed / 4 skipped and one test-only NameError caused by a missing os import in the new tamper test. The import is corrected in the follow-up revision. That failed run validates only its superseded SHA; check the current #147 HEAD for fresh exact-head evidence.
 - No automatic backup schedule, off-site replication, production restore drill, image/media backup, Redis backup or main integration is claimed.
 
+
+
+## 2026-12-03 transcript integrity sources
+
+- `backend/galaxy_backend/lila_core/sqlite_store.py` — schema v12, per-message transcript HMAC chain, authenticated conversation seal, history/append/backup/restore verification, and v11 migration.
+- `backend/tests/test_lila_core_sqlite_store.py` — deletion/truncation, missing-seal, and v11 migration regression coverage.
+- Implementation commit: [`dc07dd4476b7`](https://github.com/pitgpt/project-galaxy-android/commit/dc07dd4476b7a91aec9ff1c5fa10682c395b90e2).
+- Exact-head Backend CI: [run #46975672977](https://github.com/pitgpt/project-galaxy-android/actions/runs/46975672977) — in progress at the time of this source-register update; inspect the run before claiming full acceptance.
