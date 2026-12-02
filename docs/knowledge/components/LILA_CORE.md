@@ -581,3 +581,15 @@ Current exact-head evidence at HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`:
 - Android CI #46824898213 IN PROGRESS; the verifier's own regression tests have passed, while instrumentation and Live Android/Core E2E are still running.
 
 This does not close P0-A acceptance: physical-device SQLCipher migration/recovery, hardware Keystore invalidation and actual backup/restore remain unverified. No user database was accessed or modified.
+
+
+## P0 durable Core SQLite backup/restore — 2026-12-02
+
+SqliteLilaStore now supports explicit operator-initiated recovery of the existing encrypted conversation/memory/provider database.
+
+- create_backup() snapshots the live database with SQLite's online backup API, including committed WAL data, then produces a single-file DELETE-journal snapshot and a storage-key-authenticated manifest.
+- The manifest binds the exact database SHA-256, byte size, schema version and creation timestamp. Its HMAC key is derived from the existing 32-byte storage key; the key is never stored in the backup or manifest.
+- restore_backup() verifies the HMAC, digest, SQLite structural integrity, foreign keys, schema and storage-key check before copying to a new destination. It refuses to overwrite an existing destination and does not replace an active database.
+- Backend regressions cover encrypted history/memory round-trip after restore, owner isolation, WAL snapshotting, 0600 file permissions, wrong-key and tamper rejection, no-overwrite and insecure-directory failure.
+- This is not a public API, scheduled backup service or off-site retention system. The separate image/media database and Redis are excluded; a production recovery drill remains open. PR #147 remains OPEN / Draft and is not integrated into main.
+

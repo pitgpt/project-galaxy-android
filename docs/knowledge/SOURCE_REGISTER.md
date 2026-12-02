@@ -446,3 +446,13 @@ When adding a new subsystem:
 
 
 - The Lila Core Backend CI push trigger explicitly includes `feature/lila-memory-consolidation-review-api`; its pull-request path filter also watches `.github/workflows/lila-core-backend-ci.yml`. This does not alter client workflow triggers.
+
+
+## 2026-12-02 — authenticated Core SQLite backup and restore
+
+- Implementation: backend/galaxy_backend/lila_core/sqlite_store.py — SqliteLilaStore.create_backup() and SqliteLilaStore.restore_backup().
+- Regression coverage: backend/tests/test_lila_core_sqlite_store.py — encrypted history/memory recovery, owner isolation, committed-WAL snapshot, private file permissions, wrong-key and manifest/database tampering rejection, no-overwrite and insecure-directory checks.
+- Operator contract: backend/README.md; architecture boundary: docs/architecture/LILA_CORE_ARCHITECTURE.md.
+- The first exact-head run for the slice, #46895936231, reported 402 passed / 4 skipped and one test-only NameError caused by a missing os import in the new tamper test. The import is corrected in the follow-up revision. That failed run validates only its superseded SHA; check the current #147 HEAD for fresh exact-head evidence.
+- No automatic backup schedule, off-site replication, production restore drill, image/media backup, Redis backup or main integration is claimed.
+

@@ -453,3 +453,14 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 - GitHub repository search for a separate `pitgpt` Lila Desktop repository returned no match. PR #117 is documentation/foundation only; Desktop code remains deferred until the shared Core MVP is accepted.
 - Agentic Runtime Phase 1 remains gated. No Task Store, Tool Registry, Policy Gate, Approval Workflow or execution engine is claimed.
 - Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. All product PRs remain OPEN / Draft; no PR was merged or closed, no base changed, and no deployment, release, secret/permission change, force-push or user-data operation occurred.
+
+
+## Latest Core encrypted SQLite backup/restore slice — 2026-12-02
+
+- Draft PR #147 adds operator-initiated SqliteLilaStore.create_backup() and SqliteLilaStore.restore_backup() to the existing Core store; no second database, service or backup worker is introduced.
+- Backup uses SQLite's online backup API to include committed WAL state, normalizes the snapshot to a single DELETE-journal file, and publishes the database plus an HMAC-authenticated sidecar manifest. The manifest contains only format/schema metadata, creation time, byte size and SHA-256 digest; its signing key is derived from the storage key and is never persisted.
+- Restore verifies manifest authentication, the database digest, SQLite integrity_check, foreign-key constraints, schema version and the existing storage-key check. It writes only to a new, non-existing destination and never replaces the live database.
+- Regression cases cover WAL snapshot/reopen, encrypted history and memory recovery with owner isolation, private file modes, wrong-key rejection, manifest/database tampering, destination no-overwrite and insecure-directory rejection.
+- Operational boundary: this is a backend recovery primitive, not a public route or scheduled/off-site backup service. The separate image/media database and Redis state are outside this snapshot. A production restore drill and retention/replication policy remain open.
+- Read exact-head Backend CI from the current #147 branch tip; results from superseded commits must not be transferred. PR #147 remains OPEN / Draft and is not merged into main.
+

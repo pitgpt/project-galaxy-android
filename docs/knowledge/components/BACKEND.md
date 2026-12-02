@@ -99,3 +99,15 @@ Do not state these Core capabilities are present in main until integrated.
 - backend/galaxy_backend/session_registry.py
 - docs/architecture/realtime-session-security.md
 - docs/architecture/realtime-session-lifecycle.md
+
+
+## Lila Core encrypted SQLite backup/restore
+
+The existing SqliteLilaStore now provides an operator-only backup/restore primitive without introducing a second store or HTTP administration route.
+
+- create_backup() uses SQLite's online backup API, so committed WAL pages are included in a consistent snapshot. The target is converted to DELETE journal mode to remain a single-file database.
+- The snapshot is accompanied by a bounded JSON manifest containing schema version, creation timestamp, byte size and SHA-256 digest. An HMAC derived from the existing storage key authenticates the manifest; neither the key nor plaintext Core content is written to it.
+- Both files are published in a private service-account directory with 0600 permissions. Symlinks, hard links, group/world-readable paths and pre-existing targets fail closed.
+- restore_backup() checks manifest authentication, file digest, SQLite integrity_check, foreign-key consistency, current schema and the existing lila_meta.key_check. It restores only to a new path; it never replaces the configured live database.
+- This covers the Core SQLite store only. The separate image/media store and Redis state are not included. Backup scheduling, off-site retention and a production restore drill remain operational follow-ups.
+

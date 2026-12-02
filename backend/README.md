@@ -69,6 +69,23 @@ docker run --rm -p 8000:8000 --env-file .env galaxy-backend
 
 Create `.env` from the required configuration above. Never commit it. The image runs as a non-root user and exposes the service on port 8000. Put it behind a TLS-terminating reverse proxy or managed HTTPS ingress.
 
+## Lila Core encrypted SQLite backup and restore
+
+The existing encrypted Core database supports operator-initiated, authenticated snapshots through SqliteLilaStore.create_backup() and restoration to a new path through SqliteLilaStore.restore_backup().
+
+The supported call shape from an operator maintenance task is:
+
+- Load Settings.from_env() and require lila_storage_is_configured.
+- Construct SqliteLilaStore with settings.lila_database_path and settings.lila_storage_encryption_key.
+- Await store.create_backup() with an absolute path inside a private service-account directory.
+- For recovery, await SqliteLilaStore.restore_backup() with the backup path, a new non-existing destination path and the same storage key.
+
+The online SQLite backup API captures committed WAL state and produces a self-contained DELETE-journal database. A bounded sidecar manifest authenticates the snapshot with an HMAC key derived from the storage key and records its SHA-256 digest, byte size and schema version. The key itself is never written to the backup or manifest.
+
+Backup and manifest files are private (0600) inside a service-account-only directory. Symlinks, hard-linked files, insecure directories and pre-existing destinations are rejected. Restore verifies the manifest HMAC, database digest, SQLite integrity_check, foreign-key constraints, schema version and storage-key check before publishing a new database file. It never overwrites an existing destination or the active database.
+
+Stop the service before switching its configured database path to a restored file. The methods do not provide a public HTTP endpoint or scheduled backup/retention worker. Scope is the existing SqliteLilaStore database (conversation/history, memory and provider metadata). The separate image/media store and Redis operational state are not included. Off-site replication and a production restore drill remain separate operational work.
+
 ## Production hardening still required
 
 Production uses a shared Redis-backed atomic minute and daily credential-issuance limiter. Development/test fallback is process-local and resets on restart. Deploy behind HTTPS, monitor lease expirations and provider-side session usage, configure secret rotation and monitoring, and choose a real identity provider before connecting Android. No production authentication provider or deployment is configured by this repository yet.

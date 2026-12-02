@@ -1,5 +1,14 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — authenticated Core SQLite backup and restore
+
+- Added operator-initiated, WAL-aware encrypted Core database snapshots using SQLite's online backup API. The snapshot is normalized to a self-contained DELETE-journal database and accompanied by a bounded HMAC-authenticated manifest with a SHA-256 digest and schema metadata.
+- Restore verifies the manifest, database digest, SQLite integrity and foreign-key checks, schema version and existing storage-key check, then writes only to a new destination. Existing/live files are never overwritten.
+- Added regressions for encrypted history and memory recovery, owner isolation, WAL snapshots, private file modes, wrong-key/tamper rejection, no-overwrite and insecure-directory rejection.
+- The first exact-head run #46895936231 found a missing os import in one tamper test after 402 tests passed and 4 were skipped; the import is corrected in the follow-up revision. The current exact-head result must be read from PR #147 checks.
+- The operator API does not schedule backups and does not include the separate image/media store or Redis. No off-site retention or production restore drill is claimed.
+
+
 
 ## 2026-12-02 — resolve LM Studio imported model key non-interactively
 

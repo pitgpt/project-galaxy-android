@@ -202,3 +202,17 @@ flowchart TB
 ## Live LM Studio provider verification
 
 The provider-neutral Core adapter is exercised against LM Studio's real headless `llmster` runtime in the Linux Backend CI. The runtime serves a bounded CPU GGUF model through the OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints and is bound only to `127.0.0.1`. The authenticated E2E verifies provider discovery/selection, chat, durable AES-GCM-protected history after application recreation and owner isolation. This is service-level Linux verification, not Windows desktop or Android client verification; those remain deferred by user decision.
+
+
+## Durable Core SQLite recovery boundary
+
+The existing encrypted SqliteLilaStore exposes explicit operator-side create_backup() and restore_backup() operations.
+
+1. Backup uses SQLite's online backup API so committed WAL transactions are captured consistently.
+2. The snapshot is normalized to DELETE journal mode and published as one database file plus a bounded HMAC-authenticated manifest.
+3. The manifest binds the exact file digest, byte size, schema version and creation time; the HMAC key is derived from the existing storage key and is never persisted.
+4. Restore verifies manifest authentication, SHA-256, SQLite integrity_check, foreign-key consistency, schema version and the existing storage-key check before writing to a new destination.
+5. Existing paths are never overwritten. The operator must stop the service before switching its configured database path to the restored file.
+
+This is a backend recovery primitive, not a public HTTP route or scheduled backup service. It covers the Core SQLite database only; image/media storage and Redis operational state require separate backup policies. Off-site retention and a production restore drill remain unverified.
+

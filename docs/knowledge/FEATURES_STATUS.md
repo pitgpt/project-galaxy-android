@@ -420,3 +420,13 @@ Never advance a feature status just because a branch contains source code. Disti
 - #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917`: Backend CI #46573431893 PASS; Android CI #46573431636 PASS 7/7; 24 ahead / 0 behind #132. Android run duration 22m31s, below the 30-minute threshold.
 - #146 current HEAD `28aec0e7c75ab6fec684b175538eea237aa60cc2`: exact-head Android CI #46310601661 PASS 3/3; 38 ahead / 0 behind main.
 - All active product branches remain OPEN / Draft. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. No merge or integration into main is claimed. Agentic Runtime Phase 1 remains gated behind P0/P1 acceptance.
+
+
+## P0 durable Core database recovery — 2026-12-02
+
+- Implemented in Draft PR #147: authenticated SQLite backup and restore on the existing SqliteLilaStore.
+- Snapshot contract: online WAL-aware SQLite backup, self-contained DELETE-journal database, SHA-256 digest plus storage-key-derived HMAC manifest, private 0600 files, and atomic publication.
+- Restore contract: verify manifest, digest, SQLite structural integrity, foreign keys, schema version and storage-key check; restore only to a new path and never overwrite active data.
+- Backend regression coverage includes encrypted history/memory round-trip, owner isolation, WAL snapshot, tamper/wrong-key rejection and no-overwrite behavior.
+- This does not yet provide scheduled backups, off-site retention, a production recovery drill, or image/media/Redis backup. Read acceptance from the latest exact-head Backend CI for #147; this section records implementation scope, not main integration. PR remains OPEN / Draft.
+
