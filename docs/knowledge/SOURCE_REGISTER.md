@@ -1,18 +1,17 @@
 # Source Register
 
-## Latest live authenticated memory backfill E2E evidence — 2026-12-02
+## Latest live Android/Core Memory Engine E2E and bytecode repair — 2026-12-02
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #145 Lila Core | `341f0142f68bed31bfd8ffe24e29774167ae305a` | 59/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Backend [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) IN PROGRESS; Android [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) IN PROGRESS |
-| #146 Knowledge Base, pre-refresh | `1a0acc041ca5d86df8fb212aba410a404e7531b0` | 62/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46773099813](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773099813) PASS (3/3); this documentation commit supersedes that HEAD |
+| #145 Lila Core | 3a32dd4e74bf6210dae167822c84dcf81e2f1bbe | 62/0 over #132 f0fb9f74a7cc64759e54190c272946d3ad795e21 | Android [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) PENDING; Backend [#46781319081](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319081) PENDING |
+| #146 Knowledge Base, current pre-refresh | 1a92961c7bd6563ac98016b761030d9d92b7541c | 63/0 over main fa790c1cfb30111463d469b00d056f107b448db2 | Android [#46773777479](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773777479) PASS (3/3); this documentation refresh requires new exact-head CI |
 
-The new #145 live Android/Core E2E uses the existing authenticated `HttpLilaMemoryClient`, creates two test-owned memory records, executes one bounded backfill batch, verifies 2 embeddings and a durable COMPLETE checkpoint, verifies completed-request idempotency, and retrieves an indexed memory. The isolated Core composition uses native Ollama `/api/embed` with the dedicated `nomic-embed-text` model (768 dimensions). The shell requires route-only evidence that this endpoint was called; request bodies, memory text, credentials and vectors are never logged. Test-owned records are deleted during cleanup.
+The #145 live Android/Core E2E creates two test-owned memories through authenticated HttpLilaMemoryClient, runs one bounded backfill batch, verifies 2 embeddings and a durable COMPLETE checkpoint, verifies completed-request idempotency, and retrieves an indexed memory. The isolated Core composition uses native Ollama /api/embed with nomic-embed-text (768 dimensions). Diagnostics retain only method, port and path; request bodies, memory text, credentials and vectors are never logged. Test-owned memories are deleted during cleanup.
 
-The first exact-head Android run on `616e7f3d` found a JVM `MethodTooLargeException` in the generated suspend method; commit `341f0142` extracts the scenario into a separate suspend helper. The new exact-head CI is pending; no previous PASS is transferred to `341f0142`.
+The superseded Android run [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) on 341f0142 failed at instrumentation/live-E2E compilation with MethodTooLargeException in the generated suspend method. The current commit decomposes the test into separate suspend scenarios and adds MIGRATION_6_7 to the independent Room reopen path. Current exact-head runs are pending; no previous PASS is transferred to 3a32dd4e.
 
-PR #145 remains OPEN / Draft. PR #146 remains OPEN / Draft. Main is unchanged. No physical Android, user-Windows, live LM Studio/cloud-provider or SDXL GPU verification is implied.
-
+PR #145 and #146 remain OPEN / Draft. Main is unchanged. No physical Android, user-Windows, live LM Studio/cloud-provider or SDXL GPU verification is implied.
 
 
 ## Latest durable backfill evidence — 2026-12-01
