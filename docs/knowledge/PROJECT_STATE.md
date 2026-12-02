@@ -523,3 +523,6 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 - Three regressions inject a competing writer at backup database, backup manifest and restore destination publication. They require `FileExistsError`, preserve the competing file byte-for-byte and verify temporary files are cleaned.
 - The new commit's exact-head Backend CI is pending at commit time; results from the previous SHA are not transferred. PR #147 remains OPEN / Draft and is not merged.
 - Android and Windows remain **DEFERRED / NOT TESTED**. Off-site retention, media/Redis backup and a production restore drill remain separate operational gaps.
+
+
+**Backup compatibility caveat (schema v12):** live SQLite databases at schema v11 migrate to v12, but the current signed-manifest validator still requires `schema_version == 12`. Existing v11 backup artifacts are therefore not yet restore-compatible. The next P0 recovery slice must add authenticated v11 backup migration before publication, preserving no-overwrite semantics.
