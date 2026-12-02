@@ -1130,6 +1130,7 @@ def test_lila_memory_consolidation_proposals_use_independent_maintenance_budget(
         )
 
     assert response.status_code == 429
+    assert response.json()["detail"] == "Lila memory consolidation API rate limit exceeded"
     assert response.headers["Retry-After"] == "60"
     assert budget.calls == ["user-a"]
     assert adapter.inputs == []

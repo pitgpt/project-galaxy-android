@@ -744,25 +744,52 @@ def create_app(
             ) from None
         return component
 
-    async def check_lila_memory_maintenance_api_budget(request: Request, user_id: str) -> None:
+    async def check_lila_memory_backfill_api_budget(request: Request, user_id: str) -> None:
         try:
             await request.app.state.lila_memory_backfill_api_rate_limiter.check(user_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Lila memory maintenance API rate limit exceeded",
+                    detail="Lila memory backfill API rate limit exceeded",
                     headers=exc.headers,
                 ) from None
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Lila memory maintenance API budget is temporarily unavailable",
+                detail="Lila memory backfill API budget is temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
         except Exception:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Lila memory maintenance API budget is temporarily unavailable",
+                detail="Lila memory backfill API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+    async def check_lila_memory_consolidation_api_budget(
+        request: Request,
+        user_id: str,
+    ) -> None:
+        # Share the independent maintenance API quota without consuming chat
+        # turns or provider-egress budget.
+        try:
+            await request.app.state.lila_memory_backfill_api_rate_limiter.check(user_id)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Lila memory consolidation API rate limit exceeded",
+                    headers=exc.headers,
+                ) from None
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory consolidation API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory consolidation API budget is temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
 
@@ -818,7 +845,7 @@ def create_app(
     ):
         """Return bounded, owner-scoped consolidation candidates without mutation."""
         get_lila_memory_component(request, writer=False)
-        await check_lila_memory_maintenance_api_budget(request, user_id)
+        await check_lila_memory_consolidation_api_budget(request, user_id)
         semantic_search, dimensions = require_lila_memory_consolidation_profile(request)
         try:
             plan = await semantic_search.propose_consolidation(
@@ -850,7 +877,7 @@ def create_app(
         user_id: Annotated[str, Depends(current_user)],
     ):
         get_lila_memory_component(request, writer=False)
-        await check_lila_memory_maintenance_api_budget(request, user_id)
+        await check_lila_memory_backfill_api_budget(request, user_id)
         _, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
         try:
             snapshot = await status_reader(
@@ -879,7 +906,7 @@ def create_app(
         user_id: Annotated[str, Depends(current_user)],
     ):
         get_lila_memory_component(request, writer=False)
-        await check_lila_memory_maintenance_api_budget(request, user_id)
+        await check_lila_memory_backfill_api_budget(request, user_id)
         semantic_search, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
         try:
             current = await status_reader(
