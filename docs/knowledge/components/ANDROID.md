@@ -1,13 +1,15 @@
 ## Latest exact-head update — 2026-12-02
 
-PR #145 current HEAD `069da4e14dd9adac9a4900c92e6697eaa50527e3` retains Android as the authenticated Lila Core client. This increment corrects the live memory-screen Compose lifecycle test only.
+PR #145 current HEAD \`8198f0ebfd1c464ff3ae1883de4f6be08e261604\`, OPEN / Draft, **69 ahead / 0 behind** PR #132 HEAD \`f0fb9f74a7cc64759e54190c272946d3ad795e21\`. The PR metadata BASE SHA \`cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc\` remains stale; live branch comparison is authoritative.
 
-- The previous exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed in Live Android/Core E2E with `IllegalStateException: Cannot call setContent twice per test!`. The instrumentation job and all other pre-build jobs passed; the build job was skipped after the live job failure.
-- The defect was the cleanup call `composeRule.setContent { }` in `verifyAuthenticatedMemoryBackfill` after the same test had already installed its content root.
-- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) keeps one content root and hides the screen through its existing `screenVisible` state in `finally`, then waits for idle. It does not replace the root.
-- The UI instrumentation regression test now verifies this same safe unmount path after screen recreation. The live scenario still checks explicit one-batch behavior and restoration without a second POST.
-- New exact-head Android CI [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend CI [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS; no new-head instrumentation or Live E2E PASS is claimed.
-- PR #145 remains OPEN / Draft. CI/emulator evidence is not physical Android verification; the user's Windows machine is not verified.
+- Commit [\`8198f0e\`](https://github.com/pitgpt/project-galaxy-android/commit/8198f0ebfd1c464ff3ae1883de4f6be08e261604) strengthens the existing Android backup-policy regression. \`MediaBackupExclusionsTest\` now reads the actual production constants for \`AndroidKeystoreSessionManager.PREFS_NAME\`, \`EncryptedDatabaseKeyStore.PREFERENCES_NAME\`, \`EncryptedGalaxyBackendConfigStore.PREFS_NAME\` and \`EncryptedMediaStore.MEDIA_DIRECTORY\`, then requires exact equality with the legacy, cloud-backup and device-transfer exclusion sets.
+- The legacy \`galaxy_provider_vault.xml\` exclusion remains deliberately retained for upgraded installations. The database domain remains excluded broadly with \`database\` path \`.\`.
+- This closes a path-drift gap: renaming a production SharedPreferences file or the encrypted-media directory without updating the XML policy now fails the unit-test job. The test does not expose any credential, key or stored user content.
+- The installed-APK instrumentation test still reads packaged \`R.xml.backup_rules\` and \`R.xml.data_extraction_rules\`; the build-time verifier separately checks the merged manifest's \`allowBackup\`, \`fullBackupContent\` and \`dataExtractionRules\` attributes.
+- Exact-head Backend CI [#46833619177](https://github.com/pitgpt/project-galaxy-android/actions/runs/46833619177) **PASS**. Exact-head Android CI [#46833619179](https://github.com/pitgpt/project-galaxy-android/actions/runs/46833619179) is **IN PROGRESS**: Android unit tests, backend-test, Windows PowerShell 5.1/7 self-tests and production ComfyUI CPU lifecycle have passed; instrumentation and Live Android/Core E2E remain running. No overall Android PASS is claimed.
+- The immediately preceding #145 HEAD \`dc459422...\` passed Backend CI [#46824898258](https://github.com/pitgpt/project-galaxy-android/actions/runs/46824898258) and Android CI [#46824898213](https://github.com/pitgpt/project-galaxy-android/actions/runs/46824898213) (7/7); those results do not replace the new exact-head run.
+- Main remains unchanged at \`fa790c1cfb30111463d469b00d056f107b448db2\`. The encrypted Room/SQLCipher and backup-policy work remains in OPEN/Draft #130→#132→#145 and is not merged.
+- This verifies source-to-policy consistency and packaged configuration only. It does not execute Android Backup Transport, device-to-device restore, hardware Keystore invalidation or a physical-device migration. The user's Windows machine is not verified.
 
 ## Назначение
 
