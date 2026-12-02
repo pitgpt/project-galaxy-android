@@ -28,5 +28,6 @@ The Core SQLite adapter uses same-directory hard links for atomic create-if-abse
 
 - Regression coverage injects a replacement after publication and before an artificial directory-fsync failure for both backup and restore. It asserts the replacement remains untouched and no cleanup pathname lookup occurs.
 - The competing-manifest test asserts that a database-only orphan is rejected by restore.
-- Parent exact-head Backend CI [#46929745744](https://github.com/pitgpt/project-galaxy-android/actions/runs/46929745744) passed on `da29d5a757d21470d0072518816f44e54306b97e`. The new code commit `53344d37a9110bea9fe9eacd8a16c5f5d2741680` still requires exact-head Backend CI.
+- Exact-head Backend CI [#46938551438](https://github.com/pitgpt/project-galaxy-android/actions/runs/46938551438) completed **PASS** on `534af4546c807d7e92a8de9ce776d5211a762dc1`. The backend regression suite and authenticated production-composition E2E for Ollama, llama.cpp and LM Studio all completed successfully.
+- This ADR documentation update is a new commit and does not inherit that CI result; its own exact-head workflow status must be checked separately.
 - Android and Windows remain **DEFERRED / NOT TESTED**.
