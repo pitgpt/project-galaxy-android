@@ -1,0 +1,573 @@
+# Component: Lila Core
+
+## Review-only Memory Engine consolidation planner — 2026-12-02
+
+Draft PR #145 HEAD `9f3cfb5d330943590926c8d525ffe9e82432b65f`, OPEN / Draft, **71 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Metadata BASE SHA is stale; live compare confirms the active ancestry.
+
+- Existing memory contracts already provide episodic/semantic/identity/procedural types, provenance, confidence, importance, validity timestamps, typed links, corrections and owner-scoped durable timestamps. Retrieval already combines the encrypted HMAC term index, metadata ranking and encrypted semantic vectors; bounded keyset history and explicit durable vector backfill are implemented.
+- Inspection found no prior consolidation planner. New `MemoryConsolidationProposal` and `MemoryConsolidationPlan` contracts in `memory.py` return immutable pair candidates with `requires_review=true` and `mutation_applied=false`.
+- `SemanticMemorySearch.propose_consolidation` reads at most 128 already-indexed candidates for the authenticated owner and exact provider/model/dimension profile. It performs no embedding-provider request and no storage write.
+- Candidate rules: normalized NFKC/casefold/whitespace exact duplicates, or cosine similarity at/above the conservative default 0.985; same memory type; overlapping validity intervals; not superseded or future-valid; and no existing direct link between the pair.
+- The plan contains only memory IDs, type, similarity, reason and a truncation flag—no memory content, vector, owner ID, provider ID or model ID. It never creates a link, supersedes, merges or deletes a record.
+- Four regressions cover exact duplicates without provider egress, semantic-overlap threshold/truncation, type/link/status/validity filtering and real SQLite owner isolation.
+- Backend exact-head CI [#46843821691](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821691) **PASS**: 391 passed, 2 skipped, 1 existing warning. Android exact-head CI [#46843821692](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821692) remains IN PROGRESS.
+- This is a review-candidate planner only, not a user-facing approval API, UI, scheduler or automatic consolidation. PR #145 remains OPEN / Draft; nothing is merged into main.
+
+## Live verification boundary — 2026-12-02 11:35 MSK
+
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; the SQLCipher/Keystore/backup stack is still Draft-only.
+- Physical Android migration/recovery, hardware Keystore invalidation and real backup/restore remain NOT VERIFIED.
+- Live LM Studio and cloud-provider execution on the user's Windows environment remain NOT VERIFIED.
+- SDXL GPU inference on the RTX 5060 Ti remains NOT VERIFIED.
+- PR #146 before this documentation refresh was at HEAD `cd8d96515c2a436fe22708791d683d3690ea8bc6`, 81/0 over main; exact-head CI [#46834755565](https://github.com/pitgpt/project-galaxy-android/actions/runs/46834755565) passed 3/3.
+
+## Live Compose memory-backfill E2E lifecycle correction — 2026-12-02
+
+Draft PR #145 current HEAD `069da4e14dd9adac9a4900c92e6697eaa50527e3`, OPEN / Draft, **66 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. The branch retains the existing Core, owner-scoped memory store, authenticated transport and Ollama embedding adapter.
+
+- The previous exact-head Android run [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed only in the live API 33 E2E. The failing test's cleanup invoked `composeRule.setContent { }` after its initial `setContent`, which Compose rejects with `Cannot call setContent twice per test!`.
+- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) keeps a single Compose content root and disposes `LilaMemorySettingsScreen` by toggling the existing `screenVisible` state in `finally`, followed by `waitForIdle()`. The test-owned memory cleanup remains in the outer E2E cleanup path.
+- The UI instrumentation regression `explicitBatchSurvivesScreenRecreationWithoutAnAutomaticSecondBatch` now exercises the same state-based unmount path. The live scenario continues to assert GET-only entry, one explicit POST, two real Ollama embeddings, durable COMPLETE checkpoint, screen recreation without a second POST and semantic retrieval.
+- The exact-head Android workflow [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend workflow [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS on `069da4e`; no PASS is claimed until terminal status.
+- The failure on `967a06a` is superseded; its Backend CI [#46792389817](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389817) passed 387 tests, 2 skipped and one existing warning. That result does not validate `069da4e`.
+- No live Android/Core memory-screen E2E success, physical-device verification, production backfill or user-Windows verification is claimed yet. PR #145 remains OPEN / Draft.
+
+## Isolated memory backfill API/control and provider budgets — 2026-12-01
+
+Draft PR #145 HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6` extends the existing schema-v10 Memory Engine. The change adds no second store, service or worker.
+
+- Both `GET` and `POST /v1/lila/memory/vector-backfill` require the existing validated Bearer JWT and derive the owner exclusively from the authenticated server principal.
+- Both routes use a separate owner-keyed API/control limiter: **30 requests/minute and 1,440/day**, Redis namespace `galaxy:lila:memory-backfill-api` in production and an injected/process-local limiter in development/tests.
+- Neither route consumes the ordinary `lila_turn_rate_limiter`. Exhausting model-turn quota therefore does not block backfill progress reads or explicit maintenance control.
+- `POST` additionally uses the existing provider-egress budget: **1 batch/minute and 32/day**, Redis namespace `galaxy:lila:memory-backfill`. Busy/completed responses consume the API/control budget but do not spend the embedding-batch budget.
+- GET remains provider-free. POST still executes at most one explicit batch of 1–16 records; no scheduler, background loop or implicit provider egress is introduced.
+- API-limit responses are sanitized and retain only the safe `Retry-After` header. Limiter infrastructure failures fail closed with a generic 503.
+- The response projection remains limited to state/count/timestamp fields. Principal IDs, HMAC keys, cursor keys, lease data, provider/model IDs, endpoint URLs, plaintext memory and vector values are not exposed.
+
+Regression coverage proves that a rejected chat-turn limiter does not block GET or POST, that the API/control limiter is independent from the provider batch budget, and that control-limit failures are redacted before reaching clients.
+
+**Prior exact-head evidence:** the immediately preceding code HEAD `bc462bc432ed82458116829755e33b3a98dc0382` completed Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) PASS and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) PASS (7/7 jobs). The exact-head Backend CI [#46739323109](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323109) and Android CI [#46739323111](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323111) subsequently passed on `a55b7643` (Android 7/7); these runs do not validate the newer Android-client HEAD `aad7485a`. PR #145 remains OPEN / Draft and is not merged.
+
+## Durable owner-scoped semantic vector backfill — 2026-12-01
+
+PR #145 current code HEAD: [54d36206b31770c559c0a6644e505eae3c62e23a](https://github.com/pitgpt/project-galaxy-android/commit/54d36206b31770c559c0a6644e505eae3c62e23a), OPEN / Draft, 52 ahead / 0 behind live base #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. PR metadata still carries stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare confirms the actual merge base is current #132 HEAD.
+
+- SQLite schema v10 adds `lila_memory_vector_backfills`. It stores only owner/profile HMAC keys, an HMAC memory-key cursor, a keyed lease digest, expiry, completion and scanned-count metadata. It stores no memory text, provider/model identifiers, raw cursor IDs, embeddings or lease tokens.
+- `SemanticMemorySearch.backfill_once` is an explicit bounded maintenance operation; it is not called by chat retrieval and no background scheduler or public route is added. The caller supplies the expected embedding dimension, which is checked against provider output.
+- Each claim scans at most 16 owner memories in stable HMAC-key order for one exact provider/model/dimension profile. A five-minute keyed lease prevents concurrent workers from claiming the same active batch. Provider failures leave the lease to expire rather than immediately repeating an ambiguous request.
+- Vectors are written through the existing AES-GCM/HMAC `SqliteLilaStore.save_memory_vectors` path. The durable cursor advances only after vector persistence and a lease-token compare-and-swap. A crash between those operations is recoverable: already-indexed records are skipped on the next claim.
+- Saving, correcting or deleting owner memory resets that owner's checkpoints and invalidates in-flight leases. A stale claim cannot advance after a memory mutation. Superseded memories are scanned but not embedded; the cursor still advances.
+- Regression coverage: process/store reopen and checkpoint resume; owner isolation and absence of plaintext/provider/model/lease data in SQLite; concurrent lease rejection and expiry recovery; stale-claim invalidation after memory correction; schema v9→v10 migration preserving encrypted memories and vectors.
+- Exact-head Backend CI [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) **PASS** (375 passed, 2 skipped, 1 existing Starlette/AnyIO warning; Compose secret-file and named-volume checks passed). Exact-head Android CI [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) is **IN PROGRESS**: backend, Android unit, Windows PowerShell self-tests and ComfyUI CPU lifecycle have passed; instrumentation and live Ollama/llama.cpp/ComfyUI Android E2E remain active.
+- The backfill tests use a deterministic fake embedding adapter. No real-provider historical backfill, automatic scheduling, production migration, physical Android verification or user-Windows verification is claimed.
+
+## Latest bounded keyset historical semantic retrieval slice — 2026-12-01
+
+PR #145 commit [13846aee](https://github.com/pitgpt/project-galaxy-android/commit/13846aee6f3bf8f9dfc1f73cf63ede68632f5d74) extends the existing encrypted Memory Engine; no second store, index or Core is introduced.
+
+- Adds immutable MemoryVectorCursor and IndexedMemoryCandidatePage contracts. Their representations do not expose decrypted memories, vectors or cursor keys.
+- SqliteLilaStore.load_indexed_memory_candidates now performs keyset pagination using (updated_at_ms DESC, memory_key ASC). The query fetches limit+1 rows to determine whether another page exists and returns a cursor derived from the last scanned row, including when stale/superseded rows were filtered out.
+- The cursor carries an HMAC-derived memory resource key and a scope key derived from the exact owner/provider/model/dimension profile. The store rejects a cursor from another owner or embedding profile before querying.
+- SemanticMemorySearch follows at most **three pages of up to 128 records** (maximum 384 historical candidates per query), checks page size, cursor progress and duplicate memory IDs, and merges results with the existing recent 31-record window. Cached historical vectors do not trigger new provider embedding calls.
+- Each returned candidate still passes the existing owner-bound memory key, source-content HMAC, AES-GCM associated-data, encrypted payload schema and dimension checks. Superseded/future-valid records remain excluded; stale source digests are skipped.
+- Regression coverage includes second-page semantic retrieval, non-advancing cursor rejection, SQLite pagination across multiple pages without duplicates, and cross-owner/cross-profile cursor rejection.
+- Exact-head Backend CI [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) passed **371 tests, 2 skipped, 1 existing warning**. Exact-head Android CI [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) is still **IN PROGRESS**; Windows self-tests, backend, unit tests and ComfyUI CPU lifecycle passed, while instrumentation and full live Android/Core E2E remain active.
+
+**Boundaries:** this is a bounded 384-candidate scan, not an exhaustive history scan or a durable continuation across separate queries. It does not backfill old unindexed records, change embedding profiles, or consolidate memories. FTS5 with plaintext terms remains intentionally absent. PR #145 remains OPEN / Draft and is not integrated into main.
+
+## Previous associative memory retrieval slice — 2026-12-01 14:43 MSK
+
+PR #145 commit [`d47197f`](https://github.com/pitgpt/project-galaxy-android/commit/d47197fc896db5bcd32ea95c9ce2cd89bab0df00) adds bounded one-hop associative retrieval to the existing owner-scoped Core context:
+
+- Introduces a typed `MemoryAssociation` envelope carrying the source record, relation and validated target record.
+- After lexical/metadata retrieval, `ContextAssembler` resolves at most 8 linked records by default (configurable ceiling 16) through `get_memory(principal_id, memory_id)`; the owner is always the authenticated server principal.
+- Missing/other-owner records are skipped. Already-direct results and duplicate targets are not repeated. The traversal is one hop only; linked records are never recursively expanded.
+- `supersedes` edges and records already marked `superseded` are excluded from active context. `contradicts` remains an explicit typed relation rather than silently merging conflicting facts.
+- Future-valid linked records are withheld from current context. Expired records retain their validity metadata and can still be represented as historical context.
+- OpenAI-compatible and native Ollama adapters serialize the same untrusted memory envelope. Internal memory IDs are not sent to the model; associations use the direct-memory source index and relation label.
+- Regression tests cover authenticated-owner propagation, missing and already-direct targets, superseded corrections, contradictory links, one-hop bounds, future validity, and both provider prompt shapes.
+
+The existing encrypted owner-bound HMAC lexical index and metadata ranking are unchanged. The first bounded query-time semantic retrieval is now implemented in the later slice above; a persistent encrypted vector index and consolidation remain open.
+
+**Exact-head status at this Knowledge Base snapshot:** PR #145 HEAD `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`, OPEN / Draft, 44 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** on this exact HEAD. Do not mark the slice exact-head CI-passed until both are terminal.
+
+PR #145 remains OPEN / Draft; not merged into main. Physical Android and user-Windows verification are not claimed.
+
+## Previous metadata retrieval slice — 2026-12-01 10:47 MSK
+
+PR #145 commit [`ff9d298`](https://github.com/pitgpt/project-galaxy-android/commit/ff9d29830eaadd137f02ab67e65aca9559fc1416) adds deterministic metadata-aware retrieval on top of the existing encrypted owner-scoped store:
+
+- The primary lexical index remains an owner-bound HMAC token table. Query candidates are rechecked against authenticated plaintext after decryption; raw query terms and memory content are not written to the index.
+- Ranking combines lexical relevance (0.85) with a bounded metadata score (0.15): status, confidence and importance. Lexical relevance therefore remains dominant; metadata only reranks relevant candidates.
+- A record whose `valid_from_epoch_millis` is in the future is excluded from current context. An expired record remains searchable as history, but receives a 0.60 validity multiplier.
+- Empty-query retrieval stays bounded to the newest result window; metadata reranks only that bounded set. The existing candidate/decryption caps and owner scoping remain intact.
+- Three regression tests cover status/confidence/importance ordering, lexical relevance dominance, and future/expired validity.
+- Exact-head Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) passed (**333 passed, 2 skipped**). Exact-head Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) is still **PENDING** at this snapshot.
+
+**FTS5 decision:** FTS5 is not currently used. The existing HMAC index already provides bounded lexical retrieval without plaintext term storage. A plaintext FTS5 index would weaken the current encrypted-at-rest boundary; any future FTS5 evaluation must index opaque HMAC tokens and pass a separate privacy/performance review.
+
+PR #145 remains OPEN / Draft and is not integrated into main.
+
+## Latest exact-head reliability update — 2026-12-01 08:03 MSK
+
+PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` separates model-turn quota from status-reconciliation quota:
+
+- Production creates a Redis-backed per-user status limiter under the independent namespace `galaxy:lila:turn-status`.
+- Development/tests use a distinct injected or in-memory status limiter.
+- The status endpoint remains authenticated, owner-scoped and rate-limited, using the existing configured per-user minute/day limits.
+- Regression test `test_turn_status_reconciliation_uses_separate_quota_after_turn_limit` commits one turn, observes HTTP 429 on replay, retrieves the completed response through GET status and asserts the model adapter was called exactly once.
+- Android handles a post-send 429 by reconciling the same idempotency key; it never creates a second model call for a completed result and preserves pending/unknown ambiguity.
+- Exact-head Backend CI [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) passed 1/1; exact-head Android CI [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) passed 7/7. PR remains OPEN / Draft, not merged into main.
+
+
+## Назначение
+
+Lila Core — provider-neutral identity, context and coordination layer shared by Galaxy Android, future Lila Desktop and other clients. It is not a particular LLM, UI application or separate persona. The same Core identity must survive model/provider and client changes.
+
+The target architecture is described in docs/architecture/LILA_CORE_ARCHITECTURE.md. The implementation is currently being developed through open Draft PRs and must not be described as merged into main.
+
+## Responsibility boundary
+
+Lila Core is intended to own:
+- canonical identity and identity revision;
+- authenticated principal and tenant boundaries;
+- conversation turn contracts;
+- bounded context assembly;
+- owner-scoped history and memory;
+- provider-neutral ModelAdapter interfaces;
+- model/provider routing and explicit fallback rules;
+- durable task orchestration only after the separate Agentic Runtime implementation;
+- security policy, action audit, verification and reflection proposal boundaries.
+
+Clients render the results and expose user controls. Providers execute requests but do not own Lila identity, memory or policy.
+
+## Current development slices
+
+- PR #116 — foundational Lila Core contracts, ModelAdapter boundary and fake adapter.
+- PR #118 — bounded context and memory reader contracts.
+- PR #119–#121 — turn orchestration/service and authenticated turn API slices.
+- PR #125 — durable owner-scoped history and memory.
+- PR #126 — compose encrypted history with OpenAI-compatible model adapter.
+- PR #127 — parallel authenticated Galaxy Android chat integration; retained OPEN/Draft, not canonical for the active product chain.
+- PR #128–#129 — provider discovery, registry, egress validation and routing.
+- PR #130 — canonical Android chat/provider configuration, selection UI and encrypted client-side integration for the active product chain.
+- PR #145 — canonical versioned identity snapshot and common prompt envelope.
+
+See each PR for actual branch/base, changed files, current head and exact-head CI. The PR numbers describe development slices, not main integration.
+
+## Android chat branch selection — 2026-12-01
+
+PR #127 and PR #130 are parallel, not ancestor/descendant. Live compare #127→#130 is diverged (116 ahead / 2 behind). The shared Android CI workflow and nine Kotlin source/test paths were compared at both branch heads. The #130 versions retain the inspected #127 chat/history API and test surface while adding provider configuration, encrypted client storage, pending-turn commit/status reconciliation and ambiguous-outcome coverage. #130 is therefore the canonical Android path for #129→#130→#132→#145. #127 remains OPEN/Draft and untouched. The two #127-only commits were reviewed: one changes only the Android CI branch filter; the other is a merge commit whose two docs are byte-identical on #130. The net branch-only delta contains no unique Kotlin/backend product code. See issue #144 comments [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835) and [#7297149159](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297149159).
+
+## Context and memory
+
+The Core context model separates:
+- current conversation messages;
+- retrieved relevant memories;
+- canonical global Lila identity.
+
+Owner-specific preferences, goals, memories and history must be scoped by principal derived from validated JWT. They are not global identity fields and must not leak between owners.
+
+Context assembly is bounded: the code in the identity development branch limits history and memory counts and validates the context model. The canonical identity is loaded and digest-validated before owner history/memory is assembled. The provider connection test path now follows the same fail-closed rule and resolves identity before owner-scoped provider configuration or egress. Do not remove the required identity field to weaken the contract.
+
+## Identity
+
+Canonical identity is owned only by Lila Core:
+- stable agent ID: lila.primary;
+- schema version 1;
+- display name/persona, communication principles and safety boundaries;
+- optional opaque visual/voice reference IDs;
+- SHA-256 digest of the normalized provider-neutral snapshot.
+
+The snapshot is global. Owner-specific memories, project context, user goals and preferences stay in per-owner storage derived from validated JWT. Identity is digest-validated before owner history/memory is read; failure is explicit and fail-closed.
+
+Draft PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
+
+The Core durable history stores identity revision in SQLite schema 7→8. Android persists each assistant message's revision in encrypted Room history (schema 6→7); additive migration preserves older rows as NULL. Legacy remote rows retain locally stored revisions instead of erasing them.
+
+Exact-head Backend CI run #46326872686 passed. Android CI run #46326872679 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
+
+The Android repository is exposed through GalaxyApplication. GalaxyHome now offers a read-only identity-profile screen backed by that repository; failed reads are visible/retryable and never substitute a local profile. Two Compose tests cover rendering and fail-closed error/redaction/retry. Physical-device verification is not claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
+
+## Model/provider routing
+
+Model Router selects execution provider/model using task requirements, capabilities, privacy, latency, cost and availability. It does not change Lila identity and does not grant tool permissions.
+
+Provider adapters should normalize requests and results. Current development includes:
+- OpenAI-compatible HTTP endpoint adapter;
+- native Ollama adapter;
+- provider registry/configuration;
+- local egress controls and allow-lists;
+- model discovery/probe;
+- per-conversation provider/model selection.
+
+Provider fallback must be explicit, bounded and based on a safe failure category. Ambiguous failures after request transmission must not be retried blindly.
+
+## What is not yet a general Agentic Runtime
+
+Normal chat turns, avatar events and ComfyUI image-generation jobs do not create a general-purpose agent executor. The general task lifecycle, Tool Registry, Policy Gate, plan-bound approvals, bounded Execution Engine and Verification Engine are still planned architecture work under PR #143 / issue #144.
+
+## Sources
+
+- docs/architecture/LILA_CORE_ARCHITECTURE.md in main.
+- Draft PR #116 and PR #118–#130 for Core slices.
+- Draft PR #145 for identity snapshot implementation and its exact-head CI evidence.
+- Draft PR #143 for future Agentic Runtime ownership boundaries.
+
+
+## Live branch state — 2026-11-29 17:58 MSK
+
+- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 PASS (3/3).
+- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Backend CI #46270245081 PASS.
+- Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 deprecation warning). The merge tree includes the current #118 documentation ancestry and preserves #119's five non-overlapping adapter/service/test paths.
+- Authenticated API PR #121 is 6 ahead / 6 behind the new #119 base. Reconcile this immediate child before editing its implementation or propagating the stack further.
+- All these changes remain in OPEN / Draft branches. No main integration, physical-device verification or user-Windows verification is claimed.
+
+## Live branch state — 2026-11-29 19:03 MSK
+
+- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 PASS (3/3).
+- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Backend CI #46270245081 PASS.
+- Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 warning).
+- Authenticated API PR #121: HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`, 7 ahead / 0 behind #119; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning). The branch includes the current #119 tree and preserves all five #121-owned backend paths.
+- Durable history/memory PR #125: HEAD `465955cac881e83f7466bff4131b03c70976ef98`, 5 ahead / 7 behind new #121. Its API test fixture overlaps #121's test path and must be merged additively before synchronization.
+- PR #121 is only the authenticated API boundary and per-user limiter. The production app composition root still does not inject a real persistent/model-powered Core service; the endpoint returns 503 when the service is absent. #125/#126 must close persistence and real-provider composition before P0-B can be accepted.
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed exact-head Android CI #46275870423 (3/3) after a targeted unit-job retry. This appended Knowledge Base update is a new HEAD and is not yet CI-tested.
+- These remain Draft-branch implementation/test states only. Nothing is integrated into main or verified on a physical Android/Windows target.
+
+
+## Live branch state — 2026-11-29 20:07 MSK
+
+- Authenticated API PR #121: HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`, 7 ahead / 0 behind #119; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning).
+- Durable history/memory PR #125: synchronized HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525`, 6 ahead / 0 behind #121. Two-parent merge preserves #121 as first parent and old #125 as second; API tests were merged additively. Exact-head Backend CI #46287711285 PASS (79 passed, 1 warning).
+- #125's service now requires `ConversationHistoryWriter`; the store encrypts message/memory content with AES-GCM, uses owner/resource HMAC keys, WAL/FULL commits and atomic paired turn writes. Wrong key, ciphertext tampering, cross-owner access, concurrent appends and migration/index bounds have regression tests.
+- Immediate child PR #126 remains at `fbb99039733d81299fa91bdce0737dccbb8e3f13` and is 38 ahead / 8 behind the new #125 HEAD. It is the next dependency; its model-composition changes must be preserved during forward synchronization.
+- #121's API service remains optional injection by design. A production Core composition root is not proven by #121 or #125 alone; do not mark the authenticated endpoint ready solely from these slices.
+- These are OPEN / Draft branch and exact-head CI states. No main integration, production deployment, physical-device or user-Windows verification is claimed.
+
+
+## Live P0-B composition update — 2026-11-29
+
+### OpenAI-compatible composition (Draft PR #126)
+
+- Previous HEAD `fbb99039733d81299fa91bdce0737dccbb8e3f13` was forward-synchronized with current durable-history PR #125 HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525` using merge commit `f5e9e2a5981308d708ca1b94d0da45a5a4c29109` (base first parent, prior #126 HEAD second parent).
+- Current #126 branch compare is 39 ahead / 0 behind its live #125 base. Only the two parent-side architecture/research documentation files were absent from the old #126 tree; the backend composition and test paths were preserved.
+- Exact-head Backend CI [#46293330272](https://github.com/pitgpt/project-galaxy-android/actions/runs/46293330272) passed: **129 passed, 1 existing Starlette/AnyIO warning**. It validates Compose configuration, backend image build, named-volume persistence across container recreation and the full backend regression suite.
+- The adapter uses HTTPX and the OpenAI Chat Completions-compatible request/response shape. FastAPI lifespan composes the Core context assembler, encrypted SQLite store and configured provider. The Docker backend runs as non-root with a private named local volume. Credentials are runtime-injected and masked in CI; no provider/storage key is committed.
+- SQLite idempotency stores an encrypted replayable response and prevents duplicate provider execution. A pending reservation after an ambiguous provider outcome or process crash is intentionally not auto-replayed; stale-reservation reconciliation remains open.
+- No live cloud/local model request, Android chat E2E, physical device, production deployment or horizontal multi-instance SQLite acceptance is claimed for this HEAD.
+
+### Identity and client reconciliation still required
+
+- The generic default prompt in #126 is not the canonical identity contract. PR #145 carries the server-owned `lila.primary` snapshot, digest validation, provider-neutral identity envelope, provenance and Android projection on a separate downstream stack. Its earlier E2E results must be rerun after the relevant ancestry is synchronized.
+- Android authenticated chat consumer is in PR #127. Current #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f` is 28 ahead / 0 behind live #126 HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`; exact-head push and PR Android CI runs #46298135533 and #46298140866 both passed 3/3 jobs.
+- Provider discovery PR #128 is now HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4 ahead / 0 behind live #126, with exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); tests are protocol mocks only. PR #129 is now synchronized at HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`, 58 ahead / 0 behind current #128; exact-head Backend CI #46309976608 passed (226 passed, 1 warning). PR #130 is the next blocker at 79 ahead / 11 behind the new #129 head. #130–#132–#145 remain aligned with immediate parents but inherit the old #128 ancestry.
+
+Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integrated into main and not target-environment verified.
+
+
+## Live branch state — 2026-11-29 23:00 MSK
+
+- #126 current HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`, exact Backend CI #46293330272 PASS (129 passed, 1 warning).
+- #127 current HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f`, 28/0 over #126; exact push and PR Android CI #46298135533 / #46298140866 PASS, 3/3 each.
+- #128 current HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4/0 over #126; exact Backend CI #46303867073 PASS (145 passed, 1 warning). The route is a bounded non-generative `/models` probe and its LM Studio/Ollama/llama.cpp contracts use MockTransport.
+- #129 is 57/10 diverged from updated #128; do not treat its old run as validation against the new parent. Inspect its overlapping registry/egress paths before forward synchronization.
+- #130 → #132 → #145 remain 79/0, 163/0 and 23/0 over their immediate parents respectively, with prior exact-head CI PASS. Their full identity/provider/image E2E must be rerun after the refreshed root is propagated.
+- All implementation remains in OPEN / Draft branches; nothing is integrated into main. No physical-device or user-Windows verification is claimed.
+
+
+## Live P0-C provider registry synchronization — 2026-11-30 00:04 MSK
+
+- PR #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` is a normal two-parent merge: current #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63` first, previous #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` second. Live compare: **58 ahead / 0 behind** #128. The parent delta was limited to two non-overlapping architecture/research documents; provider registry implementation and tests were retained.
+- Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) passed **226 tests**, one existing Starlette/AnyIO deprecation warning, Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke.
+- The owner-managed catalog stores provider endpoint/model/credential payloads under AES-GCM with owner/resource-bound HMAC indexes. Per-conversation selection is encrypted and owner-scoped. The resolver requires an explicit selection when an owner has managed providers; deleted/disabled selections fail closed and are never silently replaced.
+- Outbound provider traffic uses a custom DNS-pinned transport: cloud DNS answers must all be globally routable; local providers are limited to loopback or the explicit `host.docker.internal` gateway and operator-allowed ports; proxy environment and redirects are disabled. The connection-test route is non-generative; the separate chat-test route is explicit, rate-limited and distinguishes safe pre-send connect failures from ambiguous post-send outcomes.
+- Regression coverage includes owner isolation, restart persistence, ciphertext tampering, endpoint validation, mixed public/private DNS rejection, redirect/port controls, provider selection, idempotent replay, no-silent-fallback behavior and local loopback socket execution. This is Draft CI evidence, not live LM Studio/cloud endpoint acceptance.
+- PR #130 is now **79 ahead / 11 behind** #129 (merge base old #129 HEAD); synchronize it next while preserving SQLCipher/Keystore/encrypted-media tests. #132 (163/0 over #130) and #145 (23/0 over #132) remain aligned only with their immediate parents and require sequential propagation plus new exact-head CI.
+
+Status: PR #129 Implemented + exact-head Backend CI-tested in OPEN / Draft; not integrated into main and not target-runtime verified.
+
+
+## Live exact-head validation — 2026-11-30 04:03 MSK
+
+- PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, branch `feature/lila-core-identity-snapshot`, is 24 ahead / 0 behind current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. The merge base equals the current #132 head.
+- Exact-head Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686): PASS.
+- Exact-head Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679): PASS, 7/7 jobs — backend tests, Android unit tests, instrumentation, Windows PowerShell 5.1/7 self-tests, authenticated ComfyUI CPU lifecycle, live Ollama + llama.cpp + ComfyUI Android/Core E2E, and Debug APK build.
+- The Android workflow ran from 00:06:05Z to 00:28:36Z (22m31s), below the 30-minute delay threshold. No job remains queued or in progress.
+- Live API 33 E2E is CI/emulator evidence only. It is not physical Android, user-Windows LM Studio, live cloud-provider, SDXL GPU or Desktop executable verification.
+- Ambiguous provider outcomes remain at-most-once: the status API exposes `outcome_unknown`, the reservation is not automatically released, and Android surfaces the warning instead of retrying a potentially billable generation.
+- PR #145 remains OPEN / Draft, not merged. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+## Isolated memory backfill API/control and provider budgets — 2026-12-01
+
+Draft PR #145 HEAD `a55b7643a170f562751f87d1e3be7cc5a971b0c6` extends the existing schema-v10 Memory Engine. The change adds no second store, service or worker.
+
+- Both `GET` and `POST /v1/lila/memory/vector-backfill` require the existing validated Bearer JWT and derive the owner exclusively from the authenticated server principal.
+- Both routes use a separate owner-keyed API/control limiter: **30 requests/minute and 1,440/day**, Redis namespace `galaxy:lila:memory-backfill-api` in production and an injected/process-local limiter in development/tests.
+- Neither route consumes the ordinary `lila_turn_rate_limiter`. Exhausting model-turn quota therefore does not block backfill progress reads or explicit maintenance control.
+- `POST` additionally uses the existing provider-egress budget: **1 batch/minute and 32/day**, Redis namespace `galaxy:lila:memory-backfill`. Busy/completed responses consume the API/control budget but do not spend the embedding-batch budget.
+- GET remains provider-free. POST still executes at most one explicit batch of 1–16 records; no scheduler, background loop or implicit provider egress is introduced.
+- API-limit responses are sanitized and retain only the safe `Retry-After` header. Limiter infrastructure failures fail closed with a generic 503.
+- The response projection remains limited to state/count/timestamp fields. Principal IDs, HMAC keys, cursor keys, lease data, provider/model IDs, endpoint URLs, plaintext memory and vector values are not exposed.
+
+Regression coverage proves that a rejected chat-turn limiter does not block GET or POST, that the API/control limiter is independent from the provider batch budget, and that control-limit failures are redacted before reaching clients.
+
+**Prior exact-head evidence:** the immediately preceding code HEAD `bc462bc432ed82458116829755e33b3a98dc0382` completed Backend CI [#46731830171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830171) PASS and Android CI [#46731830190](https://github.com/pitgpt/project-galaxy-android/actions/runs/46731830190) PASS (7/7 jobs). The exact-head Backend CI [#46739323109](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323109) and Android CI [#46739323111](https://github.com/pitgpt/project-galaxy-android/actions/runs/46739323111) subsequently passed on `a55b7643` (Android 7/7); these runs do not validate the newer Android-client HEAD `aad7485a`. PR #145 remains OPEN / Draft and is not merged.
+
+## Durable owner-scoped semantic vector backfill — 2026-12-01
+
+PR #145 current code HEAD: [54d36206b31770c559c0a6644e505eae3c62e23a](https://github.com/pitgpt/project-galaxy-android/commit/54d36206b31770c559c0a6644e505eae3c62e23a), OPEN / Draft, 52 ahead / 0 behind live base #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. PR metadata still carries stale base SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc`; live compare confirms the actual merge base is current #132 HEAD.
+
+- SQLite schema v10 adds `lila_memory_vector_backfills`. It stores only owner/profile HMAC keys, an HMAC memory-key cursor, a keyed lease digest, expiry, completion and scanned-count metadata. It stores no memory text, provider/model identifiers, raw cursor IDs, embeddings or lease tokens.
+- `SemanticMemorySearch.backfill_once` is an explicit bounded maintenance operation; it is not called by chat retrieval and no background scheduler or public route is added. The caller supplies the expected embedding dimension, which is checked against provider output.
+- Each claim scans at most 16 owner memories in stable HMAC-key order for one exact provider/model/dimension profile. A five-minute keyed lease prevents concurrent workers from claiming the same active batch. Provider failures leave the lease to expire rather than immediately repeating an ambiguous request.
+- Vectors are written through the existing AES-GCM/HMAC `SqliteLilaStore.save_memory_vectors` path. The durable cursor advances only after vector persistence and a lease-token compare-and-swap. A crash between those operations is recoverable: already-indexed records are skipped on the next claim.
+- Saving, correcting or deleting owner memory resets that owner's checkpoints and invalidates in-flight leases. A stale claim cannot advance after a memory mutation. Superseded memories are scanned but not embedded; the cursor still advances.
+- Regression coverage: process/store reopen and checkpoint resume; owner isolation and absence of plaintext/provider/model/lease data in SQLite; concurrent lease rejection and expiry recovery; stale-claim invalidation after memory correction; schema v9→v10 migration preserving encrypted memories and vectors.
+- Exact-head Backend CI [#46718605659](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718605659) **PASS** (375 passed, 2 skipped, 1 existing Starlette/AnyIO warning; Compose secret-file and named-volume checks passed). Exact-head Android CI [#46718606156](https://github.com/pitgpt/project-galaxy-android/actions/runs/46718606156) is **IN PROGRESS**: backend, Android unit, Windows PowerShell self-tests and ComfyUI CPU lifecycle have passed; instrumentation and live Ollama/llama.cpp/ComfyUI Android E2E remain active.
+- The backfill tests use a deterministic fake embedding adapter. No real-provider historical backfill, automatic scheduling, production migration, physical Android verification or user-Windows verification is claimed.
+
+## Latest bounded keyset historical semantic retrieval slice — 2026-12-01
+
+PR #145 commit [13846aee](https://github.com/pitgpt/project-galaxy-android/commit/13846aee6f3bf8f9dfc1f73cf63ede68632f5d74) extends the existing encrypted Memory Engine; no second store, index or Core is introduced.
+
+- Adds immutable MemoryVectorCursor and IndexedMemoryCandidatePage contracts. Their representations do not expose decrypted memories, vectors or cursor keys.
+- SqliteLilaStore.load_indexed_memory_candidates now performs keyset pagination using (updated_at_ms DESC, memory_key ASC). The query fetches limit+1 rows to determine whether another page exists and returns a cursor derived from the last scanned row, including when stale/superseded rows were filtered out.
+- The cursor carries an HMAC-derived memory resource key and a scope key derived from the exact owner/provider/model/dimension profile. The store rejects a cursor from another owner or embedding profile before querying.
+- SemanticMemorySearch follows at most **three pages of up to 128 records** (maximum 384 historical candidates per query), checks page size, cursor progress and duplicate memory IDs, and merges results with the existing recent 31-record window. Cached historical vectors do not trigger new provider embedding calls.
+- Each returned candidate still passes the existing owner-bound memory key, source-content HMAC, AES-GCM associated-data, encrypted payload schema and dimension checks. Superseded/future-valid records remain excluded; stale source digests are skipped.
+- Regression coverage includes second-page semantic retrieval, non-advancing cursor rejection, SQLite pagination across multiple pages without duplicates, and cross-owner/cross-profile cursor rejection.
+- Exact-head Backend CI [#46710079174](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079174) passed **371 tests, 2 skipped, 1 existing warning**. Exact-head Android CI [#46710079171](https://github.com/pitgpt/project-galaxy-android/actions/runs/46710079171) is still **IN PROGRESS**; Windows self-tests, backend, unit tests and ComfyUI CPU lifecycle passed, while instrumentation and full live Android/Core E2E remain active.
+
+**Boundaries:** this is a bounded 384-candidate scan, not an exhaustive history scan or a durable continuation across separate queries. It does not backfill old unindexed records, change embedding profiles, or consolidate memories. FTS5 with plaintext terms remains intentionally absent. PR #145 remains OPEN / Draft and is not integrated into main.
+
+## Previous associative memory retrieval slice — 2026-12-01 14:43 MSK
+
+PR #145 commit [`d47197f`](https://github.com/pitgpt/project-galaxy-android/commit/d47197fc896db5bcd32ea95c9ce2cd89bab0df00) adds bounded one-hop associative retrieval to the existing owner-scoped Core context:
+
+- Introduces a typed `MemoryAssociation` envelope carrying the source record, relation and validated target record.
+- After lexical/metadata retrieval, `ContextAssembler` resolves at most 8 linked records by default (configurable ceiling 16) through `get_memory(principal_id, memory_id)`; the owner is always the authenticated server principal.
+- Missing/other-owner records are skipped. Already-direct results and duplicate targets are not repeated. The traversal is one hop only; linked records are never recursively expanded.
+- `supersedes` edges and records already marked `superseded` are excluded from active context. `contradicts` remains an explicit typed relation rather than silently merging conflicting facts.
+- Future-valid linked records are withheld from current context. Expired records retain their validity metadata and can still be represented as historical context.
+- OpenAI-compatible and native Ollama adapters serialize the same untrusted memory envelope. Internal memory IDs are not sent to the model; associations use the direct-memory source index and relation label.
+- Regression tests cover authenticated-owner propagation, missing and already-direct targets, superseded corrections, contradictory links, one-hop bounds, future validity, and both provider prompt shapes.
+
+The existing encrypted owner-bound HMAC lexical index and metadata ranking are unchanged. The first bounded query-time semantic retrieval is now implemented in the later slice above; a persistent encrypted vector index and consolidation remain open.
+
+**Exact-head status at this Knowledge Base snapshot:** PR #145 HEAD `d47197fc896db5bcd32ea95c9ce2cd89bab0df00`, OPEN / Draft, 44 ahead / 0 behind live #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Backend CI [#46639157032](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157032) and Android CI [#46639157240](https://github.com/pitgpt/project-galaxy-android/actions/runs/46639157240) are **IN PROGRESS** on this exact HEAD. Do not mark the slice exact-head CI-passed until both are terminal.
+
+PR #145 remains OPEN / Draft; not merged into main. Physical Android and user-Windows verification are not claimed.
+
+## Previous metadata retrieval slice — 2026-12-01 10:47 MSK
+
+PR #145 commit [`ff9d298`](https://github.com/pitgpt/project-galaxy-android/commit/ff9d29830eaadd137f02ab67e65aca9559fc1416) adds deterministic metadata-aware retrieval on top of the existing encrypted owner-scoped store:
+
+- The primary lexical index remains an owner-bound HMAC token table. Query candidates are rechecked against authenticated plaintext after decryption; raw query terms and memory content are not written to the index.
+- Ranking combines lexical relevance (0.85) with a bounded metadata score (0.15): status, confidence and importance. Lexical relevance therefore remains dominant; metadata only reranks relevant candidates.
+- A record whose `valid_from_epoch_millis` is in the future is excluded from current context. An expired record remains searchable as history, but receives a 0.60 validity multiplier.
+- Empty-query retrieval stays bounded to the newest result window; metadata reranks only that bounded set. The existing candidate/decryption caps and owner scoping remain intact.
+- Three regression tests cover status/confidence/importance ordering, lexical relevance dominance, and future/expired validity.
+- Exact-head Backend CI [#46601182651](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182651) passed (**333 passed, 2 skipped**). Exact-head Android CI [#46601182649](https://github.com/pitgpt/project-galaxy-android/actions/runs/46601182649) is still **PENDING** at this snapshot.
+
+**FTS5 decision:** FTS5 is not currently used. The existing HMAC index already provides bounded lexical retrieval without plaintext term storage. A plaintext FTS5 index would weaken the current encrypted-at-rest boundary; any future FTS5 evaluation must index opaque HMAC tokens and pass a separate privacy/performance review.
+
+PR #145 remains OPEN / Draft and is not integrated into main.
+
+## Latest exact-head reliability update — 2026-12-01 08:03 MSK
+
+PR #145 HEAD `74c939c72a5f4aa731c066724058dd83bef50917` separates model-turn quota from status-reconciliation quota:
+
+- Production creates a Redis-backed per-user status limiter under the independent namespace `galaxy:lila:turn-status`.
+- Development/tests use a distinct injected or in-memory status limiter.
+- The status endpoint remains authenticated, owner-scoped and rate-limited, using the existing configured per-user minute/day limits.
+- Regression test `test_turn_status_reconciliation_uses_separate_quota_after_turn_limit` commits one turn, observes HTTP 429 on replay, retrieves the completed response through GET status and asserts the model adapter was called exactly once.
+- Android handles a post-send 429 by reconciling the same idempotency key; it never creates a second model call for a completed result and preserves pending/unknown ambiguity.
+- Exact-head Backend CI [#46573431893](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431893) passed 1/1; exact-head Android CI [#46573431636](https://github.com/pitgpt/project-galaxy-android/actions/runs/46573431636) passed 7/7. PR remains OPEN / Draft, not merged into main.
+
+
+## Назначение
+
+Lila Core — provider-neutral identity, context and coordination layer shared by Galaxy Android, future Lila Desktop and other clients. It is not a particular LLM, UI application or separate persona. The same Core identity must survive model/provider and client changes.
+
+The target architecture is described in docs/architecture/LILA_CORE_ARCHITECTURE.md. The implementation is currently being developed through open Draft PRs and must not be described as merged into main.
+
+## Responsibility boundary
+
+Lila Core is intended to own:
+- canonical identity and identity revision;
+- authenticated principal and tenant boundaries;
+- conversation turn contracts;
+- bounded context assembly;
+- owner-scoped history and memory;
+- provider-neutral ModelAdapter interfaces;
+- model/provider routing and explicit fallback rules;
+- durable task orchestration only after the separate Agentic Runtime implementation;
+- security policy, action audit, verification and reflection proposal boundaries.
+
+Clients render the results and expose user controls. Providers execute requests but do not own Lila identity, memory or policy.
+
+## Current development slices
+
+- PR #116 — foundational Lila Core contracts, ModelAdapter boundary and fake adapter.
+- PR #118 — bounded context and memory reader contracts.
+- PR #119–#121 — turn orchestration/service and authenticated turn API slices.
+- PR #125 — durable owner-scoped history and memory.
+- PR #126 — compose encrypted history with OpenAI-compatible model adapter.
+- PR #127 — parallel authenticated Galaxy Android chat integration; retained OPEN/Draft, not canonical for the active product chain.
+- PR #128–#129 — provider discovery, registry, egress validation and routing.
+- PR #130 — canonical Android chat/provider configuration, selection UI and encrypted client-side integration for the active product chain.
+- PR #145 — canonical versioned identity snapshot and common prompt envelope.
+
+See each PR for actual branch/base, changed files, current head and exact-head CI. The PR numbers describe development slices, not main integration.
+
+## Android chat branch selection — 2026-12-01
+
+PR #127 and PR #130 are parallel, not ancestor/descendant. Live compare #127→#130 is diverged (116 ahead / 2 behind). The shared Android CI workflow and nine Kotlin source/test paths were compared at both branch heads. The #130 versions retain the inspected #127 chat/history API and test surface while adding provider configuration, encrypted client storage, pending-turn commit/status reconciliation and ambiguous-outcome coverage. #130 is therefore the canonical Android path for #129→#130→#132→#145. #127 remains OPEN/Draft and untouched. The two #127-only commits were reviewed: one changes only the Android CI branch filter; the other is a merge commit whose two docs are byte-identical on #130. The net branch-only delta contains no unique Kotlin/backend product code. See issue #144 comments [#7297075835](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297075835) and [#7297149159](https://github.com/pitgpt/project-galaxy-android/issues/144#issuecomment-7297149159).
+
+## Context and memory
+
+The Core context model separates:
+- current conversation messages;
+- retrieved relevant memories;
+- canonical global Lila identity.
+
+Owner-specific preferences, goals, memories and history must be scoped by principal derived from validated JWT. They are not global identity fields and must not leak between owners.
+
+Context assembly is bounded: the code in the identity development branch limits history and memory counts and validates the context model. The canonical identity is loaded and digest-validated before owner history/memory is assembled. The provider connection test path now follows the same fail-closed rule and resolves identity before owner-scoped provider configuration or egress. Do not remove the required identity field to weaken the contract.
+
+## Identity
+
+Canonical identity is owned only by Lila Core:
+- stable agent ID: lila.primary;
+- schema version 1;
+- display name/persona, communication principles and safety boundaries;
+- optional opaque visual/voice reference IDs;
+- SHA-256 digest of the normalized provider-neutral snapshot.
+
+The snapshot is global. Owner-specific memories, project context, user goals and preferences stay in per-owner storage derived from validated JWT. Identity is digest-validated before owner history/memory is read; failure is explicit and fail-closed.
+
+Draft PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb` implements the server snapshot, authenticated GET /v1/lila/identity, shared Core-authored prompt envelope, fail-closed provider connection path, server-owned canonical/legacy provenance, Android HttpLilaIdentityRepository, and agent_id / identity_revision validation on normal and completed idempotent turn responses.
+
+The Core durable history stores identity revision in SQLite schema 7→8. Android persists each assistant message's revision in encrypted Room history (schema 6→7); additive migration preserves older rows as NULL. Legacy remote rows retain locally stored revisions instead of erasing them.
+
+Exact-head Backend CI run #46326872686 passed. Android CI run #46326872679 passed 7/7 jobs, including Android instrumentation and live API 33 Android/Core E2E. The live E2E verified the same revision across Ollama, llama.cpp and explicit fallback, remote history, Room persistence, independent encrypted database reopen and same-conversation ComfyUI CPU image history.
+
+The Android repository is exposed through GalaxyApplication. GalaxyHome now offers a read-only identity-profile screen backed by that repository; failed reads are visible/retryable and never substitute a local profile. Two Compose tests cover rendering and fail-closed error/redaction/retry. Physical-device verification is not claimed. This is Implemented + exact-head CI-tested in Draft PR #145, not merged into main.
+
+## Model/provider routing
+
+Model Router selects execution provider/model using task requirements, capabilities, privacy, latency, cost and availability. It does not change Lila identity and does not grant tool permissions.
+
+Provider adapters should normalize requests and results. Current development includes:
+- OpenAI-compatible HTTP endpoint adapter;
+- native Ollama adapter;
+- provider registry/configuration;
+- local egress controls and allow-lists;
+- model discovery/probe;
+- per-conversation provider/model selection.
+
+Provider fallback must be explicit, bounded and based on a safe failure category. Ambiguous failures after request transmission must not be retried blindly.
+
+## What is not yet a general Agentic Runtime
+
+Normal chat turns, avatar events and ComfyUI image-generation jobs do not create a general-purpose agent executor. The general task lifecycle, Tool Registry, Policy Gate, plan-bound approvals, bounded Execution Engine and Verification Engine are still planned architecture work under PR #143 / issue #144.
+
+## Sources
+
+- docs/architecture/LILA_CORE_ARCHITECTURE.md in main.
+- Draft PR #116 and PR #118–#130 for Core slices.
+- Draft PR #145 for identity snapshot implementation and its exact-head CI evidence.
+- Draft PR #143 for future Agentic Runtime ownership boundaries.
+
+
+## Live branch state — 2026-11-29 17:58 MSK
+
+- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 PASS (3/3).
+- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Backend CI #46270245081 PASS.
+- Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 deprecation warning). The merge tree includes the current #118 documentation ancestry and preserves #119's five non-overlapping adapter/service/test paths.
+- Authenticated API PR #121 is 6 ahead / 6 behind the new #119 base. Reconcile this immediate child before editing its implementation or propagating the stack further.
+- All these changes remain in OPEN / Draft branches. No main integration, physical-device verification or user-Windows verification is claimed.
+
+## Live branch state — 2026-11-29 19:03 MSK
+
+- Foundation PR #116: HEAD `48bf3daab5a7607cded35b0bd16f7c7fa576af72`, 14 ahead / 0 behind main; exact-head Android CI #46265042683 PASS (3/3).
+- Context/memory PR #118: HEAD `401b8221e45fd5f454dfbcaf190a060ecbfc6d9a`, 6 ahead / 0 behind #116; exact-head Backend CI #46270245081 PASS.
+- Turn-service PR #119: HEAD `52da7bc5f3f4d7970b9e569cce5320b9e1f1fcdd`, 8 ahead / 0 behind #118; exact-head Backend CI #46275718155 PASS (47 passed, 1 warning).
+- Authenticated API PR #121: HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`, 7 ahead / 0 behind #119; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning). The branch includes the current #119 tree and preserves all five #121-owned backend paths.
+- Durable history/memory PR #125: HEAD `465955cac881e83f7466bff4131b03c70976ef98`, 5 ahead / 7 behind new #121. Its API test fixture overlaps #121's test path and must be merged additively before synchronization.
+- PR #121 is only the authenticated API boundary and per-user limiter. The production app composition root still does not inject a real persistent/model-powered Core service; the endpoint returns 503 when the service is absent. #125/#126 must close persistence and real-provider composition before P0-B can be accepted.
+- PR #146 prior HEAD `e368152fae3857f64570c488a16fd8c94b1a06ce` passed exact-head Android CI #46275870423 (3/3) after a targeted unit-job retry. This appended Knowledge Base update is a new HEAD and is not yet CI-tested.
+- These remain Draft-branch implementation/test states only. Nothing is integrated into main or verified on a physical Android/Windows target.
+
+
+## Live branch state — 2026-11-29 20:07 MSK
+
+- Authenticated API PR #121: HEAD `4456fc58f86781461f5e7a7b93763577a20a29d6`, 7 ahead / 0 behind #119; exact-head Backend CI #46282105699 PASS (64 passed, 1 warning).
+- Durable history/memory PR #125: synchronized HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525`, 6 ahead / 0 behind #121. Two-parent merge preserves #121 as first parent and old #125 as second; API tests were merged additively. Exact-head Backend CI #46287711285 PASS (79 passed, 1 warning).
+- #125's service now requires `ConversationHistoryWriter`; the store encrypts message/memory content with AES-GCM, uses owner/resource HMAC keys, WAL/FULL commits and atomic paired turn writes. Wrong key, ciphertext tampering, cross-owner access, concurrent appends and migration/index bounds have regression tests.
+- Immediate child PR #126 remains at `fbb99039733d81299fa91bdce0737dccbb8e3f13` and is 38 ahead / 8 behind the new #125 HEAD. It is the next dependency; its model-composition changes must be preserved during forward synchronization.
+- #121's API service remains optional injection by design. A production Core composition root is not proven by #121 or #125 alone; do not mark the authenticated endpoint ready solely from these slices.
+- These are OPEN / Draft branch and exact-head CI states. No main integration, production deployment, physical-device or user-Windows verification is claimed.
+
+
+## Live P0-B composition update — 2026-11-29
+
+### OpenAI-compatible composition (Draft PR #126)
+
+- Previous HEAD `fbb99039733d81299fa91bdce0737dccbb8e3f13` was forward-synchronized with current durable-history PR #125 HEAD `57e1fbe9f91d951e5763fbd9f75d683865bb9525` using merge commit `f5e9e2a5981308d708ca1b94d0da45a5a4c29109` (base first parent, prior #126 HEAD second parent).
+- Current #126 branch compare is 39 ahead / 0 behind its live #125 base. Only the two parent-side architecture/research documentation files were absent from the old #126 tree; the backend composition and test paths were preserved.
+- Exact-head Backend CI [#46293330272](https://github.com/pitgpt/project-galaxy-android/actions/runs/46293330272) passed: **129 passed, 1 existing Starlette/AnyIO warning**. It validates Compose configuration, backend image build, named-volume persistence across container recreation and the full backend regression suite.
+- The adapter uses HTTPX and the OpenAI Chat Completions-compatible request/response shape. FastAPI lifespan composes the Core context assembler, encrypted SQLite store and configured provider. The Docker backend runs as non-root with a private named local volume. Credentials are runtime-injected and masked in CI; no provider/storage key is committed.
+- SQLite idempotency stores an encrypted replayable response and prevents duplicate provider execution. A pending reservation after an ambiguous provider outcome or process crash is intentionally not auto-replayed; stale-reservation reconciliation remains open.
+- No live cloud/local model request, Android chat E2E, physical device, production deployment or horizontal multi-instance SQLite acceptance is claimed for this HEAD.
+
+### Identity and client reconciliation still required
+
+- The generic default prompt in #126 is not the canonical identity contract. PR #145 carries the server-owned `lila.primary` snapshot, digest validation, provider-neutral identity envelope, provenance and Android projection on a separate downstream stack. Its earlier E2E results must be rerun after the relevant ancestry is synchronized.
+- Android authenticated chat consumer is in PR #127. Current #127 HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f` is 28 ahead / 0 behind live #126 HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`; exact-head push and PR Android CI runs #46298135533 and #46298140866 both passed 3/3 jobs.
+- Provider discovery PR #128 is now HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4 ahead / 0 behind live #126, with exact-head Backend CI #46303867073 PASS (145 passed, 1 warning); tests are protocol mocks only. PR #129 is now synchronized at HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541`, 58 ahead / 0 behind current #128; exact-head Backend CI #46309976608 passed (226 passed, 1 warning). PR #130 is the next blocker at 79 ahead / 11 behind the new #129 head. #130–#132–#145 remain aligned with immediate parents but inherit the old #128 ancestry.
+
+Status: PR #126 Implemented + exact-head Backend CI-tested in Draft; not integrated into main and not target-environment verified.
+
+
+## Live branch state — 2026-11-29 23:00 MSK
+
+- #126 current HEAD `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`, exact Backend CI #46293330272 PASS (129 passed, 1 warning).
+- #127 current HEAD `da66e03a471a7f9a57c5fb151c01bffd58c32a4f`, 28/0 over #126; exact push and PR Android CI #46298135533 / #46298140866 PASS, 3/3 each.
+- #128 current HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63`, 4/0 over #126; exact Backend CI #46303867073 PASS (145 passed, 1 warning). The route is a bounded non-generative `/models` probe and its LM Studio/Ollama/llama.cpp contracts use MockTransport.
+- #129 is 57/10 diverged from updated #128; do not treat its old run as validation against the new parent. Inspect its overlapping registry/egress paths before forward synchronization.
+- #130 → #132 → #145 remain 79/0, 163/0 and 23/0 over their immediate parents respectively, with prior exact-head CI PASS. Their full identity/provider/image E2E must be rerun after the refreshed root is propagated.
+- All implementation remains in OPEN / Draft branches; nothing is integrated into main. No physical-device or user-Windows verification is claimed.
+
+
+## Live P0-C provider registry synchronization — 2026-11-30 00:04 MSK
+
+- PR #129 HEAD `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` is a normal two-parent merge: current #128 HEAD `f96f9704c317c4d6bc7758b35391d6076f424a63` first, previous #129 HEAD `0cc2276b80eb1b51589b6c1b3340db938b0b778f` second. Live compare: **58 ahead / 0 behind** #128. The parent delta was limited to two non-overlapping architecture/research documents; provider registry implementation and tests were retained.
+- Exact-head Backend CI [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) passed **226 tests**, one existing Starlette/AnyIO deprecation warning, Compose validation, backend image build, mounted-secret validation and named-volume recreation smoke.
+- The owner-managed catalog stores provider endpoint/model/credential payloads under AES-GCM with owner/resource-bound HMAC indexes. Per-conversation selection is encrypted and owner-scoped. The resolver requires an explicit selection when an owner has managed providers; deleted/disabled selections fail closed and are never silently replaced.
+- Outbound provider traffic uses a custom DNS-pinned transport: cloud DNS answers must all be globally routable; local providers are limited to loopback or the explicit `host.docker.internal` gateway and operator-allowed ports; proxy environment and redirects are disabled. The connection-test route is non-generative; the separate chat-test route is explicit, rate-limited and distinguishes safe pre-send connect failures from ambiguous post-send outcomes.
+- Regression coverage includes owner isolation, restart persistence, ciphertext tampering, endpoint validation, mixed public/private DNS rejection, redirect/port controls, provider selection, idempotent replay, no-silent-fallback behavior and local loopback socket execution. This is Draft CI evidence, not live LM Studio/cloud endpoint acceptance.
+- PR #130 is now **79 ahead / 11 behind** #129 (merge base old #129 HEAD); synchronize it next while preserving SQLCipher/Keystore/encrypted-media tests. #132 (163/0 over #130) and #145 (23/0 over #132) remain aligned only with their immediate parents and require sequential propagation plus new exact-head CI.
+
+Status: PR #129 Implemented + exact-head Backend CI-tested in OPEN / Draft; not integrated into main and not target-runtime verified.
+
+
+## Live exact-head validation — 2026-11-30 04:03 MSK
+
+- PR #145 HEAD `ea0859f61892ebee09c9e92176888434d49616bb`, branch `feature/lila-core-identity-snapshot`, is 24 ahead / 0 behind current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. The merge base equals the current #132 head.
+- Exact-head Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686): PASS.
+- Exact-head Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679): PASS, 7/7 jobs — backend tests, Android unit tests, instrumentation, Windows PowerShell 5.1/7 self-tests, authenticated ComfyUI CPU lifecycle, live Ollama + llama.cpp + ComfyUI Android/Core E2E, and Debug APK build.
+- The Android workflow ran from 00:06:05Z to 00:28:36Z (22m31s), below the 30-minute delay threshold. No job remains queued or in progress.
+- Live API 33 E2E is CI/emulator evidence only. It is not physical Android, user-Windows LM Studio, live cloud-provider, SDXL GPU or Desktop executable verification.
+- Ambiguous provider outcomes remain at-most-once: the status API exposes `outcome_unknown`, the reservation is not automatically released, and Android surfaces the warning instead of retrying a potentially billable generation.
+- PR #145 remains OPEN / Draft, not merged. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+
+
+## P0-A backup-policy evidence — 2026-12-02
+
+The active Draft stack contains SQLCipher/Keystore-backed persistence and explicit legacy/cloud/device-transfer exclusions; main remains on the older unencrypted Room v2 baseline. PR #145 adds installed-APK resource checks and a merged-manifest verifier so source XML presence alone is not treated as proof of packaged policy.
+
+Current exact-head evidence at HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`:
+- Backend CI #46824898258 PASS: 387 passed, 2 skipped, 1 existing warning.
+- Android CI #46824898213 IN PROGRESS; the verifier's own regression tests have passed, while instrumentation and Live Android/Core E2E are still running.
+
+This does not close P0-A acceptance: physical-device SQLCipher migration/recovery, hardware Keystore invalidation and actual backup/restore remain unverified. No user database was accessed or modified.
