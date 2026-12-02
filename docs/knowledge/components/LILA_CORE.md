@@ -603,3 +603,15 @@ SqliteLilaStore now supports explicit operator-initiated recovery of the existin
 - Backend regressions cover encrypted history/memory round-trip after restore, owner isolation, WAL snapshotting, 0600 file permissions, wrong-key and tamper rejection, no-overwrite and insecure-directory failure.
 - This is not a public API, scheduled backup service or off-site retention system. The separate image/media database and Redis are excluded; a production recovery drill remains open. PR #147 remains OPEN / Draft and is not integrated into main.
 
+
+
+## Atomic no-clobber backup/restore publication — 2026-12-02
+
+The previous `lexists()` preflight followed by `os.replace()` allowed a concurrent writer to create a final path in the gap and then be overwritten. The existing Core store now uses same-directory `os.link(source, destination, follow_symlinks=False)` for backup database, signed manifest and restored database publication.
+
+- The link operation is the atomic create-if-absent gate. A racing target causes `FileExistsError`; there is no overwrite fallback.
+- Rollback compares device/inode identity before unlinking, so it only removes a path that still refers to this operation's published temporary file.
+- Temporary links are removed before directory fsync; the final private file returns to link count 1.
+- Three regressions simulate a competing writer after the preflight check for the backup database, manifest and restore destination. They verify the competing bytes survive and no temporary files remain.
+- The filesystem must support hard links within the private destination directory. The operation fails closed if publication is unsupported.
+- Previous exact-head Backend CI on `3be98ab9…` passed (420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio E2E). New exact-head CI for this change is pending; no previous result is carried forward.
