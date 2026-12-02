@@ -1,5 +1,25 @@
 # Component: Lila Core
 
+## Review-only Memory Engine consolidation planner — 2026-12-02
+
+Draft PR #145 HEAD `9f3cfb5d330943590926c8d525ffe9e82432b65f`, OPEN / Draft, **71 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Metadata BASE SHA is stale; live compare confirms the active ancestry.
+
+- Existing memory contracts already provide episodic/semantic/identity/procedural types, provenance, confidence, importance, validity timestamps, typed links, corrections and owner-scoped durable timestamps. Retrieval already combines the encrypted HMAC term index, metadata ranking and encrypted semantic vectors; bounded keyset history and explicit durable vector backfill are implemented.
+- Inspection found no prior consolidation planner. New `MemoryConsolidationProposal` and `MemoryConsolidationPlan` contracts in `memory.py` return immutable pair candidates with `requires_review=true` and `mutation_applied=false`.
+- `SemanticMemorySearch.propose_consolidation` reads at most 128 already-indexed candidates for the authenticated owner and exact provider/model/dimension profile. It performs no embedding-provider request and no storage write.
+- Candidate rules: normalized NFKC/casefold/whitespace exact duplicates, or cosine similarity at/above the conservative default 0.985; same memory type; overlapping validity intervals; not superseded or future-valid; and no existing direct link between the pair.
+- The plan contains only memory IDs, type, similarity, reason and a truncation flag—no memory content, vector, owner ID, provider ID or model ID. It never creates a link, supersedes, merges or deletes a record.
+- Four regressions cover exact duplicates without provider egress, semantic-overlap threshold/truncation, type/link/status/validity filtering and real SQLite owner isolation.
+- Backend exact-head CI [#46843821691](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821691) **PASS**: 391 passed, 2 skipped, 1 existing warning. Android exact-head CI [#46843821692](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821692) remains IN PROGRESS.
+- This is a review-candidate planner only, not a user-facing approval API, UI, scheduler or automatic consolidation. PR #145 remains OPEN / Draft; nothing is merged into main.
+
+## Live verification boundary — 2026-12-02 11:35 MSK
+
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; the SQLCipher/Keystore/backup stack is still Draft-only.
+- Physical Android migration/recovery, hardware Keystore invalidation and real backup/restore remain NOT VERIFIED.
+- Live LM Studio and cloud-provider execution on the user's Windows environment remain NOT VERIFIED.
+- SDXL GPU inference on the RTX 5060 Ti remains NOT VERIFIED.
+- PR #146 before this documentation refresh was at HEAD `cd8d96515c2a436fe22708791d683d3690ea8bc6`, 81/0 over main; exact-head CI [#46834755565](https://github.com/pitgpt/project-galaxy-android/actions/runs/46834755565) passed 3/3.
 
 ## Live Compose memory-backfill E2E lifecycle correction — 2026-12-02
 

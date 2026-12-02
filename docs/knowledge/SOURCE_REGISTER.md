@@ -1,16 +1,24 @@
 # Source Register
 
-## Latest live Android/Core Compose lifecycle correction — 2026-12-02
+## Current canonical branch and CI snapshot — 2026-12-02 11:35 MSK
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #145 Lila Core | `069da4e14dd9adac9a4900c92e6697eaa50527e3` | 66/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Android [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) IN PROGRESS; Backend [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) IN PROGRESS |
-| #146 Knowledge Base, before this refresh | `4e91ce2cb74ed3cadc0c928f17a9597ca5c08728` | 75/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46781977929](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781977929) PASS (3/3); this documentation refresh requires its own exact-head CI |
+| #126 Core composition | `f5e9e2a5981308d708ca1b94d0da45a5a4c29109` | parent of #128 | Backend [#46293330272](https://github.com/pitgpt/project-galaxy-android/actions/runs/46293330272) PASS |
+| #128 model discovery | `f96f9704c317c4d6bc7758b35391d6076f424a63` | 4/0 over #126 | Backend [#46303867073](https://github.com/pitgpt/project-galaxy-android/actions/runs/46303867073) PASS |
+| #129 encrypted provider registry | `080eddbe7cdb1973a002bbc52bdb4785ef1f3541` | 58/0 over #128 | Backend [#46309976608](https://github.com/pitgpt/project-galaxy-android/actions/runs/46309976608) PASS |
+| #130 Android provider/settings | `8867113c754c9b02187e56339608a66206ac832c` | 80/0 over #129 | Android [#46314995483](https://github.com/pitgpt/project-galaxy-android/actions/runs/46314995483) PASS |
+| #132 ComfyUI integration | `f0fb9f74a7cc64759e54190c272946d3ad795e21` | 164/0 over #130 | Android [#46320982330](https://github.com/pitgpt/project-galaxy-android/actions/runs/46320982330) PASS |
+| #145 Lila Core / Memory Engine | `9f3cfb5d330943590926c8d525ffe9e82432b65f` | 71/0 over #132 | Backend [#46843821691](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821691) PASS; Android [#46843821692](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821692) IN PROGRESS |
+| #146 Knowledge Base | `cd8d96515c2a436fe22708791d683d3690ea8bc6` | 81/0 over main | Android [#46834755565](https://github.com/pitgpt/project-galaxy-android/actions/runs/46834755565) PASS (3/3); this documentation commit requires fresh CI |
 
-The previous #145 Android run [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed at the live Android/Core step because `verifyAuthenticatedMemoryBackfill` called `composeRule.setContent { }` a second time in `finally`. Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) keeps one Compose root and disposes the screen through its visibility state. The existing screen recreation instrumentation regression now exercises this state-based cleanup. New exact-head workflows are pending; no current-head success is claimed.
+The #145 metadata BASE SHA `cb790efdbff1f23a66ef9cb4dbcc75fbf09587bc` is stale; live compare confirms merge base equals current #132 HEAD. Parent exact-head workflows are terminal PASS; only the new #145 Android workflow is still active at this snapshot. Current main is `fa790c1cfb30111463d469b00d056f107b448db2`.
 
-PR #145 and #146 remain OPEN / Draft. Main is unchanged. No physical Android, user-Windows, live LM Studio/cloud-provider or SDXL GPU verification is implied.
+Audit #23 (02.12.2026 10:13–10:19 MSK) enumerated 129 OPEN / Draft PRs, 130/130 workflow PASS at its cutoff, 27 stale BASE SHA values, 20 mergeability confirmations and 109 NOT VERIFIED. It inspected 82 jobs across 20 runs / 19 PRs; the remaining workflow-level PASS results are not full job-step verification. This source register is a curated engineering index, not a complete list of all 129 PRs.
 
+## Review-only Memory Engine consolidation — 2026-12-02
+
+Commit [`9f3cfb5`](https://github.com/pitgpt/project-galaxy-android/commit/9f3cfb5d330943590926c8d525ffe9e82432b65f) adds immutable review-only consolidation proposals to the existing owner-scoped encrypted Memory Engine. It scans at most 128 already-indexed records for the exact embedding profile, performs no provider request or storage mutation, and requires review for every candidate. Exact-head Backend CI passed 391 tests; Android CI is still in progress. No merge or main change occurred.
 
 ## Latest durable backfill evidence — 2026-12-01
 

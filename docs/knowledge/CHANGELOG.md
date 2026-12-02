@@ -1,5 +1,15 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — add review-only Memory Engine consolidation planner
+
+- Inspected the existing typed memory contracts, encrypted HMAC lexical index, metadata ranking, encrypted vector cache, bounded historical keyset retrieval, durable explicit backfill, corrections and typed links; no consolidation planner existed.
+- Draft PR #145 adds immutable `MemoryConsolidationProposal` / `MemoryConsolidationPlan` contracts and `SemanticMemorySearch.propose_consolidation` over at most 128 already-indexed owner/profile-scoped candidates.
+- The planner proposes normalized exact-text duplicates or high-similarity overlaps only when memory types and validity intervals are compatible and no direct link already exists. Superseded and future-valid records are excluded.
+- It makes no embedding-provider request and performs no write, link creation, correction, merge or deletion. Every proposal requires review and is marked `mutation_applied=false`.
+- Four regression tests cover exact duplicates/no provider egress, semantic-overlap threshold/truncation, filter rules and real SQLite owner isolation.
+- Backend exact-head CI [#46843821691](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821691) PASS: 391 passed, 2 skipped, 1 existing warning. Android exact-head CI [#46843821692](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821692) remains IN PROGRESS.
+- PR #145 and PR #146 remain OPEN / Draft. Main is unchanged; no physical Android or user-Windows verification is claimed.
+
 ## 2026-12-02 — fix duplicate Compose content root in live memory E2E
 
 - Exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) on superseded HEAD `967a06a8566067e0629df879c8ce32ed6b9a83e9` failed in Live Android/Core E2E with `IllegalStateException: Cannot call setContent twice per test!`; the failure was caused by calling `composeRule.setContent { }` in the test's `finally` after the initial content root was already installed.

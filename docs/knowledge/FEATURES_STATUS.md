@@ -1,15 +1,18 @@
-## Live verification update — 2026-12-02 09:31 MSK
+## Live verification update — 2026-12-02 11:35 MSK
 
-- PR #145 HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`, OPEN / Draft, 68 ahead / 0 behind #132.
-- P0-A backup-policy verification: implemented in the existing #145 branch. Android instrumentation no longer references hidden `ApplicationInfo.fullBackupContent` or `dataExtractionRules` fields. It checks the public backup flag and packaged exclusion resources; a separate build-time verifier checks the merged manifest.
-- Exact-head Backend CI #46824898258: PASS, 387 passed, 2 skipped, 1 existing warning.
-- Exact-head Android CI #46824898213: IN PROGRESS. Backend-test, Windows self-tests and production ComfyUI CPU lifecycle PASS; Android unit tests, instrumentation and Live Android/Core E2E are running. The Python verifier's four regression tests PASS.
-- PR #146 HEAD `0a8873c2cf7a3b11b4222e1cbd7fff0444be07e5`: exact-head Android CI #46808412163 PASS, 3/3.
-- Physical Android backup/restore, real platform transport execution, hardware Keystore invalidation and main integration remain NOT VERIFIED.
+- PR #145 HEAD `9f3cfb5d330943590926c8d525ffe9e82432b65f`, OPEN / Draft, **71 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`; metadata BASE SHA is stale, but live compare confirms ancestry.
+- New Memory Engine slice: immutable `MemoryConsolidationProposal` / `MemoryConsolidationPlan` and `SemanticMemorySearch.propose_consolidation`. It reads at most 128 already-indexed records from the authenticated owner's exact embedding profile; no embedding-provider call or storage mutation occurs.
+- Proposals cover normalized NFKC/casefold/whitespace exact duplicates or high-similarity overlaps (default cosine threshold 0.985), only for matching memory types and overlapping validity intervals. Superseded/future-valid records and already-linked pairs are excluded.
+- Four regressions cover exact duplicates/no provider egress, semantic-overlap threshold and truncation, safety filters, and SQLite owner isolation. A fixture failure on superseded HEAD `3059bc3` was fixed with orthogonal vectors in `9f3cfb5`.
+- Exact-head Backend CI [#46843821691](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821691) **PASS** — 391 passed, 2 skipped, 1 existing warning.
+- Exact-head Android CI [#46843821692](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821692) remains **IN PROGRESS**; backend-test and Windows self-tests passed, while Android unit tests, instrumentation and live E2E were running at the last poll.
+- PR #146 before this refresh was at `cd8d96515c2a436fe22708791d683d3690ea8bc6`, 81/0 over main; exact-head CI [#46834755565](https://github.com/pitgpt/project-galaxy-android/actions/runs/46834755565) passed 3/3. This docs commit requires a new exact-head run.
+- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. P0-A physical SQLCipher/Keystore/backup acceptance and P0-C live Windows LM Studio/cloud-provider acceptance remain open. No merge or physical-device/user-Windows verification is claimed.
 
 ---
 
 # Features Status
+
 
 
 ## Live Compose E2E correction — 2026-12-02
@@ -80,7 +83,7 @@ PR #130 — каноническая Android chat/provider ветка актив
 | FastAPI / Realtime credentials | Реализованы JWT validation, ephemeral token issuance, quota/session boundaries | Core API развивается рядом, оставаясь отдельной областью | Deployment, production identity provider, HTTPS, observability |
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
 | Lila Core contracts | Отсутствуют в main baseline | Foundation #116; parallel chat #127; canonical Android chat/provider stack #130 | Полный authenticated turn flow и target-device acceptance |
-| Context / history / memory | В main только локальные Room memory records и чат | Draft #145 HEAD `3a32dd4e...`: owner-scoped encrypted history, typed metadata/associations, hybrid lexical+semantic retrieval, bounded historical pages, durable backfill API and authenticated Android progress controls | Historical pages beyond the first 128, controlled backfill of old unindexed memories, retention/export/delete and consolidation |
+| Context / history / memory | Main has baseline local records only | Draft #145: typed episodic/semantic/identity/procedural metadata, provenance/confidence/validity/links, HMAC lexical + encrypted semantic retrieval, durable bounded backfill and review-only consolidation proposals | Exact-head Android CI; review/approval API and UI; exhaustive backfill, retention/export/delete and consolidation acceptance |
 | Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
 | Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `aad7485a...`; identity implementation remains in the same branch; current HEAD exact CI pending | Current HEAD CI; physical Android acceptance |
 | ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...`; downstream #145 HEAD `aad7485a...` retains same-conversation ComfyUI path | Current #145 exact-head Live Android/Core E2E; SDXL GPU on RTX 5060 Ti and physical Android remain open |
@@ -279,7 +282,7 @@ PR #130 — каноническая Android chat/provider ветка актив
 | FastAPI / Realtime credentials | Реализованы JWT validation, ephemeral token issuance, quota/session boundaries | Core API развивается рядом, оставаясь отдельной областью | Deployment, production identity provider, HTTPS, observability |
 | Realtime voice | Есть credential API, session leases и Android WebRTC transport code | Интеграции/проверки расширяются отдельно | Физическое устройство, microphone permissions, connect/disconnect/reconnect |
 | Lila Core contracts | Отсутствуют в main baseline | Foundation #116; parallel chat #127; canonical Android chat/provider stack #130 | Полный authenticated turn flow и target-device acceptance |
-| Context / history / memory | В main только локальные Room memory records и чат | Draft #145 HEAD `aad7485a...`: owner-scoped encrypted history, typed metadata/associations, hybrid lexical+semantic retrieval, bounded historical pages, durable backfill API and authenticated Android progress controls | Historical pages beyond the first 128, controlled backfill of old unindexed memories, retention/export/delete and consolidation |
+| Context / history / memory | Main has baseline local records only | Draft #145: typed episodic/semantic/identity/procedural metadata, provenance/confidence/validity/links, HMAC lexical + encrypted semantic retrieval, durable bounded backfill and review-only consolidation proposals | Exact-head Android CI; review/approval API and UI; exhaustive backfill, retention/export/delete and consolidation acceptance |
 | Provider registry / model routing | В main отсутствует Core provider catalog | Draft #129 HEAD `080eddbe...` (Backend CI #46309976608 PASS, 226 tests), #130 HEAD `8867113c...` (Android CI #46314989108/#46314995483 PASS 5/5 each) | Live Ollama + llama.cpp E2E passes; live LM Studio on user Windows and cloud endpoint remain open |
 | Canonical Lila identity | В main нет серверного snapshot | Draft #145 HEAD `aad7485a...`; identity implementation remains in the same branch; current HEAD exact CI pending | Current HEAD CI; physical Android acceptance |
 | ComfyUI image generation | В main отсутствует end-to-end feature | Draft #132 HEAD `f0fb9f74...`; downstream #145 HEAD `aad7485a...` retains same-conversation ComfyUI path | Current #145 exact-head Live Android/Core E2E; SDXL GPU on RTX 5060 Ti and physical Android remain open |
