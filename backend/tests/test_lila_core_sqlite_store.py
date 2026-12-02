@@ -596,7 +596,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -998,7 +998,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
     assert page[1].identity_revision is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert "identity_revision" in columns
     database.close()
@@ -1043,7 +1043,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -1085,7 +1085,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     database.close()
 
 
@@ -1317,7 +1317,7 @@ def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
     assert record.memory.content == "legacy memory survives"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
     ).fetchone() is not None
@@ -1355,7 +1355,7 @@ def test_verified_backup_restores_encrypted_history_and_memory_from_wal_snapshot
     finally:
         reader.close()
 
-    assert manifest["schema_version"] == 11
+    assert manifest["schema_version"] == 12
     assert backup_path.exists()
     manifest_path = tmp_path / "backup.sqlite3.manifest.json"
     assert manifest_path.exists()
@@ -1957,7 +1957,7 @@ def test_schema_v10_migration_binds_existing_turn_metadata_to_assistant_messages
             (migrated._resource_key("conversation", "legacy-metadata-chat", 128),),
         ).fetchone()[0]
         assert isinstance(mac, bytes) and len(mac) == 32
-        assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     finally:
         database.close()
 
