@@ -444,3 +444,12 @@ Never advance a feature status just because a branch contains source code. Disti
 - Backend regression coverage includes encrypted history/memory round-trip, owner isolation, WAL snapshot, tamper/wrong-key rejection and no-overwrite behavior.
 - This does not yet provide scheduled backups, off-site retention, a production recovery drill, or image/media/Redis backup. Read acceptance from the latest exact-head Backend CI for #147; this section records implementation scope, not main integration. PR remains OPEN / Draft.
 
+
+
+## P0 durable Core backup/restore — no-replace publication — 2026-12-02
+
+- Implemented in the existing `SqliteLilaStore`: final database, manifest and restored database are published through same-directory hard links, not `os.replace` after a racy existence check.
+- `os.link` provides atomic create-if-absent semantics. A target that appears after preflight is preserved and the operation fails with `FileExistsError`; unsupported hard-link filesystems fail closed.
+- Rollback is inode-scoped so it removes only files published by the current operation. Temporary hard links are removed before directory fsync.
+- Added three race-injection regressions covering backup database, backup manifest and restore destination. Exact-head Backend CI for the new commit is pending; prior successful SHA is not used as evidence for this change.
+- This remains an operator recovery primitive for Core SQLite only; media, Redis, off-site retention and production restore drill are not covered. Android/Windows remain DEFERRED / NOT TESTED.
