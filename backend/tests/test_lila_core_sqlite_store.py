@@ -468,7 +468,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -869,7 +869,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
     assert page[1].identity_revision is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert "identity_revision" in columns
     database.close()
@@ -914,7 +914,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -956,7 +956,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     database.close()
 
 
@@ -1188,7 +1188,7 @@ def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
     assert record.memory.content == "legacy memory survives"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     assert database.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
     ).fetchone() is not None
@@ -1226,7 +1226,7 @@ def test_verified_backup_restores_encrypted_history_and_memory_from_wal_snapshot
     finally:
         reader.close()
 
-    assert manifest["schema_version"] == 10
+    assert manifest["schema_version"] == 11
     assert backup_path.exists()
     manifest_path = tmp_path / "backup.sqlite3.manifest.json"
     assert manifest_path.exists()
@@ -1590,3 +1590,137 @@ def test_backup_fails_closed_when_new_aead_columns_are_not_registered(tmp_path):
 
     assert not backup_path.exists()
     assert not Path(str(backup_path) + ".manifest.json").exists()
+
+
+def test_history_rejects_tampered_turn_metadata_even_when_message_ciphertext_is_intact(
+    tmp_path,
+):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="metadata-chat",
+        user_message="metadata question",
+        assistant_message="metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="a" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute(
+            "UPDATE lila_turn_metadata SET model_id='model-tampered' "
+            "WHERE provider_id='provider-a'"
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_conversation_page(
+            principal_id="owner-a", conversation_id="metadata-chat", limit=20
+        ))
+
+
+def test_history_rejects_deleted_turn_metadata_when_message_mac_remains(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="metadata-chat",
+        user_message="metadata question",
+        assistant_message="metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="b" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute("DELETE FROM lila_turn_metadata")
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_conversation_page(
+            principal_id="owner-a", conversation_id="metadata-chat", limit=20
+        ))
+
+
+def test_schema_v10_migration_binds_existing_turn_metadata_to_assistant_messages(
+    tmp_path,
+):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    run(original.append_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-metadata-chat",
+        user_message="legacy metadata question",
+        assistant_message="legacy metadata answer",
+        provider_id="legacy-provider",
+        model_id="legacy-model",
+        identity_revision="c" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute("ALTER TABLE lila_messages DROP COLUMN turn_metadata_mac")
+        database.execute("PRAGMA user_version=10")
+        database.commit()
+    finally:
+        database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    run(migrated.initialize())
+    page, cursor = run(migrated.load_conversation_page(
+        principal_id="owner-a", conversation_id="legacy-metadata-chat", limit=20
+    ))
+    assert cursor is None
+    assert page[-1].provider_id == "legacy-provider"
+    assert page[-1].model_id == "legacy-model"
+    assert page[-1].identity_revision == "c" * 64
+
+    database = sqlite3.connect(path)
+    try:
+        mac = database.execute(
+            "SELECT turn_metadata_mac FROM lila_messages "
+            "WHERE role='assistant' AND conversation_key=?",
+            (migrated._resource_key("conversation", "legacy-metadata-chat", 128),),
+        ).fetchone()[0]
+        assert isinstance(mac, bytes) and len(mac) == 32
+        assert database.execute("PRAGMA user_version").fetchone()[0] == 11
+    finally:
+        database.close()
+
+
+def test_restore_rejects_tampered_turn_metadata_even_with_resigned_manifest(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="metadata-backup-chat",
+        user_message="backup metadata question",
+        assistant_message="backup metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="d" * 64,
+    ))
+    run(store.create_backup(backup_path))
+
+    database = sqlite3.connect(backup_path)
+    try:
+        database.execute(
+            "UPDATE lila_turn_metadata SET provider_id='provider-tampered'"
+        )
+        database.commit()
+    finally:
+        database.close()
+    resign_backup_manifest_for_test(backup_path)
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert not restored_path.exists()

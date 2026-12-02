@@ -83,7 +83,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 10
+    _SCHEMA_VERSION = 11
     _BACKUP_FORMAT = "lila-core-sqlite"
     _BACKUP_MANIFEST_VERSION = 1
     _MAX_BACKUP_MANIFEST_BYTES = 4_096
@@ -570,6 +570,7 @@ class SqliteLilaStore:
 
             counts = {
                 "messages": 0,
+                "turn_metadata": 0,
                 "memories": 0,
                 "memory_vectors": 0,
                 "idempotent_responses": 0,
@@ -578,8 +579,15 @@ class SqliteLilaStore:
             }
 
             for row in connection.execute(
-                "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext "
-                "FROM lila_messages"
+                "SELECT m.owner_key, m.conversation_key, m.sequence, m.role, "
+                "m.nonce, m.ciphertext, m.turn_metadata_mac AS message_metadata_mac, "
+                "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                "t.fallback_reason, t.identity_revision "
+                "FROM lila_messages AS m LEFT JOIN lila_turn_metadata AS t ON "
+                "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
+                "AND t.assistant_sequence=m.sequence "
+                "ORDER BY m.owner_key, m.conversation_key, m.sequence"
             ):
                 owner_key = require_index(row["owner_key"])
                 conversation_key = require_index(row["conversation_key"])
@@ -612,6 +620,21 @@ class SqliteLilaStore:
                     raise LilaStoreIntegrityError(
                         "Stored Lila message failed validation"
                     ) from None
+                if self._verify_turn_metadata_row(
+                    owner_key=owner_key,
+                    conversation_key=conversation_key,
+                    assistant_sequence=sequence,
+                    message_role=role,
+                    metadata_present=row["metadata_sequence"] is not None,
+                    message_metadata_mac=row["message_metadata_mac"],
+                    provider_id=row["provider_id"],
+                    model_id=row["model_id"],
+                    fallback_from_provider_id=row["fallback_from_provider_id"],
+                    fallback_from_model_id=row["fallback_from_model_id"],
+                    fallback_reason=row["fallback_reason"],
+                    identity_revision=row["identity_revision"],
+                ):
+                    counts["turn_metadata"] += 1
                 counts["messages"] += 1
 
             for row in connection.execute(
@@ -950,6 +973,7 @@ class SqliteLilaStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                source_schema_version = version
                 if version == 0:
                     connection.execute(
                         """CREATE TABLE lila_messages (
@@ -959,6 +983,7 @@ class SqliteLilaStore:
                             role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
                             nonce BLOB NOT NULL CHECK(length(nonce) = 12),
                             ciphertext BLOB NOT NULL,
+                            turn_metadata_mac BLOB CHECK(turn_metadata_mac IS NULL OR length(turn_metadata_mac) = 32),
                             created_at_ms INTEGER NOT NULL,
                             PRIMARY KEY(owner_key, conversation_key, sequence)
                         ) WITHOUT ROWID"""
@@ -985,7 +1010,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, self._SCHEMA_VERSION}:
+                elif version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, self._SCHEMA_VERSION}:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -993,6 +1018,16 @@ class SqliteLilaStore:
                     ).fetchone()
                     if row is None or not hmac.compare_digest(bytes(row[0]), self._key_check()):
                         raise LilaStoreIntegrityError("Lila storage key does not match the database")
+
+                message_columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(lila_messages)").fetchall()
+                }
+                if "turn_metadata_mac" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE lila_messages ADD COLUMN turn_metadata_mac BLOB "
+                        "CHECK(turn_metadata_mac IS NULL OR length(turn_metadata_mac) = 32)"
+                    )
 
                 # Version 2 adds an owner-bound HMAC term index. Existing
                 # encrypted memories are backfilled below in restartable batches.
@@ -1153,6 +1188,69 @@ class SqliteLilaStore:
                         )"""
                     )
 
+                metadata_rows = connection.execute(
+                    "SELECT t.owner_key, t.conversation_key, t.assistant_sequence, "
+                    "t.provider_id, t.model_id, t.fallback_from_provider_id, "
+                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision, "
+                    "m.role AS message_role, m.turn_metadata_mac "
+                    "FROM lila_turn_metadata AS t "
+                    "JOIN lila_messages AS m ON m.owner_key=t.owner_key "
+                    "AND m.conversation_key=t.conversation_key "
+                    "AND m.sequence=t.assistant_sequence"
+                ).fetchall()
+                for metadata_row in metadata_rows:
+                    owner_key = str(metadata_row["owner_key"])
+                    conversation_key = str(metadata_row["conversation_key"])
+                    assistant_sequence = metadata_row["assistant_sequence"]
+                    fields = {
+                        "provider_id": metadata_row["provider_id"],
+                        "model_id": metadata_row["model_id"],
+                        "fallback_from_provider_id": metadata_row["fallback_from_provider_id"],
+                        "fallback_from_model_id": metadata_row["fallback_from_model_id"],
+                        "fallback_reason": metadata_row["fallback_reason"],
+                        "identity_revision": metadata_row["identity_revision"],
+                    }
+                    stored_mac = metadata_row["turn_metadata_mac"]
+                    if stored_mac is None:
+                        if source_schema_version >= self._SCHEMA_VERSION:
+                            raise LilaStoreIntegrityError(
+                                "Stored Lila turn metadata authentication is missing"
+                            )
+                        stored_mac = self._turn_metadata_mac(
+                            owner_key=owner_key,
+                            conversation_key=conversation_key,
+                            assistant_sequence=assistant_sequence,
+                            **fields,
+                        )
+                        connection.execute(
+                            "UPDATE lila_messages SET turn_metadata_mac=? "
+                            "WHERE owner_key=? AND conversation_key=? AND sequence=? "
+                            "AND turn_metadata_mac IS NULL",
+                            (stored_mac, owner_key, conversation_key, assistant_sequence),
+                        )
+                    self._verify_turn_metadata_row(
+                        owner_key=owner_key,
+                        conversation_key=conversation_key,
+                        assistant_sequence=assistant_sequence,
+                        message_role=metadata_row["message_role"],
+                        metadata_present=True,
+                        message_metadata_mac=stored_mac,
+                        **fields,
+                    )
+
+                orphaned_metadata_mac = connection.execute(
+                    "SELECT 1 FROM lila_messages AS m "
+                    "LEFT JOIN lila_turn_metadata AS t ON t.owner_key=m.owner_key "
+                    "AND t.conversation_key=m.conversation_key "
+                    "AND t.assistant_sequence=m.sequence "
+                    "WHERE m.turn_metadata_mac IS NOT NULL "
+                    "AND t.assistant_sequence IS NULL LIMIT 1"
+                ).fetchone()
+                if orphaned_metadata_mac is not None:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila turn metadata authentication has no matching record"
+                    )
+
                 # Version 5 stores owner-managed provider configuration as authenticated ciphertext.
                 # Provider IDs and owner IDs are represented only by HMAC-derived indexes.
                 connection.execute(
@@ -1250,6 +1348,132 @@ class SqliteLilaStore:
     def _key_check(self) -> bytes:
         return hmac.new(self._index_key, b"lila-store-key-check-v1", hashlib.sha256).digest()
 
+    def _turn_metadata_mac(
+        self,
+        *,
+        owner_key: str,
+        conversation_key: str,
+        assistant_sequence: int,
+        provider_id: str | None,
+        model_id: str | None,
+        fallback_from_provider_id: str | None,
+        fallback_from_model_id: str | None,
+        fallback_reason: str | None,
+        identity_revision: str | None,
+    ) -> bytes:
+        fields = {
+            "owner_key": owner_key,
+            "conversation_key": conversation_key,
+            "assistant_sequence": assistant_sequence,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "fallback_from_provider_id": fallback_from_provider_id,
+            "fallback_from_model_id": fallback_from_model_id,
+            "fallback_reason": fallback_reason,
+            "identity_revision": identity_revision,
+        }
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        return hmac.new(
+            self._index_key,
+            b"lila-turn-metadata-v1\0" + canonical,
+            hashlib.sha256,
+        ).digest()
+
+    def _verify_turn_metadata_row(
+        self,
+        *,
+        owner_key: str,
+        conversation_key: str,
+        assistant_sequence: object,
+        message_role: object,
+        metadata_present: bool,
+        message_metadata_mac: object,
+        provider_id: object,
+        model_id: object,
+        fallback_from_provider_id: object,
+        fallback_from_model_id: object,
+        fallback_reason: object,
+        identity_revision: object,
+    ) -> bool:
+        if not metadata_present:
+            if message_metadata_mac is not None:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila turn metadata authentication has no matching record"
+                )
+            return False
+
+        if (
+            message_role != "assistant"
+            or type(assistant_sequence) is not int
+            or assistant_sequence < 1
+            or re.fullmatch(r"[0-9a-f]{64}", owner_key) is None
+            or re.fullmatch(r"[0-9a-f]{64}", conversation_key) is None
+        ):
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+
+        for value, maximum in ((provider_id, 64), (model_id, 256)):
+            if value is not None and (
+                not isinstance(value, str) or not value.strip() or len(value) > maximum
+            ):
+                raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+        if provider_id is None and model_id is None:
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+
+        fallback_values = (
+            fallback_from_provider_id,
+            fallback_from_model_id,
+            fallback_reason,
+        )
+        if any(value is not None for value in fallback_values) and not all(
+            value is not None for value in fallback_values
+        ):
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+        if fallback_from_provider_id is not None:
+            if (
+                provider_id is None
+                or model_id is None
+                or not isinstance(fallback_from_provider_id, str)
+                or not fallback_from_provider_id.strip()
+                or len(fallback_from_provider_id) > 64
+                or not isinstance(fallback_from_model_id, str)
+                or not fallback_from_model_id.strip()
+                or len(fallback_from_model_id) > 256
+                or fallback_from_provider_id == provider_id
+                or fallback_reason not in {
+                    "primary_connection_unavailable",
+                    "primary_provider_unavailable",
+                }
+            ):
+                raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+        if identity_revision is not None and (
+            not isinstance(identity_revision, str)
+            or re.fullmatch(r"[a-f0-9]{64}", identity_revision) is None
+        ):
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+
+        expected = self._turn_metadata_mac(
+            owner_key=owner_key,
+            conversation_key=conversation_key,
+            assistant_sequence=assistant_sequence,
+            provider_id=provider_id,
+            model_id=model_id,
+            fallback_from_provider_id=fallback_from_provider_id,
+            fallback_from_model_id=fallback_from_model_id,
+            fallback_reason=fallback_reason,
+            identity_revision=identity_revision,
+        )
+        if (
+            not isinstance(message_metadata_mac, (bytes, bytearray, memoryview))
+            or len(message_metadata_mac) != hashlib.sha256().digest_size
+            or not hmac.compare_digest(bytes(message_metadata_mac), expected)
+        ):
+            raise LilaStoreIntegrityError(
+                "Stored Lila turn metadata failed authentication"
+            )
+        return True
+
     @staticmethod
     def _aad(kind: str, owner_key: str, resource_key: str, suffix: str = "") -> bytes:
         return f"lila:v1:{kind}:{owner_key}:{resource_key}:{suffix}".encode("ascii")
@@ -1332,6 +1556,20 @@ class SqliteLilaStore:
         for row in reversed(rows):
             sequence = int(row["sequence"])
             role = str(row["role"])
+            self._verify_turn_metadata_row(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                assistant_sequence=sequence,
+                message_role=role,
+                metadata_present=row["metadata_sequence"] is not None,
+                message_metadata_mac=row["message_metadata_mac"],
+                provider_id=row["provider_id"],
+                model_id=row["model_id"],
+                fallback_from_provider_id=row["fallback_from_provider_id"],
+                fallback_from_model_id=row["fallback_from_model_id"],
+                fallback_reason=row["fallback_reason"],
+                identity_revision=row["identity_revision"],
+            )
             plaintext = self._decrypt(
                 row["nonce"],
                 row["ciphertext"],
@@ -1384,8 +1622,10 @@ class SqliteLilaStore:
             if before_sequence is None:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
-                    "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
+                    "m.turn_metadata_mac AS message_metadata_mac, "
+                    "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                    "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                    "t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -1396,8 +1636,10 @@ class SqliteLilaStore:
             else:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
-                    "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
+                    "m.turn_metadata_mac AS message_metadata_mac, "
+                    "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                    "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                    "t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -1815,8 +2057,8 @@ class SqliteLilaStore:
         finally:
             connection.close()
 
-    @staticmethod
     def _insert_turn_metadata(
+        self,
         connection: sqlite3.Connection,
         owner_key: str,
         conversation_key: str,
@@ -1876,6 +2118,26 @@ class SqliteLilaStore:
             or len(fallback_from_model_id) > 256
         ):
             raise ValueError("fallback_from_model_id is invalid")
+        metadata_mac = self._turn_metadata_mac(
+            owner_key=owner_key,
+            conversation_key=conversation_key,
+            assistant_sequence=assistant_sequence,
+            provider_id=provider_id,
+            model_id=model_id,
+            fallback_from_provider_id=fallback_from_provider_id,
+            fallback_from_model_id=fallback_from_model_id,
+            fallback_reason=fallback_reason,
+            identity_revision=identity_revision,
+        )
+        updated = connection.execute(
+            "UPDATE lila_messages SET turn_metadata_mac=? "
+            "WHERE owner_key=? AND conversation_key=? AND sequence=? AND role='assistant'",
+            (metadata_mac, owner_key, conversation_key, assistant_sequence),
+        )
+        if updated.rowcount != 1:
+            raise LilaStoreIntegrityError(
+                "Stored Lila assistant turn is unavailable for metadata authentication"
+            )
         connection.execute(
             "INSERT INTO lila_turn_metadata(owner_key, conversation_key, assistant_sequence, "
             "provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason, "
