@@ -228,3 +228,8 @@ Assistant-turn provider/model provenance is now cryptographically bound to its r
 - A metadata row without a matching message MAC, or a message MAC without its metadata row, fails closed. This binds retained provenance but is not a full append-only audit chain and cannot independently detect deletion of the entire message plus metadata.
 - Backend exact-head CI on code HEAD 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2 passed [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) and [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117): 420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio E2E passed.
 
+
+
+## P0 storage recovery — atomic no-replace publication
+
+The existing Core SQLite backup and restore paths publish their completed files with same-directory hard links. This closes the time-of-check/time-of-use window between an existence preflight and final publication: a competing destination causes an atomic `FileExistsError`, never an overwrite. Rollback is device/inode-scoped, temporary links are removed before directory fsync, and filesystems without hard-link support fail closed. The backend regression suite injects competing writers at the backup database, signed manifest and restore destination.
