@@ -183,7 +183,7 @@ class SqliteLilaStore:
         token = secrets.token_hex(12)
         temporary_database = parent / f".{destination.name}.{token}.tmp"
         temporary_manifest = parent / f".{destination.name}.{token}.manifest.tmp"
-        published: list[Path] = []
+        published: list[tuple[Path, tuple[int, int]]] = []
         try:
             descriptor = os.open(
                 temporary_database,
@@ -271,12 +271,18 @@ class SqliteLilaStore:
             finally:
                 os.close(descriptor)
 
-            # The manifest is the commit marker. If publication is interrupted,
-            # restore rejects an orphaned database without a valid sidecar.
-            os.replace(temporary_database, destination)
-            published.append(destination)
-            os.replace(temporary_manifest, manifest_path)
-            published.append(manifest_path)
+            # Hard-link publication is atomic and never replaces an existing
+            # target. The manifest remains the commit marker for restore.
+            database_identity = self._publish_file_no_replace(
+                temporary_database, destination
+            )
+            published.append((destination, database_identity))
+            manifest_identity = self._publish_file_no_replace(
+                temporary_manifest, manifest_path
+            )
+            published.append((manifest_path, manifest_identity))
+            temporary_database.unlink()
+            temporary_manifest.unlink()
             self._fsync_directory(parent)
             return {
                 **fields,
@@ -284,11 +290,15 @@ class SqliteLilaStore:
                 "manifest_path": str(manifest_path),
             }
         except BaseException:
-            for path in reversed(published):
+            for path, identity in reversed(published):
                 try:
-                    path.unlink()
+                    self._unlink_if_same_file(path, identity)
                 except OSError:
                     pass
+            try:
+                self._fsync_directory(parent)
+            except OSError:
+                pass
             raise
         finally:
             for path in (temporary_database, temporary_manifest):
@@ -354,6 +364,7 @@ class SqliteLilaStore:
         finally:
             os.close(descriptor)
 
+        published_identity: tuple[int, int] | None = None
         try:
             cls._validate_private_regular_file(temporary_restore)
             restored_digest, restored_size = cls._sha256_file(temporary_restore)
@@ -361,8 +372,19 @@ class SqliteLilaStore:
                 raise LilaStoreIntegrityError("Restored Lila database failed digest validation")
             cls._verify_backup_database(temporary_restore, expected_key_check)
             verifier._verify_encrypted_records_sync(temporary_restore)
-            os.replace(temporary_restore, destination_path)
+            published_identity = cls._publish_file_no_replace(
+                temporary_restore, destination_path
+            )
+            temporary_restore.unlink()
             cls._fsync_directory(parent)
+        except BaseException:
+            if published_identity is not None:
+                try:
+                    cls._unlink_if_same_file(destination_path, published_identity)
+                    cls._fsync_directory(parent)
+                except OSError:
+                    pass
+            raise
         finally:
             try:
                 temporary_restore.unlink()
@@ -912,6 +934,61 @@ class SqliteLilaStore:
         finally:
             os.close(descriptor)
         return digest.hexdigest(), size
+
+    @staticmethod
+    def _unlink_if_same_file(path: Path, identity: tuple[int, int]) -> None:
+        """Remove a published path only while it still names our inode."""
+        try:
+            current = path.lstat()
+        except FileNotFoundError:
+            return
+        if (
+            stat.S_ISREG(current.st_mode)
+            and (current.st_dev, current.st_ino) == identity
+        ):
+            path.unlink()
+
+    @classmethod
+    def _publish_file_no_replace(
+        cls, source: Path, destination: Path
+    ) -> tuple[int, int]:
+        """Atomically publish a private regular file without replacing a target.
+
+        Source and destination are deliberately kept in the same directory so
+        the hard link is on one filesystem. Unlike os.replace(), os.link()
+        fails with FileExistsError if any writer creates the destination after
+        an earlier preflight check. Unsupported hard-link filesystems fail
+        closed rather than falling back to a clobbering rename.
+        """
+        source_stat = source.lstat()
+        if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_nlink != 1:
+            raise LilaStoreIntegrityError(
+                "Lila publication source must be a private regular file"
+            )
+        identity = (source_stat.st_dev, source_stat.st_ino)
+        os.link(source, destination, follow_symlinks=False)
+        try:
+            published_stat = destination.lstat()
+        except OSError:
+            try:
+                cls._unlink_if_same_file(destination, identity)
+            except OSError:
+                pass
+            raise LilaStoreIntegrityError(
+                "Lila published file could not be verified"
+            ) from None
+        if (
+            not stat.S_ISREG(published_stat.st_mode)
+            or (published_stat.st_dev, published_stat.st_ino) != identity
+        ):
+            try:
+                cls._unlink_if_same_file(destination, identity)
+            except OSError:
+                pass
+            raise LilaStoreIntegrityError(
+                "Lila publication did not preserve the source file"
+            )
+        return identity
 
     @staticmethod
     def _fsync_file(path: Path) -> None:

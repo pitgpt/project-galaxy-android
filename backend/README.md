@@ -100,3 +100,8 @@ Production uses a shared Redis-backed atomic minute and daily credential-issuanc
 Request logs include only request ID, method, path, status and duration. Authorization headers, request/response bodies, user IDs and provider secrets are deliberately excluded.
 
 Run tests with `pytest`.
+
+
+### Atomic no-replace publication
+
+The backup database, signed manifest and restored database are published with same-directory hard links. This is an atomic create-if-absent operation: a destination created after preflight is never replaced, and unsupported hard-link filesystems fail closed. Rollback checks device/inode identity before removing a path. Temporary links are removed before the destination directory is fsynced. Three backend regressions cover a competing writer at each final path.

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from galaxy_backend.lila_core import sqlite_store as sqlite_store_module
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
@@ -1328,6 +1329,65 @@ def test_backup_restore_rejects_database_tampering_and_never_overwrites(tmp_path
     with pytest.raises(LilaStoreIntegrityError):
         run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
     assert not restored_path.exists()
+
+
+@pytest.mark.parametrize(
+    "publication_target",
+    ("backup-database", "backup-manifest", "restore-database"),
+)
+def test_backup_restore_publication_rejects_target_created_after_preflight(
+    tmp_path, monkeypatch, publication_target
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="publication-race",
+        user_message="backup publication question",
+        assistant_message="backup publication answer",
+    ))
+
+    if publication_target == "restore-database":
+        run(store.create_backup(backup_path))
+        target = restored_path
+    elif publication_target == "backup-manifest":
+        target = Path(f"{backup_path}.manifest.json")
+    else:
+        target = backup_path
+
+    sentinel = b"created by a competing writer"
+    original_link = sqlite_store_module.os.link
+    injected = False
+
+    def create_competing_target(source, destination, *args, **kwargs):
+        nonlocal injected
+        if Path(destination) == target and not injected:
+            target.write_bytes(sentinel)
+            injected = True
+        return original_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(
+        sqlite_store_module.os, "link", create_competing_target
+    )
+
+    with pytest.raises(FileExistsError):
+        if publication_target == "restore-database":
+            run(SqliteLilaStore.restore_backup(
+                backup_path, restored_path, KEY
+            ))
+        else:
+            run(store.create_backup(backup_path))
+
+    assert injected is True
+    assert target.read_bytes() == sentinel
+    if publication_target == "backup-database":
+        assert not Path(f"{backup_path}.manifest.json").exists()
+    if publication_target == "backup-manifest":
+        assert not backup_path.exists()
+    assert not tuple(tmp_path.glob(f".{backup_path.name}.*.tmp"))
+    assert not tuple(tmp_path.glob(f".{restored_path.name}.*.restore.tmp"))
 
 
 def test_backup_rejects_non_private_destination_directory(tmp_path):
