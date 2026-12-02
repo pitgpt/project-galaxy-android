@@ -1,11 +1,14 @@
 # Component: Galaxy Backend
 
-## Live Lila Core provider E2E — 2026-12-02
+## LM Studio headless provider E2E — local model-key resolution — 2026-12-02
 
-- Backend CI exercises the same production FastAPI composition root with real local inference services: Ollama, pinned llama.cpp, and now LM Studio's official headless llmster runtime.
-- The LM Studio test binds only to `127.0.0.1:1234`, uses a small CPU GGUF model, and checks `GET /v1/models` plus two `POST /v1/chat/completions` requests through the owner-authenticated Core API.
-- It also checks provider/model selection, application recreation against the same SQLite store with AES-GCM-protected content, and cross-owner conversation isolation. Diagnostics are restricted to request metadata; prompts, headers and secrets are not logged.
-- The feature branch is explicitly included in the Backend CI push trigger; workflow-file changes also trigger the backend-only PR check. The exact-head run remains the acceptance gate. Android/Windows workflows are not used as gates and remain **DEFERRED / NOT TESTED**.
+- Backend CI uses the same production FastAPI composition root with real local inference services: Ollama, pinned llama.cpp and the official LM Studio llmster runtime.
+- The prior exact-head run [#46873078540](https://github.com/pitgpt/project-galaxy-android/actions/runs/46873078540) passed backend regression, Ollama E2E and llama.cpp E2E, then failed during LM Studio model loading. The imported GGUF was present, but the workflow supplied the Hub slug where `lms load` expects a local model key.
+- The workflow now reads `lms ls --json`, resolves the unique local key by the pinned repository-relative GGUF path and loads it with a fixed API identifier. The server remains bound to `127.0.0.1:1234`.
+- The existing parameterized Core E2E verifies `GET /v1/models`, two `POST /v1/chat/completions` requests through authenticated Core turns, model selection, encrypted SQLite persistence across application recreation and cross-owner isolation. Request diagnostics capture route metadata only; prompts, headers and secrets are not logged.
+- The resolver and its six unit regressions are included in the backend regression suite. The corrected exact-head Backend CI is pending; live LM Studio acceptance is not yet claimed. Android/Windows remain **DEFERRED / NOT TESTED**.
+
+## Назначение
 
 ## Назначение
 

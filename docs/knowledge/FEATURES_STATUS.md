@@ -1,12 +1,13 @@
-## LM Studio headless provider E2E — second provisioning failure and deterministic import — 2026-12-02
+## LM Studio headless provider E2E — resolve the imported local model key — 2026-12-02
 
 - Implemented in the existing Draft PR #147 branch `feature/lila-memory-consolidation-review-api`; no second Core or provider adapter is introduced.
-- Exact-head Backend CI [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) failed because an unqualified `lms get` query returned `No staff picks found`.
-- After changing to the qualified Hub slug, exact-head Backend CI [#46871214343](https://github.com/pitgpt/project-galaxy-android/actions/runs/46871214343) still failed: llmster could not resolve `lmstudio-community/qwen2.5-0.5b-instruct-gguf` as an LM Studio Hub artifact. The official archive SHA-512 and bootstrap passed; the LM Studio E2E was skipped.
-- Both runs passed backend regression, authenticated live Ollama and authenticated live llama.cpp E2E. They do **not** establish live LM Studio acceptance.
-- This commit switches to deterministic provisioning: fetch the Q4_K_M GGUF from a pinned Hugging Face commit, verify the published SHA-256, import with the documented `lms import --user-repo ... --copy --yes` path, and load the imported repository under the stable API identifier. API binding remains loopback-only at `127.0.0.1:1234`.
-- The next exact-head Backend CI must prove the imported model is exposed by `/v1/models` and that the authenticated production-composition LM Studio scenario completes. No live LM Studio pass is claimed yet.
+- Exact-head Backend CI [#46873078540](https://github.com/pitgpt/project-galaxy-android/actions/runs/46873078540) failed on prior HEAD `1bec48fcbe8ab10b9fa70ab4f31ffae67da9b8c9`. The pinned GGUF download, SHA-256 verification and `lms import --user-repo ... --copy --yes` succeeded, but `lms load` received the repository slug instead of the downloaded model key. LM Studio displayed the actual local key `qwen2.5-0.5b-instruct` and opened an interactive prompt; the E2E step was skipped.
+- The workflow now runs `lms ls --json`, resolves the single LLM whose path exactly matches the pinned repository and GGUF file, and passes its `modelKey` to `lms load`. The stable API alias remains `qwen2.5-0.5b-lmstudio`; server binding remains loopback-only.
+- Added `backend/scripts/resolve_lmstudio_model_key.py` and six focused regressions in `backend/tests/test_resolve_lmstudio_model_key.py`. The resolver fails closed on missing/ambiguous matches and never guesses a model.
+- The backend regression suite and live Ollama/llama.cpp E2E passed on the failed predecessor HEAD. The corrected exact-head Backend CI must still prove LM Studio model loading, `/v1/models`, authenticated chat, restart persistence and owner isolation.
 - **Android and Windows remain DEFERRED / NOT TESTED** by explicit user decision.
+
+# Features Status
 
 # Features Status
 

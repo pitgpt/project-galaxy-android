@@ -1,14 +1,14 @@
 # Component: Lila Core
 
-## LM Studio headless provider E2E harness — provisioning correction pending — 2026-12-02
+## LM Studio headless provider E2E — local model-key resolution — 2026-12-02
 
-- The existing provider-neutral Core scenario is parameterized for llama.cpp and LM Studio and exercises the production composition root, RS256 JWT/JWKS authentication, provider registration/probe, model discovery/selection, two chat turns, encrypted SQLite history after application recreation and cross-owner isolation.
-- Exact-head Backend CI [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) on `400afa1` first failed because an unqualified `lms get` search returned `No staff picks found`.
-- The qualified Hub lookup was then tried in exact-head Backend CI [#46871214343](https://github.com/pitgpt/project-galaxy-android/actions/runs/46871214343) on HEAD `d7d7f63d253f1fb8e456a2635019641e99ffeb49`. llmster installation and SHA-512 verification succeeded, but LM Studio Hub could not resolve the Hugging Face repository as a Hub artifact (`The artifact does not exist or you do not have permission to read it`). The LM Studio E2E was skipped.
-- Both attempts passed the complete backend regression suite and authenticated live Ollama and llama.cpp E2E. Neither attempt proves live LM Studio chat.
-- The next correction avoids the Hub resolver: download the GGUF from the pinned Hugging Face revision `d8dc53377e0d212b0f11bcdd11a887f2d5a441f7`, verify SHA-256 `4ab6ab538aa4b9c9e4acab5795eb3c0c9e4453a775af740f57b985c79a5ed95f`, import with `lms import --user-repo ... --copy --yes`, then load the imported repository under stable API identifier `qwen2.5-0.5b-lmstudio`.
-- This uses the documented local GGUF import path and keeps the model file pinned and independently checksummed. The new exact-head Backend CI must still confirm model discovery, authenticated chat, restart persistence and owner isolation.
-- This is a Linux llmster service check, not validation of the user's Windows LM Studio desktop. Android/Windows client tests remain **DEFERRED / NOT TESTED**.
+- The existing provider-neutral Core scenario remains parameterized for llama.cpp and LM Studio. It exercises the production composition root, RS256 JWT/JWKS authentication, provider registration/probe, model discovery/selection, two real chat turns, encrypted SQLite history after application recreation and cross-owner isolation.
+- Exact-head Backend CI [#46873078540](https://github.com/pitgpt/project-galaxy-android/actions/runs/46873078540) failed on prior HEAD `1bec48fcbe8ab10b9fa70ab4f31ffae67da9b8c9` because `lms load` was passed the Hugging Face repository slug. Import had succeeded; the CLI exposed the actual local key `qwen2.5-0.5b-instruct` and then waited at an interactive prompt.
+- LM Studio documents `lms ls --json` as the machine-readable downloaded-model listing and `lms load <model_key>` as the load contract. The workflow now resolves `modelKey` by exact imported GGUF path, then loads that key under the stable API identifier `qwen2.5-0.5b-lmstudio`.
+- Added a small CI-only resolver and six unit regressions. It ignores embedding models and rejects missing, ambiguous or keyless matches rather than selecting an arbitrary model.
+- The exact-head Backend CI for the corrected commit must still prove LM Studio provisioning, loopback `/v1/models`, authenticated Core chat, history/model-selection persistence and owner isolation. No LM Studio live pass is claimed until that run is terminal PASS.
+- This is Linux llmster service evidence, not validation of the user's Windows LM Studio desktop. Android/Windows client tests remain **DEFERRED / NOT TESTED**.
+
 
 ## Review-only Memory Engine consolidation planner — 2026-12-02
 

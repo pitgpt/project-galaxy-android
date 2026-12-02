@@ -1,0 +1,61 @@
+import pytest
+
+from scripts.resolve_lmstudio_model_key import resolve_model_key
+
+
+EXPECTED_PATH = (
+    "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/"
+    "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+)
+
+
+def model(**overrides):
+    return {
+        "type": "llm",
+        "modelKey": "qwen2.5-0.5b-instruct",
+        "path": EXPECTED_PATH,
+        **overrides,
+    }
+
+
+def test_resolves_local_model_key_from_exact_imported_path():
+    payload = [
+        {"type": "embedding", "modelKey": "embedding", "path": EXPECTED_PATH},
+        model(),
+        model(modelKey="unrelated", path="other/model/file.gguf"),
+    ]
+
+    assert resolve_model_key(payload, EXPECTED_PATH) == "qwen2.5-0.5b-instruct"
+
+
+def test_accepts_wrapped_listing_and_absolute_model_path():
+    payload = {
+        "models": [
+            model(
+                path="/home/runner/.lmstudio/models/"
+                + EXPECTED_PATH.replace("/", "\\")
+            )
+        ]
+    }
+
+    assert resolve_model_key(payload, EXPECTED_PATH) == "qwen2.5-0.5b-instruct"
+
+
+def test_rejects_missing_model_without_guessing():
+    with pytest.raises(ValueError, match="found 0"):
+        resolve_model_key([model(path="other/model.gguf")], EXPECTED_PATH)
+
+
+def test_rejects_ambiguous_duplicate_paths():
+    with pytest.raises(ValueError, match="found 2"):
+        resolve_model_key([model(), model(modelKey="duplicate")], EXPECTED_PATH)
+
+
+def test_rejects_matching_entry_without_key():
+    with pytest.raises(ValueError, match="no model key"):
+        resolve_model_key([model(modelKey="")], EXPECTED_PATH)
+
+
+def test_rejects_parent_relative_expected_path():
+    with pytest.raises(ValueError, match="relative path"):
+        resolve_model_key([model()], "../outside/model.gguf")

@@ -1,5 +1,14 @@
 # Knowledge Base Changelog
 
+
+## 2026-12-02 — resolve LM Studio imported model key non-interactively
+
+- Exact-head Backend CI [#46873078540](https://github.com/pitgpt/project-galaxy-android/actions/runs/46873078540) passed the full backend regression suite, authenticated Ollama E2E and authenticated llama.cpp E2E, but failed at LM Studio loading because the workflow passed a Hub repository slug instead of the local model key returned by `lms ls`.
+- Added `backend/scripts/resolve_lmstudio_model_key.py` and six regressions. The resolver selects exactly one LLM by the pinned imported GGUF path and fails closed on missing/ambiguous matches.
+- Updated the Backend CI to parse `lms ls --json` and load its actual `modelKey`; the stable OpenAI-compatible API identifier and loopback binding are unchanged.
+- References: [LM Studio `lms ls`](https://lmstudio.ai/docs/cli/local-models/ls), [`lms load`](https://lmstudio.ai/docs/cli/local-models/load), [`lms import`](https://lmstudio.ai/docs/cli/local-models/import). The GGUF remains pinned to revision `d8dc53377e0d212b0f11bcdd11a887f2d5a441f7` with SHA-256 `4ab6ab538aa4b9c9e4acab5795eb3c0c9e4453a775af740f57b985c79a5ed95f`.
+- The corrected exact-head Backend CI must still complete before LM Studio is marked tested. Android and Windows remain DEFERRED / NOT TESTED.
+
 ## 2026-12-02 — switch LM Studio E2E provisioning to pinned GGUF import
 
 - The first exact-head attempt [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) failed because an unqualified `lms get` search returned `No staff picks found`.
