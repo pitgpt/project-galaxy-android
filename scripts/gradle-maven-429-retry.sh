@@ -11,6 +11,17 @@ log_file="$(mktemp "${TMPDIR:-/tmp}/lila-gradle-maven-429.XXXXXX")"
 chmod 600 "$log_file"
 trap 'rm -f "$log_file"' EXIT
 
+is_pinned_sqlcipher_artifact_resolution_miss() {
+  local candidate_log="$1"
+
+  # SQLCipher 4.20.0 is a published Maven Central release, but a transient
+  # repository/edge miss can be rendered by Gradle as "Could not find" without
+  # preserving the underlying HTTP status. Retry only this exact pinned POM;
+  # unrelated or changed coordinates still fail immediately.
+  grep -Fq 'Could not find net.zetetic:sqlcipher-android:4.20.0' "$candidate_log" &&
+    grep -Fq 'https://repo.maven.apache.org/maven2/net/zetetic/sqlcipher-android/4.20.0/sqlcipher-android-4.20.0.pom' "$candidate_log"
+}
+
 is_robolectric_runtime_artifact_fetch_failure() {
   local candidate_log="$1"
 
@@ -54,6 +65,8 @@ for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
   if grep -Fq 'repo.maven.apache.org/maven2/' "$log_file" &&
      grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
     retry_reason="Maven Central HTTP 429 detected during Gradle dependency resolution"
+  elif is_pinned_sqlcipher_artifact_resolution_miss "$log_file"; then
+    retry_reason="Maven Central did not resolve the verified SQLCipher Android 4.20.0 POM"
   elif is_robolectric_runtime_artifact_fetch_failure "$log_file"; then
     retry_reason="Robolectric runtime artifact download failed with HttpURLConnection IOException"
   else
