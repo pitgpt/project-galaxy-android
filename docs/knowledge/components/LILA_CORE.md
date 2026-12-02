@@ -1,19 +1,18 @@
 # Component: Lila Core
 
 
-## Live authenticated memory backfill through Android/Core — 2026-12-02
+## Live Android/Core Memory Engine E2E and instrumentation repair — 2026-12-02
 
-Draft PR #145 HEAD `341f0142f68bed31bfd8ffe24e29774167ae305a` extends the existing schema-v10 Memory Engine. No second Core, store, transport or worker is added.
+Draft PR #145 current HEAD: 3a32dd4e74bf6210dae167822c84dcf81e2f1bbe, OPEN / Draft, **62 ahead / 0 behind** #132 HEAD f0fb9f74a7cc64759e54190c272946d3ad795e21. No second Core, memory store, transport or worker is added.
 
-- The existing API 33 live companion test creates two unique memory records through `HttpLilaMemoryClient`, reusing the authenticated `HttpLilaProviderCatalog.requestJson` transport and the same verified JWT as Core chat.
-- It reads the owner/profile checkpoint, explicitly runs one bounded batch of 16, asserts 2 scanned / 2 embedded / 0 skipped and COMPLETE state, reads the durable checkpoint again, repeats POST to verify completed work is idempotent and reports zero new records, then searches for an indexed record.
-- The isolated test composition configures the existing `ManagedEmbeddingAdapter` for local native Ollama `/api/embed`, dedicated model `nomic-embed-text`, explicit 768 dimensions and a 120-second timeout. The workflow downloads the model in the isolated Ollama container; no client-supplied provider profile or API key is accepted.
-- The shell validates a real `POST 127.0.0.1:11434/api/embed` provider request after the Android test. Diagnostics contain only method, port and path; they never capture request bodies, memory content, tokens, vectors or provider responses.
-- Unique test memory records are deleted in `finally`; the backend database and model runtimes are ephemeral to the CI job.
-- The first exact-head Android run on `616e7f3d` exposed a JVM `MethodTooLargeException` in the generated suspend method. The backfill scenario is now a separate suspend helper in `341f0142`; current exact-head Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS.
-- Previous Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) passed 387 tests, 2 skipped and 1 warning on `616e7f3d`. Its Android run [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) passed unit/backend/Windows/ComfyUI jobs but failed instrumentation at compile time; do not treat it as current-head evidence.
-- PR #145 remains OPEN / Draft, not merged. No production or physical-device backfill is claimed.
-
+- The existing API 33 live companion test uses authenticated HttpLilaMemoryClient through the existing HttpLilaProviderCatalog.requestJson transport and the same verified JWT boundary as Core chat.
+- It creates two unique owner-scoped memories, reads the durable checkpoint, explicitly runs one batch of at most 16, asserts 2 scanned / 2 embedded / 0 skipped and COMPLETE, verifies a repeated completed POST performs zero new work, and searches for an indexed record.
+- The isolated Core composition configures the existing ManagedEmbeddingAdapter against native Ollama /api/embed, dedicated nomic-embed-text, and explicit 768 dimensions. The shell checks route-only evidence for a real POST to port 11434; no request body, memory content, credentials, provider response or vector is captured. Test-owned memories are deleted in cleanup.
+- Exact-head Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) on superseded 341f0142 failed instrumentation and live E2E compilation with MethodTooLargeException. The large coroutine test has now been split into a short orchestrator and separate suspend scenario methods for provider/chat, fallback, memory backfill, ComfyUI image storage and independent SQLCipher reopen.
+- The independent Room reopen builder now includes GalaxyDatabaseFactory.MIGRATION_6_7, matching GalaxyDatabase.version = 7 and the assistant identity-revision column.
+- Current exact-head Backend CI [#46781319081](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319081) and Android CI [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) are PENDING on 3a32dd4e; no PASS is claimed before all required jobs reach terminal status.
+- Previous Backend CI [#46772799532](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799532) passed on superseded 616e7f3d; previous Android run [#46772799575](https://github.com/pitgpt/project-galaxy-android/actions/runs/46772799575) failed instrumentation and is not current-head evidence.
+- PR #145 remains OPEN / Draft and is not merged. No production or physical-device backfill is claimed.
 
 
 ## Isolated memory backfill API/control and provider budgets — 2026-12-01
