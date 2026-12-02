@@ -103,6 +103,16 @@ object GalaxyDatabaseFactory {
         }
     }
 
+    val MIGRATION_6_7 = object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "ALTER TABLE conversation_messages ADD COLUMN identityRevision TEXT " +
+                    "CHECK (identityRevision IS NULL OR (role = 'CHARACTER' AND length(identityRevision) = 64 " +
+                    "AND identityRevision NOT GLOB '*[^0-9a-f]*'))"
+            )
+        }
+    }
+
     private val encryptor = PlaintextDatabaseEncryptor()
 
     @Volatile
@@ -164,7 +174,7 @@ object GalaxyDatabaseFactory {
                     )
                         .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                         .openHelperFactory(ZeroizingSqlCipherOpenHelperFactory(passphraseProvider))
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                         .build()
                 },
                 openDatabase = { database -> database.openHelper.writableDatabase },

@@ -1,10 +1,10 @@
 package com.pitgpt.galaxy.core.model
 
 /**
- * A portable description of an AI character.
+ * A local Galaxy presentation profile for a conversation and its avatar.
  *
- * Keep character identity separate from the app engine so characters can
- * eventually be installed, exported, and shared independently.
+ * Lila Core owns the canonical identity used by connected model turns.
+ * [personaDefinition] is retained as local profile metadata and is not sent to Core.
  */
 data class CharacterProfile(
     val id: String,

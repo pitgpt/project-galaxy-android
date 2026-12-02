@@ -274,6 +274,12 @@ def _set_minimal_development_settings_environment(monkeypatch):
         "LILA_PROVIDER_API_KEY",
         "LILA_PROVIDER_API_KEY_FILE",
         "LILA_LOCAL_PROVIDER_PORTS",
+        "LILA_MEMORY_EMBEDDING_PROVIDER_TYPE",
+        "LILA_MEMORY_EMBEDDING_BASE_URL",
+        "LILA_MEMORY_EMBEDDING_MODEL_ID",
+        "LILA_MEMORY_EMBEDDING_DIMENSIONS",
+        "LILA_MEMORY_EMBEDDING_API_KEY",
+        "LILA_MEMORY_EMBEDDING_API_KEY_FILE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -384,4 +390,43 @@ def test_settings_reject_invalid_operator_local_provider_ports(monkeypatch, valu
     monkeypatch.setenv("LILA_LOCAL_PROVIDER_PORTS", value)
 
     with pytest.raises(RuntimeError, match="LILA_LOCAL_PROVIDER_PORTS"):
+        Settings.from_env()
+
+
+
+def test_settings_parse_exact_memory_embedding_dimensions_for_backfill(monkeypatch, tmp_path):
+    from galaxy_backend.config import Settings
+
+    _set_minimal_development_settings_environment(monkeypatch)
+    monkeypatch.setenv("LILA_DATABASE_PATH", str(tmp_path / "lila.sqlite3"))
+    monkeypatch.setenv("LILA_STORAGE_ENCRYPTION_KEY", "ab" * 32)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_PROVIDER_TYPE", "local")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_BASE_URL", "http://127.0.0.1:1234/v1")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_MODEL_ID", "nomic-embed-text")
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_DIMENSIONS", "768")
+
+    settings = Settings.from_env()
+
+    assert settings.lila_memory_embedding_dimensions == 768
+    assert "LILA_MEMORY_EMBEDDING_DIMENSIONS" not in repr(settings)
+
+
+@pytest.mark.parametrize("value", ["0", "4097", "1.5", "１２８", "-2"])
+def test_settings_reject_invalid_memory_embedding_dimensions(monkeypatch, value):
+    from galaxy_backend.config import Settings
+
+    _set_minimal_development_settings_environment(monkeypatch)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_DIMENSIONS", value)
+
+    with pytest.raises(RuntimeError, match="LILA_MEMORY_EMBEDDING_DIMENSIONS"):
+        Settings.from_env()
+
+
+def test_memory_backfill_dimensions_require_a_complete_embedding_profile(monkeypatch):
+    from galaxy_backend.config import Settings
+
+    _set_minimal_development_settings_environment(monkeypatch)
+    monkeypatch.setenv("LILA_MEMORY_EMBEDDING_DIMENSIONS", "768")
+
+    with pytest.raises(RuntimeError, match="Lila memory embedding configuration requires"):
         Settings.from_env()

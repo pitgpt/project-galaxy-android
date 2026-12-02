@@ -5,7 +5,7 @@ import uuid
 from uuid import UUID
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -29,6 +29,9 @@ from .lila_core.contracts import (
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
+from .lila_core.embeddings import EmbeddingError, ManagedEmbeddingAdapter
+from .lila_core.semantic_memory import SemanticMemorySearch, merge_memory_rankings
+from .lila_core.identity import CanonicalIdentityRepository, IdentityRepository, IdentitySnapshot
 from .lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -39,7 +42,14 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryCorrectionConflict,
+    MemoryLink,
+    MemoryLinkTargetNotFound,
+    MemoryProvenance,
     MemorySnippet,
+    MemoryVectorBackfillLeaseLost,
+    MemoryVectorBackfillStatus,
+    StoredMemoryRecord,
 )
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
@@ -99,6 +109,10 @@ VOICE_ID_ALIASES = {
 
 
 MAX_REALTIME_SESSION_RESPONSE_BYTES = 16 * 1024
+LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE = 1
+LILA_MEMORY_BACKFILL_BATCHES_PER_DAY = 32
+LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE = 30
+LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY = 1_440
 
 
 async def _read_bounded_json_response(response: httpx.Response, max_bytes: int) -> Any:
@@ -141,11 +155,24 @@ class CreateSessionResponse(BaseModel):
 
 
 class LilaMemoryContentRequest(BaseModel):
-    """Owner-authenticated memory content; the identifier stays in the URL."""
+    """Owner-authenticated memory data; provenance is assigned by the server."""
 
     model_config = ConfigDict(extra="forbid")
 
     content: str = Field(min_length=1, max_length=4_000)
+    memory_type: Literal["episodic", "semantic", "identity", "procedural"] = "semantic"
+    status: Literal[
+        "confirmed",
+        "hypothesis",
+        "preference",
+        "stale",
+        "superseded",
+        "unreviewed",
+    ] = "unreviewed"
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    valid_from_epoch_millis: int | None = Field(default=None, ge=0)
+    valid_until_epoch_millis: int | None = Field(default=None, ge=0)
 
     @field_validator("content")
     @classmethod
@@ -162,6 +189,14 @@ class LilaMemoryUpsertResponse(BaseModel):
     saved: bool = True
 
 
+class LilaMemoryCorrectionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    previous_memory_id: str = Field(min_length=1, max_length=128)
+    memory_id: str = Field(min_length=1, max_length=128)
+    corrected: bool = True
+
+
 class LilaMemoryDeleteResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -169,10 +204,51 @@ class LilaMemoryDeleteResponse(BaseModel):
     deleted: bool
 
 
+class LilaMemorySearchItem(BaseModel):
+    """Stable public projection; internal memory metadata stays Core-owned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory_id: str = Field(min_length=1, max_length=128)
+    content: str = Field(min_length=1, max_length=4_000)
+
+
 class LilaMemorySearchResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    memories: list[MemorySnippet] = Field(default_factory=list, max_length=20)
+    memories: list[LilaMemorySearchItem] = Field(default_factory=list, max_length=20)
+
+
+class LilaMemoryBackfillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    batch_size: int = Field(default=16, ge=1, le=16)
+
+
+class LilaMemoryBackfillStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["not_started", "running", "busy", "complete"]
+    scanned_count: int = Field(ge=0)
+    remaining_count: int = Field(ge=0)
+    updated_at_epoch_millis: int = Field(ge=0)
+
+
+class LilaMemoryBackfillBatchResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["progressed", "busy", "complete"]
+    scanned_count: int = Field(default=0, ge=0)
+    embedded_count: int = Field(default=0, ge=0)
+    skipped_count: int = Field(default=0, ge=0)
+    complete: bool = False
+
+
+class LilaMemoryBackfillRunResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: LilaMemoryBackfillStatusResponse
+    batch: LilaMemoryBackfillBatchResponse
 
 
 def create_app(
@@ -183,6 +259,7 @@ def create_app(
     session_registry: Any | None = None,
     lila_core_service: CoreTurnService | None = None,
     lila_turn_rate_limiter: Any | None = None,
+    lila_turn_status_rate_limiter: Any | None = None,
     lila_history_reader: Any | None = None,
     lila_provider_adapter: OpenAICompatibleModelAdapter | None = None,
     lila_provider_registry: Any | None = None,
@@ -190,9 +267,13 @@ def create_app(
     lila_store: Any | None = None,
     lila_memory_reader: Any | None = None,
     lila_memory_writer: Any | None = None,
+    lila_memory_embedding_adapter: Any | None = None,
     lila_image_store: SqliteLilaImageStore | None = None,
     lila_image_service: LilaImageGenerationService | None = None,
     lila_image_read_rate_limiter: Any | None = None,
+    lila_memory_backfill_rate_limiter: Any | None = None,
+    lila_memory_backfill_api_rate_limiter: Any | None = None,
+    lila_identity_repository: IdentityRepository | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -266,6 +347,30 @@ def create_app(
                 app.state.settings.lila_turns_per_day,
             )
 
+        # Status reconciliation has its own per-user budget so a turn quota
+        # rejection cannot also block the read needed to recover a committed answer.
+        if app.state.settings.environment == "production":
+            app.state.lila_turn_status_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                app.state.settings.lila_turns_per_minute,
+                app.state.settings.lila_turns_per_day,
+                key_prefix="galaxy:lila:turn-status",
+            )
+        elif lila_turn_status_rate_limiter is not None:
+            app.state.lila_turn_status_rate_limiter = lila_turn_status_rate_limiter
+        elif app.state.redis is not None:
+            app.state.lila_turn_status_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                app.state.settings.lila_turns_per_minute,
+                app.state.settings.lila_turns_per_day,
+                key_prefix="galaxy:lila:turn-status",
+            )
+        else:
+            app.state.lila_turn_status_rate_limiter = InMemoryLilaTurnRateLimiter(
+                app.state.settings.lila_turns_per_minute,
+                app.state.settings.lila_turns_per_day,
+            )
+
         if app.state.settings.environment == "production":
             app.state.lila_image_read_rate_limiter = RedisLilaTurnRateLimiter(
                 app.state.redis,
@@ -288,10 +393,61 @@ def create_app(
                 app.state.settings.lila_image_reads_per_day,
             )
 
+        # Backfill performs provider egress, so it has a separate owner budget:
+        # at most one batch/minute and 32 batches/day (512 records at batch size 16).
+        if app.state.settings.environment == "production":
+            app.state.lila_memory_backfill_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill",
+            )
+        elif lila_memory_backfill_rate_limiter is not None:
+            app.state.lila_memory_backfill_rate_limiter = lila_memory_backfill_rate_limiter
+        elif app.state.redis is not None:
+            app.state.lila_memory_backfill_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill",
+            )
+        else:
+            app.state.lila_memory_backfill_rate_limiter = InMemoryLilaTurnRateLimiter(
+                LILA_MEMORY_BACKFILL_BATCHES_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_BATCHES_PER_DAY,
+            )
+
+        # Status/control calls are bounded independently from both chat turns and
+        # provider-egress batches. GET polling must remain available after chat quota
+        # exhaustion, while repeated busy/complete POSTs still have an API budget.
+        if app.state.settings.environment == "production":
+            app.state.lila_memory_backfill_api_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill-api",
+            )
+        elif lila_memory_backfill_api_rate_limiter is not None:
+            app.state.lila_memory_backfill_api_rate_limiter = lila_memory_backfill_api_rate_limiter
+        elif app.state.redis is not None:
+            app.state.lila_memory_backfill_api_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY,
+                key_prefix="galaxy:lila:memory-backfill-api",
+            )
+        else:
+            app.state.lila_memory_backfill_api_rate_limiter = InMemoryLilaTurnRateLimiter(
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_MINUTE,
+                LILA_MEMORY_BACKFILL_API_REQUESTS_PER_DAY,
+            )
+
         app.state.lila_store = lila_store
         app.state.lila_history_reader = lila_history_reader
         app.state.lila_memory_reader = lila_memory_reader or lila_store
         app.state.lila_memory_writer = lila_memory_writer or lila_store
+        app.state.lila_memory_embedding_adapter = lila_memory_embedding_adapter
+        app.state.lila_semantic_memory_search = None
         app.state.lila_provider_adapter = lila_provider_adapter
         app.state.lila_provider_registry = lila_provider_registry
         app.state.lila_image_store = lila_image_store
@@ -347,8 +503,42 @@ def create_app(
                 http_client_factory=app.state.lila_provider_http_client_factory,
                 local_allowed_ports=app.state.settings.lila_local_provider_ports,
             )
+            embedding_adapter = app.state.lila_memory_embedding_adapter
+            if (
+                embedding_adapter is None
+                and app.state.settings.lila_memory_embedding_is_configured
+            ):
+                embedding_config = OpenAICompatibleConfig(
+                    provider_id="memory-embedding",
+                    base_url=app.state.settings.lila_memory_embedding_base_url,
+                    model_id=app.state.settings.lila_memory_embedding_model_id,
+                    api_key=app.state.settings.lila_memory_embedding_api_key,
+                    timeout_seconds=app.state.settings.lila_memory_embedding_timeout_seconds,
+                    system_prompt=app.state.settings.lila_system_prompt,
+                )
+                embedding_adapter = ManagedEmbeddingAdapter(
+                    provider_type=str(app.state.settings.lila_memory_embedding_provider_type),
+                    config=embedding_config,
+                    http_client_factory=app.state.lila_provider_http_client_factory,
+                )
+            app.state.lila_memory_embedding_adapter = embedding_adapter
+            semantic_memory_search = None
+            if (
+                embedding_adapter is not None
+                and callable(getattr(app.state.lila_memory_reader, "load_recent_memories", None))
+            ):
+                semantic_memory_search = SemanticMemorySearch(
+                    app.state.lila_memory_reader,
+                    embedding_adapter,
+                )
+            app.state.lila_semantic_memory_search = semantic_memory_search
             app.state.lila_core_service = CoreTurnService(
-                ContextAssembler(store, store),
+                ContextAssembler(
+                    app.state.lila_history_reader,
+                    app.state.lila_memory_reader,
+                    app.state.lila_identity_repository,
+                    semantic_memory_search=semantic_memory_search,
+                ),
                 None,
                 store,
                 model_adapter_resolver=adapter_resolver,
@@ -391,7 +581,14 @@ def create_app(
     app.state.lila_image_store = lila_image_store
     app.state.lila_image_service = lila_image_service
     app.state.lila_image_read_rate_limiter = lila_image_read_rate_limiter
+    app.state.lila_memory_backfill_rate_limiter = lila_memory_backfill_rate_limiter
+    app.state.lila_memory_backfill_api_rate_limiter = lila_memory_backfill_api_rate_limiter
     app.state.lila_provider_http_client_factory = lila_provider_http_client_factory
+    app.state.lila_identity_repository = (
+        lila_identity_repository
+        if lila_identity_repository is not None
+        else CanonicalIdentityRepository()
+    )
 
     @app.middleware("http")
     async def request_logging(request: Request, call_next):
@@ -423,6 +620,39 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return request.app.state.authenticator.authenticate(authorization[7:])
+
+    def load_lila_identity_or_503(request: Request) -> IdentitySnapshot:
+        """Resolve and validate the canonical Core identity without fallback."""
+        repository: IdentityRepository | None = getattr(
+            request.app.state,
+            "lila_identity_repository",
+            None,
+        )
+        if repository is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila identity is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            )
+        try:
+            return IdentitySnapshot.model_validate(repository.get_primary_identity())
+        except Exception:
+            # Never substitute a generic, bundled, or provider-specific persona.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila identity is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+    @app.get("/v1/lila/identity", response_model=IdentitySnapshot)
+    async def get_lila_identity(
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        """Return the one Core-owned identity snapshot to an authenticated client."""
+        response.headers["Cache-Control"] = "no-store"
+        return load_lila_identity_or_503(request)
 
     @app.get("/health")
     async def health():
@@ -481,12 +711,7 @@ def create_app(
             next_before_sequence=next_cursor,
         )
 
-    async def require_lila_memory_component(
-        request: Request,
-        user_id: str,
-        *,
-        writer: bool,
-    ):
+    def get_lila_memory_component(request: Request, *, writer: bool):
         component = (
             request.app.state.lila_memory_writer
             if writer
@@ -497,6 +722,15 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Lila memory storage is not configured",
             )
+        return component
+
+    async def require_lila_memory_component(
+        request: Request,
+        user_id: str,
+        *,
+        writer: bool,
+    ):
+        component = get_lila_memory_component(request, writer=writer)
         try:
             await request.app.state.lila_turn_rate_limiter.check(user_id)
         except HTTPException:
@@ -508,6 +742,184 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from None
         return component
+
+    async def check_lila_memory_backfill_api_budget(request: Request, user_id: str) -> None:
+        try:
+            await request.app.state.lila_memory_backfill_api_rate_limiter.check(user_id)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Lila memory backfill API rate limit exceeded",
+                    headers=exc.headers,
+                ) from None
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+    def require_lila_memory_backfill_profile(request: Request):
+        settings = request.app.state.settings
+        semantic_search = request.app.state.lila_semantic_memory_search
+        embedding_adapter = request.app.state.lila_memory_embedding_adapter
+        dimensions = settings.lila_memory_embedding_dimensions
+        reader = request.app.state.lila_memory_reader
+        status_reader = getattr(reader, "get_memory_vector_backfill_status", None)
+        if (
+            semantic_search is None
+            or embedding_adapter is None
+            or type(dimensions) is not int
+            or not callable(status_reader)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill is not configured",
+            )
+        return semantic_search, embedding_adapter, dimensions, status_reader
+
+    def backfill_status_response(
+        snapshot: MemoryVectorBackfillStatus,
+    ) -> LilaMemoryBackfillStatusResponse:
+        return LilaMemoryBackfillStatusResponse(
+            state=snapshot.state,
+            scanned_count=snapshot.scanned_count,
+            remaining_count=snapshot.remaining_count,
+            updated_at_epoch_millis=snapshot.updated_at_epoch_millis,
+        )
+
+    @app.get(
+        "/v1/lila/memory/vector-backfill",
+        response_model=LilaMemoryBackfillStatusResponse,
+    )
+    async def get_lila_memory_vector_backfill_status(
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        get_lila_memory_component(request, writer=False)
+        await check_lila_memory_backfill_api_budget(request, user_id)
+        _, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
+        try:
+            snapshot = await status_reader(
+                principal_id=user_id,
+                provider_id=embedding_adapter.provider_id,
+                model_id=embedding_adapter.model_id,
+                dimensions=dimensions,
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill status is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        response.headers["Cache-Control"] = "no-store"
+        return backfill_status_response(snapshot)
+
+    @app.post(
+        "/v1/lila/memory/vector-backfill",
+        response_model=LilaMemoryBackfillRunResponse,
+    )
+    async def run_lila_memory_vector_backfill(
+        payload: LilaMemoryBackfillRequest,
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        get_lila_memory_component(request, writer=False)
+        await check_lila_memory_backfill_api_budget(request, user_id)
+        semantic_search, embedding_adapter, dimensions, status_reader = require_lila_memory_backfill_profile(request)
+        try:
+            current = await status_reader(
+                principal_id=user_id,
+                provider_id=embedding_adapter.provider_id,
+                model_id=embedding_adapter.model_id,
+                dimensions=dimensions,
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill status is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        # A completed or currently leased profile is idempotent and consumes no
+        # provider budget. The next explicit request resumes only an expired lease.
+        if current.state in {"busy", "complete"}:
+            batch_state = "busy" if current.state == "busy" else "complete"
+            response.headers["Cache-Control"] = "no-store"
+            return LilaMemoryBackfillRunResponse(
+                status=backfill_status_response(current),
+                batch=LilaMemoryBackfillBatchResponse(
+                    state=batch_state,
+                    complete=batch_state == "complete",
+                ),
+            )
+
+        try:
+            await request.app.state.lila_memory_backfill_rate_limiter.check(user_id)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Lila memory backfill budget exceeded",
+                    headers=exc.headers,
+                ) from None
+            raise
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        try:
+            batch = await semantic_search.backfill_once(
+                principal_id=user_id,
+                dimensions=dimensions,
+                batch_size=payload.batch_size,
+            )
+            snapshot = await status_reader(
+                principal_id=user_id,
+                provider_id=embedding_adapter.provider_id,
+                model_id=embedding_adapter.model_id,
+                dimensions=dimensions,
+            )
+        except MemoryVectorBackfillLeaseLost:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Lila memory changed while backfill was running; refresh status before continuing",
+            ) from None
+        except EmbeddingError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory embedding provider is temporarily unavailable",
+                headers={"Retry-After": "60"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory backfill is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        response.headers["Cache-Control"] = "no-store"
+        return LilaMemoryBackfillRunResponse(
+            status=backfill_status_response(snapshot),
+            batch=LilaMemoryBackfillBatchResponse(
+                state=batch.state,
+                scanned_count=batch.scanned_count,
+                embedded_count=batch.embedded_count,
+                skipped_count=batch.skipped_count,
+                complete=batch.complete,
+            ),
+        )
 
     @app.put(
         "/v1/lila/memories/{memory_id}",
@@ -526,7 +938,20 @@ def create_app(
             )
         writer = await require_lila_memory_component(request, user_id, writer=True)
         try:
-            memory = MemorySnippet(memory_id=memory_id, content=payload.content)
+            memory = MemorySnippet(
+                memory_id=memory_id,
+                content=payload.content,
+                memory_type=payload.memory_type,
+                status=payload.status,
+                confidence=payload.confidence,
+                importance=payload.importance,
+                provenance=MemoryProvenance(
+                    source="user_statement",
+                    recorded_at_epoch_millis=int(time.time() * 1000),
+                ),
+                valid_from_epoch_millis=payload.valid_from_epoch_millis,
+                valid_until_epoch_millis=payload.valid_until_epoch_millis,
+            )
         except ValidationError:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -541,6 +966,95 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from None
         return LilaMemoryUpsertResponse(memory_id=memory.memory_id, saved=True)
+
+    @app.post(
+        "/v1/lila/memories/{memory_id}/corrections",
+        response_model=LilaMemoryCorrectionResponse,
+    )
+    async def correct_lila_memory(
+        memory_id: str,
+        payload: LilaMemoryContentRequest,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory identifier is invalid",
+            )
+        if "memory_type" not in payload.model_fields_set:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="memory_type is required for a memory correction",
+            )
+        if payload.status == "superseded":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="A correction cannot itself be marked superseded",
+            )
+
+        writer = await require_lila_memory_component(request, user_id, writer=True)
+        corrected_memory_id = uuid.uuid4().hex
+        try:
+            replacement = MemorySnippet(
+                memory_id=corrected_memory_id,
+                content=payload.content,
+                memory_type=payload.memory_type,
+                status=payload.status,
+                confidence=payload.confidence,
+                importance=payload.importance,
+                provenance=MemoryProvenance(
+                    source="user_statement",
+                    recorded_at_epoch_millis=int(time.time() * 1000),
+                ),
+                valid_from_epoch_millis=payload.valid_from_epoch_millis,
+                valid_until_epoch_millis=payload.valid_until_epoch_millis,
+                links=(
+                    MemoryLink(
+                        target_memory_id=memory_id,
+                        relation="supersedes",
+                    ),
+                ),
+            )
+        except ValidationError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory correction is invalid",
+            ) from None
+
+        try:
+            corrected = await writer.correct_memory(
+                principal_id=user_id,
+                previous_memory_id=memory_id,
+                replacement=replacement,
+            )
+        except MemoryCorrectionConflict:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Lila memory has already been corrected",
+            ) from None
+        except MemoryLinkTargetNotFound:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Lila memory correction references an unavailable record",
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory storage is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+        if not corrected:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Lila memory not found",
+            )
+        return LilaMemoryCorrectionResponse(
+            previous_memory_id=memory_id,
+            memory_id=corrected_memory_id,
+            corrected=True,
+        )
 
     @app.get(
         "/v1/lila/memories/search",
@@ -559,7 +1073,37 @@ def create_app(
                 query=query.strip(),
                 limit=limit,
             )
-            memories = [MemorySnippet.model_validate(record) for record in records]
+            validated_memories = [
+                MemorySnippet.model_validate(record) for record in records
+            ]
+            semantic_search = request.app.state.lila_semantic_memory_search
+            if semantic_search is not None:
+                try:
+                    semantic_memories = await semantic_search.search(
+                        principal_id=user_id,
+                        query=query.strip(),
+                        limit=limit,
+                    )
+                    validated_memories = list(
+                        merge_memory_rankings(
+                            validated_memories,
+                            semantic_memories,
+                            limit=limit,
+                        )
+                    )
+                except EmbeddingError:
+                    # Keep lexical search available when the optional embedding
+                    # provider is unavailable or violates its response contract.
+                    pass
+            # Keep the existing public response contract stable. Provenance,
+            # confidence and links remain available inside Core context only.
+            memories = [
+                LilaMemorySearchItem(
+                    memory_id=memory.memory_id,
+                    content=memory.content,
+                )
+                for memory in validated_memories
+            ]
             return LilaMemorySearchResponse(memories=memories)
         except Exception:
             raise HTTPException(
@@ -567,6 +1111,39 @@ def create_app(
                 detail="Lila memory search is temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
+
+    @app.get(
+        "/v1/lila/memories/{memory_id}",
+        response_model=StoredMemoryRecord,
+    )
+    async def get_lila_memory(
+        memory_id: str,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory identifier is invalid",
+            )
+        reader = await require_lila_memory_component(request, user_id, writer=False)
+        try:
+            record = await reader.get_memory(
+                principal_id=user_id,
+                memory_id=memory_id,
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory storage is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Lila memory not found",
+            )
+        return record
 
     @app.delete(
         "/v1/lila/memories/{memory_id}",
@@ -940,6 +1517,9 @@ def create_app(
         user-triggered, rate-limited, and returns no generated text or provider
         diagnostics. Ambiguous post-send failures are never marked retry-safe.
         """
+        # Resolve the canonical identity before reading owner-scoped provider
+        # configuration or performing any provider egress.
+        identity = load_lila_identity_or_503(request)
         registry = await require_lila_provider_registry(request, user_id)
         try:
             record = await registry.get_provider(
@@ -993,6 +1573,7 @@ def create_app(
 
         context = AssembledContext(
             conversation_id="lila-provider-chat-test",
+            identity=identity,
             messages=(
                 ConversationMessage(
                     role="user",
@@ -1372,7 +1953,7 @@ def create_app(
         if not conversation_id.strip() or len(conversation_id) > 128:
             raise HTTPException(status_code=422, detail="Conversation ID is invalid")
         try:
-            await request.app.state.lila_turn_rate_limiter.check(user_id)
+            await request.app.state.lila_turn_status_rate_limiter.check(user_id)
         except HTTPException:
             raise
         except Exception:
@@ -1688,7 +2269,7 @@ def create_app(
         payload: CoreTurnRequest,
         request: Request,
         user_id: Annotated[str, Depends(current_user)],
-        idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
+        idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
     ):
         service: CoreTurnService | None = request.app.state.lila_core_service
         if service is None:
@@ -1708,8 +2289,6 @@ def create_app(
             ) from exc
 
         try:
-            if idempotency_key is None:
-                return await service.handle(payload, principal_id=user_id)
             return await service.handle(
                 payload,
                 principal_id=user_id,

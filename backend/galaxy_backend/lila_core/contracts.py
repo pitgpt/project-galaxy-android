@@ -79,6 +79,10 @@ class CoreTurnResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str = Field(min_length=1, max_length=128)
+    agent_id: Literal["lila.primary"] | None = None
+    identity_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    # Server-authored classification for canonical and pre-identity cached turns.
+    identity_provenance: Literal["canonical", "legacy_unattributed"] | None = None
     text: str = Field(min_length=1, max_length=12_000)
     emotion: Emotion = "neutral"
     avatar_events: list[AvatarEvent] = Field(default_factory=list)
@@ -91,6 +95,16 @@ class CoreTurnResponse(BaseModel):
         "primary_connection_unavailable",
         "primary_provider_unavailable",
     ] | None = None
+
+    @model_validator(mode="after")
+    def validate_identity_metadata(self):
+        if (self.agent_id is None) != (self.identity_revision is None):
+            raise ValueError("identity agent and revision must be supplied together")
+        if self.identity_provenance == "canonical" and self.agent_id is None:
+            raise ValueError("canonical identity provenance requires identity metadata")
+        if self.identity_provenance == "legacy_unattributed" and self.agent_id is not None:
+            raise ValueError("legacy identity provenance cannot claim canonical metadata")
+        return self
 
     @model_validator(mode="after")
     def validate_fallback_disclosure(self):
@@ -149,9 +163,12 @@ class ConversationHistoryItem(BaseModel):
         "primary_connection_unavailable",
         "primary_provider_unavailable",
     ] | None = None
+    identity_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def validate_fallback_disclosure(self):
+        if self.identity_revision is not None and self.role != "assistant":
+            raise ValueError("identity revision is only valid for assistant history")
         metadata = (
             self.fallback_from_provider_id,
             self.fallback_from_model_id,

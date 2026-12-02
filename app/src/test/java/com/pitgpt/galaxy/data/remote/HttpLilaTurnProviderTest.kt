@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 class HttpLilaTurnProviderTest {
     private val idempotencyKey = "00000000-0000-4000-8000-000000000201"
+    private val identityRevision = "676c3496851d40a5ca738ef96874f62b288e24e2a3a9fe56f99f95c3e319429d"
 
     @Test
     fun cancellationDisconnectsAnInFlightTurnConnection() = runBlocking {
@@ -61,6 +62,9 @@ class HttpLilaTurnProviderTest {
             JSONObject()
                 .put("conversation_id", "conversation-1")
                 .put("text", "Привет! Я Лила.")
+                .put("agent_id", "lila.primary")
+                .put("identity_revision", identityRevision)
+                .put("identity_provenance", "canonical")
                 .put("provider_id", "backup-provider")
                 .put("model_id", "backup-model")
                 .put("fallback_used", true)
@@ -79,6 +83,9 @@ class HttpLilaTurnProviderTest {
 
         assertEquals("conversation-1", result.conversationId)
         assertEquals("Привет! Я Лила.", result.text)
+        assertEquals("lila.primary", result.agentId)
+        assertEquals(identityRevision, result.identityRevision)
+        assertEquals(LilaIdentityProvenance.CANONICAL, result.identityProvenance)
         assertEquals("backup-provider", result.providerId)
         assertEquals("backup-model", result.modelId)
         assertEquals("backup-provider · backup-model", result.displayModel)
@@ -96,6 +103,134 @@ class HttpLilaTurnProviderTest {
         assertEquals("conversation-1", request.getString("conversation_id"))
         assertEquals("Привет", request.getString("message"))
         assertFalse(request.has("principal_id"))
+    }
+
+
+    @Test
+    fun acceptsExplicitLegacyUnattributedCachedTurnWithoutInventingIdentity() = runBlocking {
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns"),
+            200,
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Сохранённый ответ до канонической идентичности")
+                .put("identity_provenance", "legacy_unattributed")
+                .toString()
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+
+        val result = provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+
+        assertEquals(null, result.agentId)
+        assertEquals(null, result.identityRevision)
+        assertEquals(LilaIdentityProvenance.LEGACY_UNATTRIBUTED, result.identityProvenance)
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
+    fun reconcilesLegacyCompletedTurnStatusWithoutInventingIdentity() = runBlocking {
+        val conversationId = "00000000-0000-4000-8000-000000000304"
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/conversations/$conversationId/turns/$idempotencyKey"),
+            200,
+            JSONObject()
+                .put("conversation_id", conversationId)
+                .put("status", "completed")
+                .put(
+                    "response",
+                    JSONObject()
+                        .put("conversation_id", conversationId)
+                        .put("text", "Сохранённый старый ответ")
+                        .put("identity_provenance", "legacy_unattributed")
+                )
+                .toString()
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+
+        val reconciliation = provider.getTurnStatus(conversationId, idempotencyKey)
+
+        assertEquals(LilaTurnStatus.COMPLETED, reconciliation?.status)
+        assertEquals(null, reconciliation?.result?.agentId)
+        assertEquals(null, reconciliation?.result?.identityRevision)
+        assertEquals(
+            LilaIdentityProvenance.LEGACY_UNATTRIBUTED,
+            reconciliation?.result?.identityProvenance
+        )
+        assertEquals("GET", connection.requestMethod)
+        assertTrue(connection.disconnected)
+    }
+
+
+    @Test
+    fun rejectsTurnResponseWithMissingOrInvalidCanonicalIdentityMetadata() = runBlocking {
+        val invalidPayloads = listOf(
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Ответ без идентичности"),
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Ответ с чужой идентичностью")
+                .put("agent_id", "another.agent")
+                .put("identity_revision", identityRevision),
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Ответ с некорректной revision")
+                .put("agent_id", "lila.primary")
+                .put("identity_revision", "not-a-sha256-digest"),
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Legacy marker cannot claim a current identity")
+                .put("identity_provenance", "legacy_unattributed")
+                .put("agent_id", "lila.primary")
+                .put("identity_revision", identityRevision),
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("text", "Unknown identity provenance")
+                .put("identity_provenance", "unverified"),
+        )
+
+        invalidPayloads.forEach { payload ->
+            val turn = FakeConnection(
+                URL("https://api.example.test/v1/lila/turns"),
+                200,
+                payload.toString()
+            )
+            val status = FakeConnection(
+                URL("https://api.example.test/v1/lila/conversations/conversation-1/turns/$idempotencyKey"),
+                200,
+                JSONObject()
+                    .put("conversation_id", "conversation-1")
+                    .put("status", "completed")
+                    .put(
+                        "response",
+                        JSONObject()
+                            .put("conversation_id", "conversation-1")
+                            .put("text", "Сохранённый ответ без проверенной идентичности")
+                    )
+                    .toString()
+            )
+            val provider = HttpLilaTurnProvider(
+                "https://api.example.test",
+                GalaxyAccessTokenProvider { "test-access-token" },
+                connectionFactory = { url -> if (url.path.endsWith("/$idempotencyKey")) status else turn }
+            )
+
+            val error = expectApiError {
+                provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+            }
+
+            assertTrue(error.message.orEmpty().contains("идентичность"))
+            assertTrue(turn.disconnected)
+            assertTrue(status.disconnected)
+        }
     }
 
     @Test
@@ -173,6 +308,85 @@ class HttpLilaTurnProviderTest {
     }
 
     @Test
+    fun reconcilesRateLimitedReplayToItsPreviouslyCommittedResponse() = runBlocking {
+        val turn = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns"),
+            429,
+            """{"detail":"Lila turn rate limit exceeded"}"""
+        )
+        val status = FakeConnection(
+            URL("https://api.example.test/v1/lila/conversations/conversation-1/turns/$idempotencyKey"),
+            200,
+            JSONObject()
+                .put("conversation_id", "conversation-1")
+                .put("status", "completed")
+                .put(
+                    "response",
+                    JSONObject()
+                        .put("conversation_id", "conversation-1")
+                        .put("text", "Ответ уже сохранён")
+                        .put("agent_id", "lila.primary")
+                        .put("identity_revision", identityRevision)
+                        .put("provider_id", "cloud-primary")
+                        .put("model_id", "model-a")
+                )
+                .toString()
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "supabase-access-token" },
+            connectionFactory = { url ->
+                if (url.path.endsWith("/$idempotencyKey")) status else turn
+            }
+        )
+
+        val result = provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+
+        assertEquals("Ответ уже сохранён", result.text)
+        assertEquals("lila.primary", result.agentId)
+        assertEquals(identityRevision, result.identityRevision)
+        assertEquals("cloud-primary", result.providerId)
+        assertEquals("model-a", result.modelId)
+        assertEquals("POST", turn.requestMethod)
+        assertEquals("GET", status.requestMethod)
+        assertEquals(idempotencyKey, turn.requestHeaders["Idempotency-Key"])
+        assertTrue(turn.disconnected)
+        assertTrue(status.disconnected)
+    }
+
+    @Test
+    fun preservesRateLimitWhenIdempotencyStatusDoesNotExist() = runBlocking {
+        val turn = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns"),
+            429,
+            """{"detail":"Lila turn rate limit exceeded"}"""
+        )
+        val status = FakeConnection(
+            URL("https://api.example.test/v1/lila/conversations/conversation-1/turns/$idempotencyKey"),
+            404,
+            """{"detail":"Not found"}"""
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "supabase-access-token" },
+            connectionFactory = { url ->
+                if (url.path.endsWith("/$idempotencyKey")) status else turn
+            }
+        )
+
+        val error = expectApiError {
+            provider.sendTurn("conversation-1", "Привет", idempotencyKey)
+        }
+
+        assertEquals(429, error.httpStatus)
+        assertTrue(error.message.orEmpty().contains("лимит", ignoreCase = true))
+        assertEquals("POST", turn.requestMethod)
+        assertEquals("GET", status.requestMethod)
+        assertTrue(turn.disconnected)
+        assertTrue(status.disconnected)
+    }
+
+    @Test
     fun readsCompletedTurnStatusWithoutPostingAnotherGeneration() = runBlocking {
         val status = FakeConnection(
             URL("https://api.example.test/v1/lila/conversations/00000000-0000-4000-8000-000000000501/turns/$idempotencyKey"),
@@ -185,6 +399,8 @@ class HttpLilaTurnProviderTest {
                     JSONObject()
                         .put("conversation_id", "00000000-0000-4000-8000-000000000501")
                         .put("text", "Ответ восстановлен")
+                        .put("agent_id", "lila.primary")
+                        .put("identity_revision", identityRevision)
                         .put("provider_id", "cloud-primary")
                         .put("model_id", "model-a")
                 )
@@ -200,6 +416,8 @@ class HttpLilaTurnProviderTest {
 
         assertEquals(LilaTurnStatus.COMPLETED, result?.status)
         assertEquals("Ответ восстановлен", result?.result?.text)
+        assertEquals("lila.primary", result?.result?.agentId)
+        assertEquals(identityRevision, result?.result?.identityRevision)
         assertEquals("cloud-primary", result?.result?.providerId)
         assertEquals("GET", status.requestMethod)
         assertTrue(status.requestBody.size() == 0)
@@ -292,6 +510,7 @@ class HttpLilaTurnProviderTest {
                             .put("content", "third").put("created_at_epoch_millis", 3000))
                         .put(JSONObject().put("sequence", 4).put("role", "assistant")
                             .put("content", "fourth").put("created_at_epoch_millis", 4000)
+                                .put("identity_revision", identityRevision)
                             .put("provider_id", "backup-provider").put("model_id", "backup-model")
                             .put("fallback_used", true)
                             .put("fallback_from_provider_id", "primary-provider")
@@ -333,12 +552,48 @@ class HttpLilaTurnProviderTest {
         assertEquals("primary-provider", history.last().fallbackFromProviderId)
         assertEquals("primary-model", history.last().fallbackFromModelId)
         assertEquals("primary_provider_unavailable", history.last().fallbackReason)
+        assertEquals(identityRevision, history.last().identityRevision)
         assertEquals(2, connections.size)
         assertEquals("GET", connections[0].requestMethod)
         assertEquals("Bearer test-access-token", connections[0].requestHeaders["Authorization"])
         assertTrue(connections[0].url.query.orEmpty().contains("limit=20"))
         assertTrue(connections[1].url.query.orEmpty().contains("before_sequence=3"))
         assertTrue(connections.all { it.disconnected })
+    }
+
+    @Test
+    fun historyRejectsIdentityRevisionOnUserMessagesAndMalformedAssistantDigests() = runBlocking {
+        val conversationId = "00000000-0000-4000-8000-000000000303"
+        val invalidMessages = listOf(
+            JSONObject()
+                .put("sequence", 1)
+                .put("role", "user")
+                .put("content", "user text")
+                .put("created_at_epoch_millis", 1_000)
+                .put("identity_revision", identityRevision),
+            JSONObject()
+                .put("sequence", 1)
+                .put("role", "assistant")
+                .put("content", "assistant text")
+                .put("created_at_epoch_millis", 1_000)
+                .put("identity_revision", "not-a-sha256-digest")
+        )
+
+        invalidMessages.forEach { message ->
+            val response = JSONObject()
+                .put("conversation_id", conversationId)
+                .put("messages", JSONArray().put(message))
+                .put("next_before_sequence", JSONObject.NULL)
+                .toString()
+            val provider = HttpLilaTurnProvider(
+                "https://api.example.test",
+                GalaxyAccessTokenProvider { "test-access-token" },
+                connectionFactory = { FakeConnection(it, 200, response) }
+            )
+
+            val error = expectApiError { provider.loadAllHistory(conversationId) }
+            assertTrue(error.message.orEmpty().contains("revision"))
+        }
     }
 
     @Test
@@ -496,6 +751,8 @@ class HttpLilaTurnProviderTest {
                     JSONObject()
                         .put("conversation_id", "conversation-1")
                         .put("text", "Ответ уже сохранён")
+                        .put("agent_id", "lila.primary")
+                        .put("identity_revision", identityRevision)
                         .put("provider_id", "cloud-primary")
                         .put("model_id", "model-a")
                 )
@@ -512,6 +769,8 @@ class HttpLilaTurnProviderTest {
         val result = provider.sendTurn("conversation-1", "Привет", idempotencyKey)
 
         assertEquals("Ответ уже сохранён", result.text)
+        assertEquals("lila.primary", result.agentId)
+        assertEquals(identityRevision, result.identityRevision)
         assertEquals("cloud-primary", result.providerId)
         assertEquals("model-a", result.modelId)
         assertEquals("POST", turn.requestMethod)

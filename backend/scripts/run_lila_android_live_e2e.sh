@@ -88,6 +88,12 @@ native_chat = any(
     item.get("port") == 11434 and item.get("path") == "/api/chat"
     for item in records
 )
+native_embeddings = any(
+    item.get("method") == "POST"
+    and item.get("port") == 11434
+    and item.get("path") == "/api/embed"
+    for item in records
+)
 llama_cpp_discovery = any(
     item.get("method") == "GET"
     and item.get("port") == 8080
@@ -100,12 +106,12 @@ llama_cpp_chat = any(
     and item.get("path") == "/v1/chat/completions"
     for item in records
 )
-if not native_chat or not llama_cpp_discovery or not llama_cpp_chat:
+if not native_chat or not native_embeddings or not llama_cpp_discovery or not llama_cpp_chat:
     raise SystemExit(
-        "Live provider routing did not reach native Ollama 11434 and llama.cpp "
-        "discovery/chat endpoints on 8080"
+        "Live provider routing did not reach native Ollama chat/embedding endpoints "
+        "on 11434 and llama.cpp discovery/chat endpoints on 8080"
     )
-print("Verified live model requests reached Ollama native 11434 and llama.cpp 8080")
+print("Verified live requests reached Ollama chat + embeddings and llama.cpp 8080")
 PY
 fi
 

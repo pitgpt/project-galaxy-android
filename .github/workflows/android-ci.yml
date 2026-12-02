@@ -68,6 +68,8 @@ jobs:
           java-version: '17'
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+      - name: Test merged-manifest backup verifier
+        run: python3 scripts/tests/verify-android-backup-manifest-test.py
       - name: Enable KVM group permissions
         if: hashFiles('app/src/androidTest/**/*') != ''
         run: |
@@ -83,6 +85,9 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: bash scripts/gradle-maven-429-retry.sh ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.notClass=com.pitgpt.galaxy.data.remote.LiveLilaCoreAndroidE2EInstrumentedTest
+      - name: Verify merged backup manifest wiring
+        if: always()
+        run: python3 scripts/verify-android-backup-manifest.py
       - name: Upload emulator diagnostics
         if: always() && hashFiles('app/src/androidTest/**/*') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -130,7 +135,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      RUN_LILA_ANDROID_E2E: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/feature/galaxy-lila-comfyui-full-integration') || (github.event_name == 'pull_request' && github.head_ref == 'feature/galaxy-lila-comfyui-full-integration') }}
+      # Run the full vertical E2E on the integration branch and PRs stacked directly on it.
+      RUN_LILA_ANDROID_E2E: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/feature/galaxy-lila-comfyui-full-integration') || (github.event_name == 'pull_request' && (github.head_ref == 'feature/galaxy-lila-comfyui-full-integration' || github.base_ref == 'feature/galaxy-lila-comfyui-full-integration')) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -176,6 +182,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
           docker exec lila-live-ollama ollama pull qwen2.5:0.5b
+          docker exec lila-live-ollama ollama pull nomic-embed-text
           docker exec lila-live-ollama ollama list
       - name: Run authenticated production-composition model E2E
         working-directory: backend
@@ -373,6 +380,8 @@ jobs:
           LILA_LIVE_COMFYUI_URL: http://127.0.0.1:8188
           LILA_LIVE_LLAMA_CPP_MODEL: qwen2.5-0.5b-llama-cpp
           LILA_LIVE_OLLAMA_MODEL: qwen2.5:0.5b
+          LILA_LIVE_OLLAMA_EMBEDDING_MODEL: nomic-embed-text
+          LILA_LIVE_OLLAMA_EMBEDDING_DIMENSIONS: "768"
           REDIS_URL: redis://127.0.0.1:6379/15
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:

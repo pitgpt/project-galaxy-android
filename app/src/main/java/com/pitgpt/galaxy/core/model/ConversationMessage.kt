@@ -12,5 +12,11 @@ data class ConversationMessage(
     val characterId: String,
     val role: MessageRole,
     val content: String,
-    val createdAtEpochMillis: Long
-)
+    val createdAtEpochMillis: Long,
+    val identityRevision: String? = null
+) {
+    init {
+        require(identityRevision == null || role == MessageRole.CHARACTER)
+        require(identityRevision == null || identityRevision.matches(Regex("^[a-f0-9]{64}$")))
+    }
+}

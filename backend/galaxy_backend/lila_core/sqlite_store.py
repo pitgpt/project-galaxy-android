@@ -14,8 +14,10 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import time
@@ -31,8 +33,17 @@ from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    IndexedMemoryCandidatePage,
+    MemoryCorrectionConflict,
+    MemoryLinkTargetNotFound,
     MemorySnippet,
+    MemoryVectorCursor,
+    MemoryVectorBackfillBatch,
+    MemoryVectorBackfillLeaseLost,
+    MemoryVectorBackfillResult,
+    MemoryVectorBackfillStatus,
     StoredConversationMessage,
+    StoredMemoryRecord,
 )
 
 
@@ -72,12 +83,30 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 7
+    _SCHEMA_VERSION = 10
     _NONCE_BYTES = 12
+    _MAX_MEMORY_VECTOR_DIMENSIONS = 4_096
+    _MAX_MEMORY_VECTOR_PROFILES = 4
     _MEMORY_BACKFILL_BATCH = 128
+    _MEMORY_VECTOR_BACKFILL_BATCH = 16
+    _MEMORY_VECTOR_BACKFILL_LEASE_MS = 5 * 60 * 1000
     _MAX_MEMORY_CANDIDATES = 256
     _MAX_MEMORY_TERMS = 256
     _MAX_QUERY_TERMS = 64
+    _MAX_SEMANTIC_CANDIDATES = 31
+    _MAX_INDEXED_SEMANTIC_CANDIDATES = 128
+    # Lexical relevance stays dominant; metadata provides a deterministic rerank.
+    _MEMORY_STATUS_RELEVANCE = {
+        "confirmed": 1.0,
+        "preference": 0.9,
+        "hypothesis": 0.65,
+        "unreviewed": 0.55,
+        "stale": 0.25,
+        "superseded": 0.10,
+    }
+    _MEMORY_LEXICAL_WEIGHT = 0.85
+    _MEMORY_METADATA_WEIGHT = 0.15
+    _MEMORY_EXPIRED_VALIDITY_WEIGHT = 0.60
 
     def __init__(self, database_path: str | Path, encryption_key: bytes) -> None:
         path = Path(database_path)
@@ -179,7 +208,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, 6, self._SCHEMA_VERSION}:
+                elif version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, self._SCHEMA_VERSION}:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -204,6 +233,62 @@ class SqliteLilaStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_lila_memory_terms_owner_memory "
                     "ON lila_memory_terms(owner_key, memory_key)"
+                )
+                # Version 9 adds a persistent semantic index. Profile and source
+                # identifiers are owner-bound HMACs; vector values remain encrypted.
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_memory_vectors (
+                        owner_key TEXT NOT NULL,
+                        memory_key TEXT NOT NULL,
+                        profile_key TEXT NOT NULL CHECK(
+                            length(profile_key)=64 AND profile_key NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        source_digest TEXT NOT NULL CHECK(
+                            length(source_digest)=64 AND source_digest NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        nonce BLOB NOT NULL CHECK(length(nonce)=12),
+                        ciphertext BLOB NOT NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY(owner_key, memory_key, profile_key),
+                        FOREIGN KEY(owner_key, memory_key)
+                            REFERENCES lila_memories(owner_key, memory_key)
+                            ON DELETE CASCADE
+                    ) WITHOUT ROWID"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lila_memory_vectors_owner_profile "
+                    "ON lila_memory_vectors(owner_key, profile_key, memory_key)"
+                )
+                # Version 10 stores only HMAC checkpoint/lease keys. The cursor is
+                # restartable and profile-scoped; no memory text or vector is copied here.
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_memory_vector_backfills (
+                        owner_key TEXT NOT NULL,
+                        profile_key TEXT NOT NULL CHECK(
+                            length(profile_key)=64 AND profile_key NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        cursor_memory_key TEXT CHECK(
+                            cursor_memory_key IS NULL OR (
+                                length(cursor_memory_key)=64
+                                AND cursor_memory_key NOT GLOB '*[^0-9a-f]*'
+                            )
+                        ),
+                        lease_digest TEXT CHECK(
+                            lease_digest IS NULL OR (
+                                length(lease_digest)=64
+                                AND lease_digest NOT GLOB '*[^0-9a-f]*'
+                            )
+                        ),
+                        lease_until_ms INTEGER,
+                        completed INTEGER NOT NULL CHECK(completed IN (0, 1)),
+                        scanned_count INTEGER NOT NULL CHECK(scanned_count >= 0),
+                        updated_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY(owner_key, profile_key),
+                        CHECK(
+                            (lease_digest IS NULL AND lease_until_ms IS NULL)
+                            OR (lease_digest IS NOT NULL AND lease_until_ms IS NOT NULL)
+                        )
+                    ) WITHOUT ROWID"""
                 )
                 # Version 3 stores encrypted, replayable results for authenticated
                 # idempotency keys. Raw keys, messages, and responses are never indexed.
@@ -235,6 +320,12 @@ class SqliteLilaStore:
                         assistant_sequence INTEGER NOT NULL CHECK(assistant_sequence > 0),
                         provider_id TEXT CHECK(provider_id IS NULL OR length(provider_id) BETWEEN 1 AND 64),
                         model_id TEXT CHECK(model_id IS NULL OR length(model_id) BETWEEN 1 AND 256),
+                        identity_revision TEXT CHECK(
+                            identity_revision IS NULL OR (
+                                length(identity_revision)=64
+                                AND identity_revision NOT GLOB '*[^0-9a-f]*'
+                            )
+                        ),
                         PRIMARY KEY(owner_key, conversation_key, assistant_sequence),
                         FOREIGN KEY(owner_key, conversation_key, assistant_sequence)
                             REFERENCES lila_messages(owner_key, conversation_key, sequence)
@@ -267,6 +358,23 @@ class SqliteLilaStore:
                         connection.execute(
                             f"ALTER TABLE lila_turn_metadata ADD COLUMN {column_name} {declaration}"
                         )
+
+                # Version 8 adds a non-secret SHA-256 identity revision to each
+                # assistant turn. ALTER TABLE is additive; legacy history remains intact.
+                metadata_columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(lila_turn_metadata)").fetchall()
+                }
+                if "identity_revision" not in metadata_columns:
+                    connection.execute(
+                        """ALTER TABLE lila_turn_metadata ADD COLUMN identity_revision TEXT
+                        CHECK(
+                            identity_revision IS NULL OR (
+                                length(identity_revision)=64
+                                AND identity_revision NOT GLOB '*[^0-9a-f]*'
+                            )
+                        )"""
+                    )
 
                 # Version 5 stores owner-managed provider configuration as authenticated ciphertext.
                 # Provider IDs and owner IDs are represented only by HMAC-derived indexes.
@@ -500,7 +608,7 @@ class SqliteLilaStore:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
                     "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason FROM lila_messages AS m "
+                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -512,7 +620,7 @@ class SqliteLilaStore:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
                     "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason FROM lila_messages AS m "
+                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -547,6 +655,7 @@ class SqliteLilaStore:
                         fallback_from_provider_id=row["fallback_from_provider_id"],
                         fallback_from_model_id=row["fallback_from_model_id"],
                         fallback_reason=row["fallback_reason"],
+                        identity_revision=row["identity_revision"],
                     )
                 )
             except Exception:
@@ -579,6 +688,20 @@ class SqliteLilaStore:
             hashlib.sha256,
         ).hexdigest()
         return owner_key, conversation_key, request_key, digest
+
+    @staticmethod
+    def _annotate_cached_identity_provenance(
+        response: CoreTurnResponse,
+    ) -> CoreTurnResponse:
+        """Classify pre-provenance encrypted replays without inventing identity."""
+        if response.identity_provenance is not None:
+            return response
+        provenance = (
+            "canonical"
+            if response.agent_id is not None and response.identity_revision is not None
+            else "legacy_unattributed"
+        )
+        return response.model_copy(update={"identity_provenance": provenance})
 
     async def reserve_idempotent_turn(
         self,
@@ -673,7 +796,7 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Stored Lila idempotency result failed validation") from None
         if response.conversation_id != conversation_id:
             raise LilaStoreIntegrityError("Stored Lila idempotency result belongs to another conversation")
-        return "completed", response
+        return "completed", self._annotate_cached_identity_provenance(response)
 
     def _reserve_idempotent_turn_sync(
         self,
@@ -737,7 +860,7 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Stored Lila idempotency result failed validation") from None
         if response.conversation_id != conversation_id:
             raise LilaStoreIntegrityError("Stored Lila idempotency result belongs to another conversation")
-        return response
+        return self._annotate_cached_identity_provenance(response)
 
     async def complete_idempotent_turn(
         self,
@@ -778,6 +901,7 @@ class SqliteLilaStore:
             ciphertext,
             validated_response.provider_id,
             validated_response.model_id,
+            validated_response.identity_revision,
             validated_response.fallback_from_provider_id,
             validated_response.fallback_from_model_id,
             validated_response.fallback_reason,
@@ -795,6 +919,7 @@ class SqliteLilaStore:
         response_ciphertext: bytes,
         provider_id: str | None,
         model_id: str | None,
+        identity_revision: str | None,
         fallback_from_provider_id: str | None,
         fallback_from_model_id: str | None,
         fallback_reason: str | None,
@@ -843,6 +968,7 @@ class SqliteLilaStore:
                     current + 2,
                     provider_id,
                     model_id,
+                    identity_revision,
                     fallback_from_provider_id,
                     fallback_from_model_id,
                     fallback_reason,
@@ -920,6 +1046,7 @@ class SqliteLilaStore:
         assistant_sequence: int,
         provider_id: str | None,
         model_id: str | None,
+        identity_revision: str | None = None,
         fallback_from_provider_id: str | None = None,
         fallback_from_model_id: str | None = None,
         fallback_reason: str | None = None,
@@ -933,6 +1060,13 @@ class SqliteLilaStore:
             value is not None for value in fallback_values
         ):
             raise ValueError("fallback history metadata must be stored together")
+        if identity_revision is not None and (
+            not isinstance(identity_revision, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", identity_revision)
+        ):
+            raise ValueError("identity_revision must be a lowercase SHA-256 digest")
+        if identity_revision is not None and provider_id is None and model_id is None:
+            raise ValueError("identity_revision requires persisted provider/model metadata")
         if fallback_from_provider_id is not None:
             if provider_id is None or model_id is None:
                 raise ValueError("fallback history requires the actual provider and model")
@@ -967,8 +1101,8 @@ class SqliteLilaStore:
             raise ValueError("fallback_from_model_id is invalid")
         connection.execute(
             "INSERT INTO lila_turn_metadata(owner_key, conversation_key, assistant_sequence, "
-            "provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            "provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason, "
+            "identity_revision) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 owner_key,
                 conversation_key,
@@ -978,6 +1112,7 @@ class SqliteLilaStore:
                 fallback_from_provider_id,
                 fallback_from_model_id,
                 fallback_reason,
+                identity_revision,
             ),
         )
 
@@ -990,6 +1125,7 @@ class SqliteLilaStore:
         assistant_message: str,
         provider_id: str | None = None,
         model_id: str | None = None,
+        identity_revision: str | None = None,
         fallback_from_provider_id: str | None = None,
         fallback_from_model_id: str | None = None,
         fallback_reason: str | None = None,
@@ -1007,6 +1143,7 @@ class SqliteLilaStore:
             assistant,
             provider_id,
             model_id,
+            identity_revision,
             fallback_from_provider_id,
             fallback_from_model_id,
             fallback_reason,
@@ -1020,6 +1157,7 @@ class SqliteLilaStore:
         assistant: ConversationMessage,
         provider_id: str | None,
         model_id: str | None,
+        identity_revision: str | None,
         fallback_from_provider_id: str | None,
         fallback_from_model_id: str | None,
         fallback_reason: str | None,
@@ -1055,6 +1193,7 @@ class SqliteLilaStore:
                     current + 2,
                     provider_id,
                     model_id,
+                    identity_revision,
                     fallback_from_provider_id,
                     fallback_from_model_id,
                     fallback_reason,
@@ -1066,22 +1205,48 @@ class SqliteLilaStore:
         finally:
             connection.close()
 
+    @staticmethod
+    def _reset_memory_vector_backfills(
+        connection: sqlite3.Connection,
+        owner_key: str,
+        now_epoch_millis: int,
+    ) -> None:
+        connection.execute(
+            """UPDATE lila_memory_vector_backfills
+            SET cursor_memory_key=NULL,
+                lease_digest=NULL,
+                lease_until_ms=NULL,
+                completed=0,
+                scanned_count=0,
+                updated_at_ms=?
+            WHERE owner_key=?""",
+            (now_epoch_millis, owner_key),
+        )
+
     async def save_memory(self, *, principal_id: str, memory: MemorySnippet) -> None:
         validated = MemorySnippet.model_validate(memory)
         await self.initialize()
         owner_key = self._owner_key(principal_id)
         memory_key = self._resource_key("memory", validated.memory_id, 128)
-        payload = json.dumps(
-            {"memory_id": validated.memory_id, "content": validated.content},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        # The complete typed record remains inside authenticated ciphertext.
+        # The auxiliary HMAC term index contains no plaintext memory metadata.
+        payload = validated.model_dump_json().encode("utf-8")
         nonce, ciphertext = self._encrypt(
             payload, self._aad("memory", owner_key, memory_key)
         )
         term_keys = self._term_keys(owner_key, validated.content)
+        link_keys = tuple(
+            self._resource_key("memory", link.target_memory_id, 128)
+            for link in validated.links
+        )
         await asyncio.to_thread(
-            self._save_memory_sync, owner_key, memory_key, nonce, ciphertext, term_keys
+            self._save_memory_sync,
+            owner_key,
+            memory_key,
+            nonce,
+            ciphertext,
+            term_keys,
+            link_keys,
         )
 
     def _save_memory_sync(
@@ -1091,18 +1256,33 @@ class SqliteLilaStore:
         nonce: bytes,
         ciphertext: bytes,
         term_keys: tuple[str, ...],
+        link_keys: tuple[str, ...] = (),
     ) -> None:
         now = int(time.time() * 1000)
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                for target_key in link_keys:
+                    target = connection.execute(
+                        "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                        (owner_key, target_key),
+                    ).fetchone()
+                    if target is None:
+                        raise MemoryLinkTargetNotFound(
+                            "Memory link target is not available to this owner"
+                        )
                 connection.execute(
                     """INSERT INTO lila_memories(owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms)
                     VALUES(?, ?, ?, ?, ?, ?)
                     ON CONFLICT(owner_key, memory_key) DO UPDATE SET
                       nonce=excluded.nonce, ciphertext=excluded.ciphertext, updated_at_ms=excluded.updated_at_ms""",
                     (owner_key, memory_key, nonce, ciphertext, now, now),
+                )
+                # Content updates invalidate every cached embedding for this memory.
+                connection.execute(
+                    "DELETE FROM lila_memory_vectors WHERE owner_key=? AND memory_key=?",
+                    (owner_key, memory_key),
                 )
                 connection.execute(
                     "DELETE FROM lila_memory_terms WHERE owner_key=? AND memory_key=?",
@@ -1113,7 +1293,159 @@ class SqliteLilaStore:
                     "INSERT INTO lila_memory_terms(owner_key, memory_key, term_key) VALUES(?, ?, ?)",
                     ((owner_key, memory_key, term_key) for term_key in indexed_terms),
                 )
+                self._reset_memory_vector_backfills(connection, owner_key, now)
                 connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+
+    async def correct_memory(
+        self,
+        *,
+        principal_id: str,
+        previous_memory_id: str,
+        replacement: MemorySnippet,
+    ) -> bool:
+        validated = MemorySnippet.model_validate(replacement)
+        if validated.memory_id == previous_memory_id:
+            raise ValueError("a correction must use a new memory identifier")
+        if not any(
+            link.target_memory_id == previous_memory_id
+            and link.relation == "supersedes"
+            for link in validated.links
+        ):
+            raise ValueError("a correction must link to the previous memory as superseded")
+
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        previous_key = self._resource_key("memory", previous_memory_id, 128)
+        replacement_key = self._resource_key("memory", validated.memory_id, 128)
+        payload = validated.model_dump_json().encode("utf-8")
+        replacement_nonce, replacement_ciphertext = self._encrypt(
+            payload, self._aad("memory", owner_key, replacement_key)
+        )
+        term_keys = self._term_keys(owner_key, validated.content)
+        link_keys = tuple(
+            self._resource_key("memory", link.target_memory_id, 128)
+            for link in validated.links
+        )
+        return await asyncio.to_thread(
+            self._correct_memory_sync,
+            owner_key,
+            previous_key,
+            replacement_key,
+            replacement_nonce,
+            replacement_ciphertext,
+            term_keys,
+            link_keys,
+        )
+
+    def _correct_memory_sync(
+        self,
+        owner_key: str,
+        previous_key: str,
+        replacement_key: str,
+        replacement_nonce: bytes,
+        replacement_ciphertext: bytes,
+        term_keys: tuple[str, ...],
+        link_keys: tuple[str, ...],
+    ) -> bool:
+        now = int(time.time() * 1000)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                previous_row = connection.execute(
+                    "SELECT nonce, ciphertext FROM lila_memories "
+                    "WHERE owner_key=? AND memory_key=?",
+                    (owner_key, previous_key),
+                ).fetchone()
+                if previous_row is None:
+                    connection.execute("COMMIT")
+                    return False
+
+                previous = self._decode_memory(
+                    owner_key,
+                    previous_key,
+                    previous_row["nonce"],
+                    previous_row["ciphertext"],
+                )
+                if previous.status == "superseded":
+                    raise MemoryCorrectionConflict(
+                        "The selected memory already has a correction"
+                    )
+
+                replacement_row = connection.execute(
+                    "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                    (owner_key, replacement_key),
+                ).fetchone()
+                if replacement_row is not None:
+                    raise MemoryCorrectionConflict(
+                        "The replacement memory identifier is already in use"
+                    )
+
+                for target_key in link_keys:
+                    if target_key == previous_key:
+                        continue
+                    target = connection.execute(
+                        "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                        (owner_key, target_key),
+                    ).fetchone()
+                    if target is None:
+                        raise MemoryLinkTargetNotFound(
+                            "Memory link target is not available to this owner"
+                        )
+
+                superseded = previous.model_copy(update={"status": "superseded"})
+                previous_payload = superseded.model_dump_json().encode("utf-8")
+                previous_nonce, previous_ciphertext = self._encrypt(
+                    previous_payload,
+                    self._aad("memory", owner_key, previous_key),
+                )
+                updated = connection.execute(
+                    "UPDATE lila_memories SET nonce=?, ciphertext=?, updated_at_ms=? "
+                    "WHERE owner_key=? AND memory_key=?",
+                    (
+                        previous_nonce,
+                        previous_ciphertext,
+                        now,
+                        owner_key,
+                        previous_key,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("The previous memory changed during correction")
+
+                connection.execute(
+                    "DELETE FROM lila_memory_vectors WHERE owner_key=? AND memory_key=?",
+                    (owner_key, previous_key),
+                )
+                connection.execute(
+                    """INSERT INTO lila_memories(
+                        owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms
+                    ) VALUES(?, ?, ?, ?, ?, ?)""",
+                    (
+                        owner_key,
+                        replacement_key,
+                        replacement_nonce,
+                        replacement_ciphertext,
+                        now,
+                        now,
+                    ),
+                )
+                indexed_terms = term_keys or ("",)
+                connection.executemany(
+                    "INSERT INTO lila_memory_terms(owner_key, memory_key, term_key) VALUES(?, ?, ?)",
+                    (
+                        (owner_key, replacement_key, term_key)
+                        for term_key in indexed_terms
+                    ),
+                )
+                self._reset_memory_vector_backfills(connection, owner_key, now)
+                connection.execute("COMMIT")
+                return True
             except BaseException:
                 connection.execute("ROLLBACK")
                 raise
@@ -1135,6 +1467,10 @@ class SqliteLilaStore:
                     "DELETE FROM lila_memories WHERE owner_key=? AND memory_key=?",
                     (owner_key, memory_key),
                 )
+                if cursor.rowcount > 0:
+                    self._reset_memory_vector_backfills(
+                        connection, owner_key, time.time_ns() // 1_000_000
+                    )
                 connection.execute("COMMIT")
                 return cursor.rowcount > 0
             except BaseException:
@@ -1142,6 +1478,46 @@ class SqliteLilaStore:
                 raise
         finally:
             connection.close()
+
+    async def get_memory(
+        self, *, principal_id: str, memory_id: str
+    ) -> StoredMemoryRecord | None:
+        """Read one full typed memory record inside the authenticated owner scope."""
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        memory_key = self._resource_key("memory", memory_id, 128)
+        return await asyncio.to_thread(
+            self._get_memory_sync, owner_key, memory_key
+        )
+
+    def _get_memory_sync(
+        self, owner_key: str, memory_key: str
+    ) -> StoredMemoryRecord | None:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT nonce, ciphertext, created_at_ms, updated_at_ms "
+                "FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                (owner_key, memory_key),
+            ).fetchone()
+        finally:
+            connection.close()
+
+        if row is None:
+            return None
+
+        memory = self._decode_memory(
+            owner_key, memory_key, row["nonce"], row["ciphertext"]
+        )
+        if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+            raise LilaStoreIntegrityError(
+                "Stored Lila memory identifier does not match its authenticated index"
+            )
+        return StoredMemoryRecord(
+            memory=memory,
+            created_at_epoch_millis=int(row["created_at_ms"]),
+            updated_at_epoch_millis=int(row["updated_at_ms"]),
+        )
 
     async def search_relevant_memories(
         self, *, principal_id: str, query: str, limit: int
@@ -1154,6 +1530,946 @@ class SqliteLilaStore:
         owner_key = self._owner_key(principal_id)
         return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit)
 
+    async def load_recent_memories(
+        self, *, principal_id: str, limit: int
+    ) -> Sequence[MemorySnippet]:
+        """Load a bounded, decrypted candidate window for semantic ranking.
+
+        The query is always scoped by the authenticated owner's HMAC key. No
+        plaintext terms, vectors, or cross-owner rows are read into the window.
+        """
+        if not 0 <= limit <= self._MAX_SEMANTIC_CANDIDATES:
+            raise ValueError("semantic candidate limit is outside the supported bound")
+        if limit == 0:
+            return ()
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        return await asyncio.to_thread(
+            self._load_recent_memories_sync,
+            owner_key,
+            limit,
+        )
+
+    def _load_recent_memories_sync(
+        self, owner_key: str, limit: int
+    ) -> tuple[MemorySnippet, ...]:
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT memory_key, nonce, ciphertext FROM lila_memories "
+                "WHERE owner_key=? ORDER BY updated_at_ms DESC, memory_key ASC LIMIT ?",
+                (owner_key, limit),
+            ).fetchall()
+        finally:
+            connection.close()
+
+        now_epoch_millis = int(time.time() * 1000)
+        memories: list[MemorySnippet] = []
+        for row in rows:
+            memory_key = str(row["memory_key"])
+            memory = self._decode_memory(
+                owner_key,
+                memory_key,
+                row["nonce"],
+                row["ciphertext"],
+            )
+            if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila memory identifier does not match its authenticated index"
+                )
+            if self._memory_metadata_relevance(
+                memory,
+                now_epoch_millis=now_epoch_millis,
+            ) is None:
+                continue
+            memories.append(memory)
+        return tuple(memories)
+
+    def _embedding_profile_key(
+        self,
+        owner_key: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> str:
+        if (
+            not isinstance(provider_id, str)
+            or not provider_id.strip()
+            or len(provider_id) > 128
+            or not isinstance(model_id, str)
+            or not model_id.strip()
+            or len(model_id) > 256
+            or isinstance(dimensions, bool)
+            or not isinstance(dimensions, int)
+            or not 1 <= dimensions <= self._MAX_MEMORY_VECTOR_DIMENSIONS
+        ):
+            raise ValueError("memory embedding profile is invalid")
+        material = (
+            provider_id.encode("utf-8")
+            + b"\0"
+            + model_id.encode("utf-8")
+            + b"\0"
+            + str(dimensions).encode("ascii")
+        )
+        return hmac.new(
+            self._index_key,
+            b"memory-embedding-profile-v1\0"
+            + owner_key.encode("ascii")
+            + b"\0"
+            + material,
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _memory_vector_source_digest(self, owner_key: str, content: str) -> str:
+        return hmac.new(
+            self._index_key,
+            b"memory-embedding-source-v1\0"
+            + owner_key.encode("ascii")
+            + b"\0"
+            + content.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    @staticmethod
+    def _validate_memory_vector(vector: Sequence[float]) -> tuple[float, ...]:
+        if (
+            isinstance(vector, (str, bytes))
+            or not isinstance(vector, Sequence)
+            or not 1 <= len(vector) <= SqliteLilaStore._MAX_MEMORY_VECTOR_DIMENSIONS
+        ):
+            raise ValueError("memory embedding vector dimensions are invalid")
+        values: list[float] = []
+        for component in vector:
+            if isinstance(component, bool) or not isinstance(component, (int, float)):
+                raise ValueError("memory embedding vector contains a non-numeric value")
+            value = float(component)
+            if not math.isfinite(value):
+                raise ValueError("memory embedding vector contains a non-finite value")
+            values.append(value)
+        return tuple(values)
+
+    async def load_memory_vectors(
+        self,
+        *,
+        principal_id: str,
+        memories: Sequence[MemorySnippet],
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> dict[str, tuple[float, ...]]:
+        """Load encrypted vectors matching one owner's exact embedding profile."""
+        if isinstance(memories, (str, bytes)) or not isinstance(memories, Sequence):
+            raise ValueError("memory vector candidates must be a sequence")
+        validated = tuple(MemorySnippet.model_validate(memory) for memory in memories)
+        if len(validated) > self._MAX_SEMANTIC_CANDIDATES:
+            raise ValueError("memory vector candidate count exceeds the supported bound")
+        memory_ids = tuple(memory.memory_id for memory in validated)
+        if len(set(memory_ids)) != len(memory_ids):
+            raise ValueError("memory vector candidates must have unique identifiers")
+        if not validated:
+            return {}
+
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        candidates = tuple(
+            (
+                memory.memory_id,
+                self._resource_key("memory", memory.memory_id, 128),
+                self._memory_vector_source_digest(owner_key, memory.content),
+            )
+            for memory in validated
+        )
+        return await asyncio.to_thread(
+            self._load_memory_vectors_sync,
+            owner_key,
+            profile_key,
+            dimensions,
+            candidates,
+        )
+
+    def _load_memory_vectors_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        dimensions: int,
+        candidates: tuple[tuple[str, str, str], ...],
+    ) -> dict[str, tuple[float, ...]]:
+        connection = self._connect()
+        try:
+            vectors: dict[str, tuple[float, ...]] = {}
+            for memory_id, memory_key, source_digest in candidates:
+                row = connection.execute(
+                    "SELECT source_digest, nonce, ciphertext FROM lila_memory_vectors "
+                    "WHERE owner_key=? AND memory_key=? AND profile_key=?",
+                    (owner_key, memory_key, profile_key),
+                ).fetchone()
+                if row is None or not hmac.compare_digest(
+                    str(row["source_digest"]), source_digest
+                ):
+                    continue
+                plaintext = self._decrypt(
+                    row["nonce"],
+                    row["ciphertext"],
+                    self._aad(
+                        "memory_embedding", owner_key, memory_key, profile_key
+                    ),
+                )
+                try:
+                    payload = json.loads(plaintext.decode("utf-8"))
+                    if (
+                        not isinstance(payload, dict)
+                        or type(payload.get("schema_version")) is not int
+                        or payload["schema_version"] != 1
+                        or type(payload.get("dimensions")) is not int
+                        or payload["dimensions"] != dimensions
+                    ):
+                        raise ValueError("invalid vector payload metadata")
+                    vector = self._validate_memory_vector(payload.get("vector"))
+                    if len(vector) != dimensions:
+                        raise ValueError("vector dimension does not match its profile")
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory vector failed validation"
+                    ) from None
+                vectors[memory_id] = vector
+            return vectors
+        finally:
+            connection.close()
+
+    async def load_indexed_memory_candidates(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        limit: int,
+        cursor: MemoryVectorCursor | None = None,
+    ) -> IndexedMemoryCandidatePage:
+        """Load one bounded page of already-indexed memories for this owner/profile.
+
+        This deliberately does not backfill old records. It reads only vectors
+        that already exist for the exact provider/model/dimension profile.
+        """
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 0 <= limit <= self._MAX_INDEXED_SEMANTIC_CANDIDATES
+        ):
+            raise ValueError(
+                "indexed semantic candidate limit is outside the supported bound"
+            )
+        if limit == 0:
+            return IndexedMemoryCandidatePage(entries=(), next_cursor=None)
+        if cursor is not None and not isinstance(cursor, MemoryVectorCursor):
+            raise ValueError("indexed semantic cursor is invalid")
+
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        if cursor is not None and not hmac.compare_digest(
+            cursor.scope_key, profile_key
+        ):
+            raise ValueError("indexed semantic cursor does not match owner/profile")
+        return await asyncio.to_thread(
+            self._load_indexed_memory_candidates_sync,
+            owner_key,
+            profile_key,
+            dimensions,
+            limit,
+            cursor,
+        )
+
+    def _load_indexed_memory_candidates_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        dimensions: int,
+        limit: int,
+        cursor: MemoryVectorCursor | None,
+    ) -> IndexedMemoryCandidatePage:
+        connection = self._connect()
+        try:
+            select = """SELECT
+                    v.memory_key,
+                    v.updated_at_ms,
+                    v.source_digest,
+                    v.nonce AS vector_nonce,
+                    v.ciphertext AS vector_ciphertext,
+                    m.nonce AS memory_nonce,
+                    m.ciphertext AS memory_ciphertext
+                FROM lila_memory_vectors AS v
+                JOIN lila_memories AS m
+                  ON m.owner_key=v.owner_key
+                 AND m.memory_key=v.memory_key
+                WHERE v.owner_key=? AND v.profile_key=?"""
+            parameters: tuple[object, ...] = (owner_key, profile_key)
+            if cursor is not None:
+                select += (
+                    " AND (v.updated_at_ms < ? OR "
+                    "(v.updated_at_ms = ? AND v.memory_key > ?))"
+                )
+                parameters += (
+                    cursor.updated_at_epoch_millis,
+                    cursor.updated_at_epoch_millis,
+                    cursor.resource_key,
+                )
+            select += " ORDER BY v.updated_at_ms DESC, v.memory_key ASC LIMIT ?"
+            parameters += (limit + 1,)
+            rows = connection.execute(select, parameters).fetchall()
+        finally:
+            connection.close()
+
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_cursor = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = MemoryVectorCursor(
+                updated_at_epoch_millis=int(last["updated_at_ms"]),
+                resource_key=str(last["memory_key"]),
+                scope_key=profile_key,
+            )
+
+        now_epoch_millis = time.time_ns() // 1_000_000
+        indexed: list[tuple[MemorySnippet, tuple[float, ...]]] = []
+        for row in page_rows:
+            memory_key = str(row["memory_key"])
+            memory = self._decode_memory(
+                owner_key,
+                memory_key,
+                row["memory_nonce"],
+                row["memory_ciphertext"],
+            )
+            if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila memory identifier does not match its authenticated index"
+                )
+            if (
+                memory.status == "superseded"
+                or self._memory_metadata_relevance(
+                    memory,
+                    now_epoch_millis=now_epoch_millis,
+                ) is None
+            ):
+                continue
+
+            expected_source_digest = self._memory_vector_source_digest(
+                owner_key, memory.content
+            )
+            if not hmac.compare_digest(
+                str(row["source_digest"]),
+                expected_source_digest,
+            ):
+                # A stale auxiliary vector must never rank a corrected record.
+                continue
+
+            plaintext = self._decrypt(
+                row["vector_nonce"],
+                row["vector_ciphertext"],
+                self._aad(
+                    "memory_embedding", owner_key, memory_key, profile_key
+                ),
+            )
+            try:
+                payload = json.loads(plaintext.decode("utf-8"))
+                if (
+                    not isinstance(payload, dict)
+                    or type(payload.get("schema_version")) is not int
+                    or payload["schema_version"] != 1
+                    or type(payload.get("dimensions")) is not int
+                    or payload["dimensions"] != dimensions
+                ):
+                    raise ValueError("invalid vector payload metadata")
+                vector = self._validate_memory_vector(payload.get("vector"))
+                if len(vector) != dimensions:
+                    raise ValueError("vector dimension does not match its profile")
+            except Exception:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila memory vector failed validation"
+                ) from None
+            indexed.append((memory, vector))
+        return IndexedMemoryCandidatePage(
+            entries=tuple(indexed),
+            next_cursor=next_cursor,
+        )
+
+    async def get_memory_vector_backfill_status(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+    ) -> MemoryVectorBackfillStatus:
+        """Read only non-sensitive progress for the authenticated owner/profile."""
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        return await asyncio.to_thread(
+            self._get_memory_vector_backfill_status_sync,
+            owner_key,
+            profile_key,
+        )
+
+    def _get_memory_vector_backfill_status_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+    ) -> MemoryVectorBackfillStatus:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN")
+            checkpoint = connection.execute(
+                """SELECT lease_until_ms, completed, scanned_count, updated_at_ms
+                FROM lila_memory_vector_backfills
+                WHERE owner_key=? AND profile_key=?""",
+                (owner_key, profile_key),
+            ).fetchone()
+            pending_row = connection.execute(
+                """SELECT COUNT(*) AS remaining_count
+                FROM lila_memories AS m
+                WHERE m.owner_key=?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM lila_memory_vectors AS v
+                      WHERE v.owner_key=m.owner_key
+                        AND v.memory_key=m.memory_key
+                        AND v.profile_key=?
+                  )""",
+                (owner_key, profile_key),
+            ).fetchone()
+            remaining = int(pending_row["remaining_count"])
+            if checkpoint is None:
+                result = MemoryVectorBackfillStatus(
+                    state="not_started",
+                    remaining_count=remaining,
+                )
+            else:
+                now = time.time_ns() // 1_000_000
+                completed = bool(checkpoint["completed"])
+                lease_until = checkpoint["lease_until_ms"]
+                state = (
+                    "complete"
+                    if completed
+                    else "busy"
+                    if lease_until is not None and int(lease_until) > now
+                    else "running"
+                )
+                result = MemoryVectorBackfillStatus(
+                    state=state,
+                    scanned_count=int(checkpoint["scanned_count"]),
+                    remaining_count=0 if completed else remaining,
+                    updated_at_epoch_millis=int(checkpoint["updated_at_ms"]),
+                )
+            connection.execute("COMMIT")
+            return result
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+
+    async def claim_memory_vector_backfill_batch(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        limit: int = 16,
+    ) -> MemoryVectorBackfillBatch:
+        """Claim one restartable batch of unindexed memories for one owner/profile."""
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= self._MEMORY_VECTOR_BACKFILL_BATCH
+        ):
+            raise ValueError("memory vector backfill batch is outside the supported bound")
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        lease_token = secrets.token_hex(32)
+        lease_digest = hmac.new(
+            self._index_key,
+            b"memory-vector-backfill-lease-v1\0"
+            + owner_key.encode("ascii")
+            + b"\0"
+            + profile_key.encode("ascii")
+            + b"\0"
+            + lease_token.encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        return await asyncio.to_thread(
+            self._claim_memory_vector_backfill_batch_sync,
+            owner_key,
+            profile_key,
+            lease_token,
+            lease_digest,
+            limit,
+        )
+
+    def _claim_memory_vector_backfill_batch_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        lease_token: str,
+        lease_digest: str,
+        limit: int,
+    ) -> MemoryVectorBackfillBatch:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                now = time.time_ns() // 1_000_000
+                checkpoint = connection.execute(
+                    """SELECT cursor_memory_key, lease_digest,
+                              lease_until_ms, completed
+                    FROM lila_memory_vector_backfills
+                    WHERE owner_key=? AND profile_key=?""",
+                    (owner_key, profile_key),
+                ).fetchone()
+                if checkpoint is None:
+                    connection.execute(
+                        """INSERT INTO lila_memory_vector_backfills(
+                            owner_key, profile_key, cursor_memory_key,
+                            lease_digest, lease_until_ms, completed,
+                            scanned_count, updated_at_ms
+                        ) VALUES(?, ?, NULL, NULL, NULL, 0, 0, ?)""",
+                        (owner_key, profile_key, now),
+                    )
+                    cursor_key = None
+                    completed = 0
+                    lease_until = None
+                    active_lease = None
+                else:
+                    cursor_key = checkpoint["cursor_memory_key"]
+                    completed = int(checkpoint["completed"])
+                    lease_until = checkpoint["lease_until_ms"]
+                    active_lease = checkpoint["lease_digest"]
+
+                if completed:
+                    connection.execute("COMMIT")
+                    return MemoryVectorBackfillBatch(state="complete")
+                if (
+                    active_lease is not None
+                    and lease_until is not None
+                    and int(lease_until) > now
+                ):
+                    connection.execute("COMMIT")
+                    return MemoryVectorBackfillBatch(state="busy")
+
+                rows = connection.execute(
+                    """SELECT m.memory_key, m.nonce, m.ciphertext
+                    FROM lila_memories AS m
+                    WHERE m.owner_key=?
+                      AND (? IS NULL OR m.memory_key > ?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM lila_memory_vectors AS v
+                          WHERE v.owner_key=m.owner_key
+                            AND v.memory_key=m.memory_key
+                            AND v.profile_key=?
+                      )
+                    ORDER BY m.memory_key ASC
+                    LIMIT ?""",
+                    (owner_key, cursor_key, cursor_key, profile_key, limit + 1),
+                ).fetchall()
+                if not rows:
+                    connection.execute(
+                        """UPDATE lila_memory_vector_backfills
+                        SET lease_digest=NULL, lease_until_ms=NULL,
+                            completed=1, updated_at_ms=?
+                        WHERE owner_key=? AND profile_key=?""",
+                        (now, owner_key, profile_key),
+                    )
+                    connection.execute("COMMIT")
+                    return MemoryVectorBackfillBatch(state="complete")
+
+                selected = rows[:limit]
+                memories: list[MemorySnippet] = []
+                for row in selected:
+                    memory_key = str(row["memory_key"])
+                    memory = self._decode_memory(
+                        owner_key, memory_key, row["nonce"], row["ciphertext"]
+                    )
+                    if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                        raise LilaStoreIntegrityError(
+                            "Stored Lila memory identifier does not match its authenticated index"
+                        )
+                    memories.append(memory)
+
+                next_key = str(selected[-1]["memory_key"])
+                has_more = len(rows) > limit
+                connection.execute(
+                    """UPDATE lila_memory_vector_backfills
+                    SET lease_digest=?, lease_until_ms=?, updated_at_ms=?
+                    WHERE owner_key=? AND profile_key=?""",
+                    (
+                        lease_digest,
+                        now + self._MEMORY_VECTOR_BACKFILL_LEASE_MS,
+                        now,
+                        owner_key,
+                        profile_key,
+                    ),
+                )
+                connection.execute("COMMIT")
+                return MemoryVectorBackfillBatch(
+                    state="claimed",
+                    lease_token=lease_token,
+                    memories=tuple(memories),
+                    cursor_memory_key=next_key,
+                    has_more=has_more,
+                    scanned_count=len(memories),
+                )
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+
+    async def complete_memory_vector_backfill_batch(
+        self,
+        *,
+        principal_id: str,
+        provider_id: str,
+        model_id: str,
+        dimensions: int,
+        batch: MemoryVectorBackfillBatch,
+        embeddings: Sequence[tuple[MemorySnippet, Sequence[float]]],
+    ) -> MemoryVectorBackfillResult:
+        """Persist one claimed batch, then advance its checkpoint with a lease CAS."""
+        if not isinstance(batch, MemoryVectorBackfillBatch) or batch.state != "claimed":
+            raise ValueError("memory vector backfill batch is not claimed")
+        if isinstance(embeddings, (str, bytes)) or not isinstance(embeddings, Sequence):
+            raise ValueError("memory backfill embeddings must be a sequence")
+        values = tuple(embeddings)
+        if len(values) > batch.scanned_count:
+            raise ValueError("memory backfill embeddings exceed the claimed batch")
+
+        claimed_by_id = {memory.memory_id: memory for memory in batch.memories}
+        expected_cursor = self._resource_key(
+            "memory", batch.memories[-1].memory_id, 128
+        )
+        if not hmac.compare_digest(expected_cursor, batch.cursor_memory_key):
+            raise ValueError("memory backfill cursor does not match the claimed batch")
+        normalized: list[tuple[MemorySnippet, tuple[float, ...]]] = []
+        seen_ids: set[str] = set()
+        for item in values:
+            try:
+                raw_memory, raw_vector = item
+            except (TypeError, ValueError):
+                raise ValueError("memory backfill entries must contain a memory and vector") from None
+            memory = MemorySnippet.model_validate(raw_memory)
+            if memory.memory_id in seen_ids or claimed_by_id.get(memory.memory_id) != memory:
+                raise ValueError("memory backfill entry does not match its claimed snapshot")
+            seen_ids.add(memory.memory_id)
+            vector = self._validate_memory_vector(raw_vector)
+            if len(vector) != dimensions:
+                raise ValueError("memory backfill vector dimensions do not match its profile")
+            normalized.append((memory, vector))
+
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        lease_digest = hmac.new(
+            self._index_key,
+            b"memory-vector-backfill-lease-v1\0"
+            + owner_key.encode("ascii")
+            + b"\0"
+            + profile_key.encode("ascii")
+            + b"\0"
+            + batch.lease_token.encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        saved_ids: tuple[str, ...] = ()
+        if normalized:
+            saved_ids = await self.save_memory_vectors(
+                principal_id=principal_id,
+                embeddings=tuple(normalized),
+                provider_id=provider_id,
+                model_id=model_id,
+            )
+        await asyncio.to_thread(
+            self._advance_memory_vector_backfill_checkpoint_sync,
+            owner_key,
+            profile_key,
+            lease_digest,
+            batch.cursor_memory_key,
+            batch.has_more,
+            batch.scanned_count,
+        )
+        return MemoryVectorBackfillResult(
+            state="progressed",
+            scanned_count=batch.scanned_count,
+            embedded_count=len(saved_ids),
+            skipped_count=batch.scanned_count - len(saved_ids),
+            complete=not batch.has_more,
+        )
+
+    def _advance_memory_vector_backfill_checkpoint_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        lease_digest: str,
+        cursor_memory_key: str,
+        has_more: bool,
+        scanned_count: int,
+    ) -> None:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                checkpoint = connection.execute(
+                    """SELECT lease_digest FROM lila_memory_vector_backfills
+                    WHERE owner_key=? AND profile_key=?""",
+                    (owner_key, profile_key),
+                ).fetchone()
+                if (
+                    checkpoint is None
+                    or checkpoint["lease_digest"] is None
+                    or not hmac.compare_digest(
+                        str(checkpoint["lease_digest"]), lease_digest
+                    )
+                ):
+                    raise MemoryVectorBackfillLeaseLost(
+                        "Memory vector backfill lease is no longer current"
+                    )
+                now = time.time_ns() // 1_000_000
+                updated = connection.execute(
+                    """UPDATE lila_memory_vector_backfills
+                    SET cursor_memory_key=?,
+                        lease_digest=NULL,
+                        lease_until_ms=NULL,
+                        completed=?,
+                        scanned_count=scanned_count+?,
+                        updated_at_ms=?
+                    WHERE owner_key=? AND profile_key=? AND lease_digest=?""",
+                    (
+                        cursor_memory_key,
+                        0 if has_more else 1,
+                        scanned_count,
+                        now,
+                        owner_key,
+                        profile_key,
+                        lease_digest,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise MemoryVectorBackfillLeaseLost(
+                        "Memory vector backfill checkpoint changed before commit"
+                    )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+
+    async def save_memory_vectors(
+        self,
+        *,
+        principal_id: str,
+        embeddings: Sequence[tuple[MemorySnippet, Sequence[float]]],
+        provider_id: str,
+        model_id: str,
+    ) -> tuple[str, ...]:
+        """Persist a bounded batch only while its source memories are unchanged."""
+        if isinstance(embeddings, (str, bytes)) or not isinstance(embeddings, Sequence):
+            raise ValueError("memory embeddings must be a sequence")
+        values = tuple(embeddings)
+        if len(values) > self._MAX_SEMANTIC_CANDIDATES:
+            raise ValueError("memory embedding batch exceeds the supported bound")
+        if not values:
+            return ()
+
+        records = []
+        seen_ids: set[str] = set()
+        dimensions: int | None = None
+        owner_key = self._owner_key(principal_id)
+        for item in values:
+            try:
+                raw_memory, raw_vector = item
+            except (TypeError, ValueError):
+                raise ValueError("memory embedding entries must contain a memory and vector") from None
+            memory = MemorySnippet.model_validate(raw_memory)
+            if memory.memory_id in seen_ids:
+                raise ValueError("memory embedding batch contains duplicate identifiers")
+            seen_ids.add(memory.memory_id)
+            vector = self._validate_memory_vector(raw_vector)
+            if dimensions is None:
+                dimensions = len(vector)
+            elif len(vector) != dimensions:
+                raise ValueError("memory embedding batch has inconsistent dimensions")
+            records.append(
+                (
+                    memory.memory_id,
+                    self._resource_key("memory", memory.memory_id, 128),
+                    self._memory_vector_source_digest(owner_key, memory.content),
+                    vector,
+                )
+            )
+
+        await self.initialize()
+        assert dimensions is not None
+        profile_key = self._embedding_profile_key(
+            owner_key, provider_id, model_id, dimensions
+        )
+        return await asyncio.to_thread(
+            self._save_memory_vectors_sync,
+            owner_key,
+            profile_key,
+            dimensions,
+            tuple(records),
+        )
+
+    def _save_memory_vectors_sync(
+        self,
+        owner_key: str,
+        profile_key: str,
+        dimensions: int,
+        records: tuple[tuple[str, str, str, tuple[float, ...]], ...],
+    ) -> tuple[str, ...]:
+        connection = self._connect()
+        saved: list[str] = []
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                now = time.time_ns() // 1_000_000
+                for memory_id, memory_key, source_digest, vector in records:
+                    row = connection.execute(
+                        "SELECT nonce, ciphertext FROM lila_memories "
+                        "WHERE owner_key=? AND memory_key=?",
+                        (owner_key, memory_key),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    current = self._decode_memory(
+                        owner_key, memory_key, row["nonce"], row["ciphertext"]
+                    )
+                    if self._resource_key("memory", current.memory_id, 128) != memory_key:
+                        raise LilaStoreIntegrityError(
+                            "Stored Lila memory identifier does not match its authenticated index"
+                        )
+                    if (
+                        current.status == "superseded"
+                        or not hmac.compare_digest(
+                            self._memory_vector_source_digest(owner_key, current.content),
+                            source_digest,
+                        )
+                    ):
+                        continue
+
+                    payload = json.dumps(
+                        {
+                            "schema_version": 1,
+                            "dimensions": dimensions,
+                            "vector": list(vector),
+                        },
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    nonce, ciphertext = self._encrypt(
+                        payload,
+                        self._aad(
+                            "memory_embedding", owner_key, memory_key, profile_key
+                        ),
+                    )
+                    connection.execute(
+                        """INSERT INTO lila_memory_vectors(
+                            owner_key, memory_key, profile_key, source_digest,
+                            nonce, ciphertext, updated_at_ms
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(owner_key, memory_key, profile_key) DO UPDATE SET
+                            source_digest=excluded.source_digest,
+                            nonce=excluded.nonce,
+                            ciphertext=excluded.ciphertext,
+                            updated_at_ms=excluded.updated_at_ms""",
+                        (
+                            owner_key,
+                            memory_key,
+                            profile_key,
+                            source_digest,
+                            nonce,
+                            ciphertext,
+                            now,
+                        ),
+                    )
+                    saved.append(memory_id)
+
+                    profile_rows = connection.execute(
+                        "SELECT profile_key FROM lila_memory_vectors "
+                        "WHERE owner_key=? AND memory_key=? "
+                        "ORDER BY updated_at_ms DESC, profile_key ASC",
+                        (owner_key, memory_key),
+                    ).fetchall()
+                    if len(profile_rows) > self._MAX_MEMORY_VECTOR_PROFILES:
+                        keep = {profile_key}
+                        for profile_row in profile_rows:
+                            candidate_key = str(profile_row["profile_key"])
+                            if candidate_key != profile_key and len(keep) < self._MAX_MEMORY_VECTOR_PROFILES:
+                                keep.add(candidate_key)
+                        for profile_row in profile_rows:
+                            candidate_key = str(profile_row["profile_key"])
+                            if candidate_key not in keep:
+                                connection.execute(
+                                    "DELETE FROM lila_memory_vectors "
+                                    "WHERE owner_key=? AND memory_key=? AND profile_key=?",
+                                    (owner_key, memory_key, candidate_key),
+                                )
+                                connection.execute(
+                                    "DELETE FROM lila_memory_vector_backfills "
+                                    "WHERE owner_key=? AND profile_key=?",
+                                    (owner_key, candidate_key),
+                                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+        return tuple(saved)
+
+    @classmethod
+    def _memory_metadata_relevance(
+        cls, memory: MemorySnippet, *, now_epoch_millis: int
+    ) -> float | None:
+        """Return a bounded metadata score, or None before a record becomes valid.
+
+        Unknown confidence is neutral rather than zero. Expired records remain
+        searchable as history, but rank below records whose validity is current.
+        """
+        if (
+            memory.valid_from_epoch_millis is not None
+            and memory.valid_from_epoch_millis > now_epoch_millis
+        ):
+            return None
+
+        confidence = 0.5 if memory.confidence is None else memory.confidence
+        score = (
+            0.70 * cls._MEMORY_STATUS_RELEVANCE[memory.status]
+            + 0.20 * confidence
+            + 0.10 * memory.importance
+        )
+        if (
+            memory.valid_until_epoch_millis is not None
+            and memory.valid_until_epoch_millis < now_epoch_millis
+        ):
+            score *= cls._MEMORY_EXPIRED_VALIDITY_WEIGHT
+        return score
+
     def _search_memories_sync(
         self, owner_key: str, query: str, limit: int
     ) -> tuple[MemorySnippet, ...]:
@@ -1165,7 +2481,7 @@ class SqliteLilaStore:
         try:
             if not query_term_keys:
                 # Preserve empty-query behavior without scanning/decrypting all
-                # memories: only the newest bounded result window is needed.
+                # memories: metadata reranks only the newest bounded result window.
                 rows = connection.execute(
                     "SELECT memory_key, nonce, ciphertext, updated_at_ms "
                     "FROM lila_memories WHERE owner_key=? "
@@ -1220,6 +2536,7 @@ class SqliteLilaStore:
             connection.close()
 
         ranked: list[tuple[float, int, MemorySnippet]] = []
+        now_epoch_millis = int(time.time() * 1000)
         for row in rows:
             memory_key = str(row["memory_key"])
             memory = self._decode_memory(
@@ -1234,9 +2551,19 @@ class SqliteLilaStore:
                 overlap = len(query_term_set & memory_term_set)
                 if overlap == 0:
                     continue
-                score = overlap / len(query_term_set | memory_term_set)
+                lexical_score = overlap / len(query_term_set | memory_term_set)
             else:
-                score = 0.0
+                lexical_score = 0.0
+
+            metadata_score = self._memory_metadata_relevance(
+                memory, now_epoch_millis=now_epoch_millis
+            )
+            if metadata_score is None:
+                continue
+            score = (
+                self._MEMORY_LEXICAL_WEIGHT * lexical_score
+                + self._MEMORY_METADATA_WEIGHT * metadata_score
+            )
             ranked.append((score, int(row["updated_at_ms"]), memory))
 
         ranked.sort(key=lambda item: (-item[0], -item[1], item[2].memory_id))

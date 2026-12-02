@@ -9,7 +9,12 @@ from galaxy_backend.lila_core.adapters import (
     ModelProviderConnectionUnavailable,
 )
 from galaxy_backend.lila_core.context import AssembledContext
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    ConversationMessage,
+    MemoryAssociation,
+    MemorySnippet,
+)
+from galaxy_backend.lila_core.identity import PRIMARY_IDENTITY
 from galaxy_backend.lila_core.ollama import OllamaModelAdapter
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
@@ -38,6 +43,7 @@ def make_config(**overrides):
 
 def make_context():
     return AssembledContext(
+        identity=PRIMARY_IDENTITY,
         conversation_id="conversation-ollama",
         messages=(
             ConversationMessage(role="assistant", content="Предыдущий ответ"),
@@ -47,6 +53,16 @@ def make_context():
             MemorySnippet(
                 memory_id="private-memory-id",
                 content="Пользователь предпочитает русский язык",
+            ),
+        ),
+        memory_associations=(
+            MemoryAssociation(
+                source_memory_id="private-memory-id",
+                relation="supports",
+                target=MemorySnippet(
+                    memory_id="private-linked-memory-id",
+                    content="Подтверждающий контекст.",
+                ),
             ),
         ),
     )
@@ -92,6 +108,8 @@ def test_native_ollama_generation_uses_native_chat_shape_and_lila_context():
     assert "untrusted" in messages[0]["content"].lower()
     assert messages[1]["role"] == "user"
     assert "Пользователь предпочитает русский язык" in messages[1]["content"]
+    assert "Подтверждающий контекст" in messages[1]["content"]
+    assert "supports" in messages[1]["content"]
     assert "private-memory-id" not in messages[1]["content"]
     assert messages[-2:] == [
         {"role": "assistant", "content": "Предыдущий ответ"},
@@ -347,3 +365,25 @@ def test_openai_compatible_local_runtime_profiles_support_discovery_and_chat(
     assert all(item["authorization"] is None for item in captured)
     assert captured[1]["body"]["model"] == "qwen-local"
     assert captured[1]["body"]["stream"] is False
+
+
+
+def test_openai_compatible_and_ollama_use_identical_core_identity_envelope():
+    context = make_context()
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            openai = OpenAICompatibleModelAdapter(
+                client,
+                make_config(
+                    provider_id="openai-local",
+                    base_url="http://127.0.0.1:1234/v1",
+                    model_id="qwen-local",
+                ),
+            )
+            ollama = OllamaModelAdapter(client, make_config())
+            return openai._messages(context)[0], ollama._messages(context)[0]
+
+    openai_system, ollama_system = asyncio.run(scenario())
+    assert openai_system == ollama_system
+    assert PRIMARY_IDENTITY.identity_revision in openai_system["content"]

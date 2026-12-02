@@ -8,7 +8,13 @@ import galaxy_backend.lila_core.openai_compatible as openai_compatible_module
 
 from galaxy_backend.lila_core.context import AssembledContext
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    ConversationMessage,
+    MemoryAssociation,
+    MemoryLink,
+    MemorySnippet,
+)
+from galaxy_backend.lila_core.identity import PRIMARY_IDENTITY
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderConnectionUnavailable,
@@ -21,6 +27,7 @@ from galaxy_backend.lila_core.service import ModelAdapterContractError
 
 def make_context():
     return AssembledContext(
+        identity=PRIMARY_IDENTITY,
         conversation_id="conversation-42",
         messages=(
             ConversationMessage(role="assistant", content="Предыдущий ответ"),
@@ -28,6 +35,16 @@ def make_context():
         ),
         relevant_memories=(
             MemorySnippet(memory_id="private-memory-id", content="Пользователь предпочитает русский язык."),
+        ),
+        memory_associations=(
+            MemoryAssociation(
+                source_memory_id="private-memory-id",
+                relation="related_to",
+                target=MemorySnippet(
+                    memory_id="private-linked-memory-id",
+                    content="Связанный контекст проекта.",
+                ),
+            ),
         ),
     )
 
@@ -72,9 +89,13 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
     assert captured["authorization"] == "Bearer provider-secret"
     messages = captured["body"]["messages"]
     assert messages[0]["role"] == "system"
+    assert PRIMARY_IDENTITY.identity_revision in messages[0]["content"]
+    assert PRIMARY_IDENTITY.persona in messages[0]["content"]
     assert "untrusted" in messages[0]["content"].lower()
     assert messages[1]["role"] == "user"
     assert "Пользователь предпочитает русский язык" in messages[1]["content"]
+    assert "Связанный контекст проекта" in messages[1]["content"]
+    assert "related_to" in messages[1]["content"]
     assert "private-memory-id" not in messages[1]["content"]
     assert messages[-2:] == [
         {"role": "assistant", "content": "Предыдущий ответ"},

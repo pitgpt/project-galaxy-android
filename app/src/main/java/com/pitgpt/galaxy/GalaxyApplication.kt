@@ -4,6 +4,7 @@ import android.app.Application
 import com.pitgpt.galaxy.core.repository.CharacterRepository
 import com.pitgpt.galaxy.core.repository.ConversationRepository
 import com.pitgpt.galaxy.core.repository.MemoryRepository
+import com.pitgpt.galaxy.core.repository.LilaIdentityRepository
 import com.pitgpt.galaxy.core.repository.ImageGenerationRequestStore
 import com.pitgpt.galaxy.core.usecase.InitializeGalaxy
 import com.pitgpt.galaxy.data.auth.EncryptedGalaxyBackendConfigStore
@@ -15,6 +16,7 @@ import com.pitgpt.galaxy.data.media.EncryptedMediaStore
 import com.pitgpt.galaxy.data.remote.GalaxyAccessTokenProvider
 import com.pitgpt.galaxy.data.remote.HttpLilaTurnProvider
 import com.pitgpt.galaxy.data.remote.HttpLilaProviderCatalog
+import com.pitgpt.galaxy.data.remote.HttpLilaIdentityRepository
 import com.pitgpt.galaxy.data.remote.HttpLilaMemoryClient
 import com.pitgpt.galaxy.data.remote.LilaCoreImageGenerationProvider
 import com.pitgpt.galaxy.data.remote.HttpRealtimeSessionProvider
@@ -53,6 +55,9 @@ class GalaxyApplication : Application() {
     private var currentLilaProviderCatalog: HttpLilaProviderCatalog? = null
 
     @Volatile
+    private var currentLilaIdentityRepository: LilaIdentityRepository? = null
+
+    @Volatile
     private var currentLilaMemoryClient: HttpLilaMemoryClient? = null
 
     private val initializeGalaxy by lazy { InitializeGalaxy(characters) }
@@ -65,6 +70,10 @@ class GalaxyApplication : Application() {
 
     val lilaProviderCatalog: HttpLilaProviderCatalog
         get() = checkNotNull(currentLilaProviderCatalog) { "Galaxy application has not been initialized." }
+
+    /** Canonical identity projection; the server remains the sole source of truth. */
+    val lilaIdentityRepository: LilaIdentityRepository
+        get() = checkNotNull(currentLilaIdentityRepository) { "Galaxy application has not been initialized." }
 
     val lilaMemoryClient: HttpLilaMemoryClient
         get() = checkNotNull(currentLilaMemoryClient) { "Galaxy application has not been initialized." }
@@ -115,6 +124,7 @@ class GalaxyApplication : Application() {
         currentLilaTurnProvider = HttpLilaTurnProvider(apiBaseUrl, currentAuth)
         val providerCatalog = HttpLilaProviderCatalog(apiBaseUrl, currentAuth)
         currentLilaProviderCatalog = providerCatalog
+        currentLilaIdentityRepository = HttpLilaIdentityRepository(providerCatalog)
         currentLilaMemoryClient = HttpLilaMemoryClient { method, path, body ->
             providerCatalog.requestJson(method, path, body)
         }

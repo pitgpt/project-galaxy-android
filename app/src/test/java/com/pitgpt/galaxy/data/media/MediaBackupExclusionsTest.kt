@@ -21,9 +21,10 @@ class MediaBackupExclusionsTest {
     fun allDeviceBoundStateIsExcludedFromFullBackup() {
         val exclusions = readExclusions(R.xml.backup_rules)["root"].orEmpty()
 
-        assertTrue(
-            "Device-bound credentials, database and encrypted media must be excluded from full backup",
-            exclusions.containsAll(deviceOnlyExclusions)
+        assertEquals(
+            "Legacy backup exclusions must match the storage identifiers used by production code",
+            deviceOnlyExclusions(),
+            exclusions
         )
     }
 
@@ -32,9 +33,10 @@ class MediaBackupExclusionsTest {
         val exclusions = readExclusions(R.xml.data_extraction_rules)
 
         listOf("cloud-backup", "device-transfer").forEach { scope ->
-            assertTrue(
-                "Device-bound credentials, database and encrypted media must be excluded from $scope",
-                exclusions[scope].orEmpty().containsAll(deviceOnlyExclusions)
+            assertEquals(
+                "The " + scope + " exclusions must match the storage identifiers used by production code",
+                deviceOnlyExclusions(),
+                exclusions[scope].orEmpty()
             )
         }
     }
@@ -66,13 +68,30 @@ class MediaBackupExclusionsTest {
     }
 
     private fun readSourceApplicationManifest(): Element {
-        val manifestFile = listOf(
-            File("src/main/AndroidManifest.xml"),
-            File("app/src/main/AndroidManifest.xml")
-        ).firstOrNull(File::isFile)
-            ?: throw AssertionError("Could not locate app/src/main/AndroidManifest.xml from the unit-test working directory.")
+        val document = locateAppFile("src/main/AndroidManifest.xml").inputStream().use { input ->
+            secureDocumentBuilderFactory().newDocumentBuilder().parse(input)
+        }
 
-        val factory = DocumentBuilderFactory.newInstance().apply {
+        return document.getElementsByTagName("application").item(0) as? Element
+            ?: throw AssertionError("The Android manifest does not contain an application element.")
+    }
+
+    private fun readSourceConstant(relativePath: String, constantName: String): String {
+        val source = locateAppFile(relativePath).readText()
+        val pattern = Regex("""\bconst\s+val\s+""" + Regex.escape(constantName) + """\s*=\s*"([^"]+)""")
+        val match = pattern.find(source)
+            ?: throw AssertionError(
+                "Could not locate production storage constant " + constantName + " in " + relativePath + "."
+            )
+        return match.groupValues[1]
+    }
+
+    private fun locateAppFile(pathFromApp: String): File =
+        listOf(File(pathFromApp), File("app", pathFromApp)).firstOrNull(File::isFile)
+            ?: throw AssertionError("Could not locate app source file: " + pathFromApp)
+
+    private fun secureDocumentBuilderFactory(): DocumentBuilderFactory =
+        DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
             isXIncludeAware = false
             isExpandEntityReferences = false
@@ -81,13 +100,6 @@ class MediaBackupExclusionsTest {
             setFeature("http://xml.org/sax/features/external-general-entities", false)
             setFeature("http://xml.org/sax/features/external-parameter-entities", false)
         }
-        val document = manifestFile.inputStream().use { input ->
-            factory.newDocumentBuilder().parse(input)
-        }
-
-        return document.getElementsByTagName("application").item(0) as? Element
-            ?: throw AssertionError("The Android manifest does not contain an application element.")
-    }
 
     private fun readExclusions(resourceId: Int): Map<String, Set<Pair<String, String>>> {
         val parser = RuntimeEnvironment.getApplication().resources.getXml(resourceId)
@@ -123,16 +135,16 @@ class MediaBackupExclusionsTest {
         return exclusions.mapValues { it.value.toSet() }
     }
 
+    private fun deviceOnlyExclusions(): Set<Pair<String, String>> = setOf(
+        "sharedpref" to (readSourceConstant("src/main/java/com/pitgpt/galaxy/data/auth/AndroidKeystoreSessionManager.kt", "PREFS_NAME") + ".xml"),
+        "sharedpref" to "galaxy_provider_vault.xml", // Retain the legacy device-only provider vault exclusion.
+        "sharedpref" to (readSourceConstant("src/main/java/com/pitgpt/galaxy/data/local/EncryptedDatabaseKeyStore.kt", "PREFERENCES_NAME") + ".xml"),
+        "sharedpref" to (readSourceConstant("src/main/java/com/pitgpt/galaxy/data/auth/EncryptedGalaxyBackendConfigStore.kt", "PREFS_NAME") + ".xml"),
+        "database" to ".",
+        "file" to (readSourceConstant("src/main/java/com/pitgpt/galaxy/data/media/EncryptedMediaStore.kt", "MEDIA_DIRECTORY") + "/")
+    )
+
     private companion object {
         const val ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
-
-        val deviceOnlyExclusions = setOf(
-            "sharedpref" to "galaxy_secure_auth.xml",
-            "sharedpref" to "galaxy_provider_vault.xml",
-            "sharedpref" to "galaxy_database_key.xml",
-            "sharedpref" to "galaxy_backend_config.xml",
-            "database" to ".",
-            "file" to "galaxy_media/"
-        )
     }
 }

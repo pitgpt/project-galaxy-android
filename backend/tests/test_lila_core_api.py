@@ -10,7 +10,14 @@ from fastapi.testclient import TestClient
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.context import ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import (
+    ConversationMessage,
+    IdempotencyKeyConflict,
+    IdempotentTurnInProgress,
+    MemoryLink,
+    MemorySnippet,
+)
+from galaxy_backend.lila_core.identity import CanonicalIdentityRepository, PRIMARY_IDENTITY
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -53,11 +60,43 @@ class RecordingTurnLimiter:
             raise self.error
 
 
+class RecordingEmbeddingAdapter:
+    provider_id = "local:test-embedding"
+    model_id = "test-embedding-v1"
+
+    def __init__(self):
+        self.inputs = []
+
+    async def embed(self, inputs):
+        values = tuple(inputs)
+        self.inputs.append(values)
+        return tuple((float(index + 1), 1.0) for index, _ in enumerate(values))
+
+
+class LimitAfterFirstTurn:
+    """Simulate a turn quota exhausted by a replay after one committed turn."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def check(self, principal_id):
+        self.calls.append(principal_id)
+        if len(self.calls) > 1:
+            raise HTTPException(
+                status_code=429,
+                detail="Lila turn rate limit exceeded",
+                headers={"Retry-After": "60"},
+            )
+
+
 class RecordingHistoryReader:
     def __init__(self):
         self.calls = []
         self.appended_turns = []
         self.model_identities = []
+        self.identity_revisions = []
+        self.reservations = {}
+        self.completed = {}
 
     async def load_recent_messages(self, *, principal_id, conversation_id, limit):
         self.calls.append((principal_id, conversation_id, limit))
@@ -68,13 +107,60 @@ class RecordingHistoryReader:
             )
         ]
 
+    async def reserve_idempotent_turn(
+        self, *, principal_id, conversation_id, idempotency_key, user_message
+    ):
+        key = (principal_id, conversation_id, idempotency_key)
+        completed = self.completed.get(key)
+        if completed is not None:
+            if completed[0] != user_message:
+                raise IdempotencyKeyConflict("idempotency key conflict")
+            return completed[1]
+        existing = self.reservations.get(key)
+        if existing is not None:
+            if existing != user_message:
+                raise IdempotencyKeyConflict("idempotency key conflict")
+            raise IdempotentTurnInProgress("turn is already in progress")
+        self.reservations[key] = user_message
+        return None
+
+    async def complete_idempotent_turn(
+        self, *, principal_id, conversation_id, idempotency_key,
+        user_message, assistant_message, response
+    ):
+        key = (principal_id, conversation_id, idempotency_key)
+        if self.reservations.get(key) != user_message:
+            raise RuntimeError("idempotency reservation is missing")
+        self.reservations.pop(key)
+        self.completed[key] = (user_message, response)
+        await self.append_turn(
+            principal_id=principal_id,
+            conversation_id=conversation_id,
+            user_message=user_message,
+            assistant_message=assistant_message,
+            provider_id=response.provider_id,
+            model_id=response.model_id,
+            identity_revision=response.identity_revision,
+            fallback_from_provider_id=response.fallback_from_provider_id,
+            fallback_from_model_id=response.fallback_from_model_id,
+            fallback_reason=response.fallback_reason,
+        )
+
+    async def release_idempotent_turn(
+        self, *, principal_id, conversation_id, idempotency_key, user_message
+    ):
+        key = (principal_id, conversation_id, idempotency_key)
+        if self.reservations.get(key) == user_message:
+            self.reservations.pop(key)
+
     async def append_turn(
         self, *, principal_id, conversation_id, user_message, assistant_message,
-        provider_id=None, model_id=None, fallback_from_provider_id=None,
-        fallback_from_model_id=None, fallback_reason=None
+        provider_id=None, model_id=None, identity_revision=None,
+        fallback_from_provider_id=None, fallback_from_model_id=None, fallback_reason=None
     ):
         self.appended_turns.append((principal_id, conversation_id, user_message, assistant_message))
         self.model_identities.append((provider_id, model_id))
+        self.identity_revisions.append(identity_revision)
 
 
 class RecordingMemoryReader:
@@ -151,7 +237,7 @@ def build_service(*, adapter=None):
     history = RecordingHistoryReader()
     memories = RecordingMemoryReader()
     model = adapter or RecordingModelAdapter()
-    assembler = ContextAssembler(history, memories)
+    assembler = ContextAssembler(history, memories, CanonicalIdentityRepository())
     service = CoreTurnService(assembler, model, history)
     return service, history, memories, model
 
@@ -159,19 +245,30 @@ def build_service(*, adapter=None):
 def make_client(
     service=None,
     turn_limiter=None,
+    turn_status_limiter=None,
     history_reader=None,
     provider_adapter=None,
     lila_store=None,
+    identity_repository=None,
+    memory_embedding_adapter=None,
+    backfill_limiter=None,
+    backfill_api_limiter=None,
+    settings=None,
 ):
     app = create_app(
-        settings=make_settings(),
+        settings=settings or make_settings(),
         http_client=FakeHttpClient(),
         authenticator=FakeAuthenticator(),
         lila_core_service=service,
         lila_turn_rate_limiter=turn_limiter,
+        lila_turn_status_rate_limiter=turn_status_limiter,
         lila_history_reader=history_reader,
         lila_provider_adapter=provider_adapter,
         lila_store=lila_store,
+        lila_identity_repository=identity_repository,
+        lila_memory_embedding_adapter=memory_embedding_adapter,
+        lila_memory_backfill_rate_limiter=backfill_limiter,
+        lila_memory_backfill_api_rate_limiter=backfill_api_limiter,
     )
     return TestClient(app)
 
@@ -184,12 +281,40 @@ def turn_payload(**extra):
     }
 
 
+def turn_headers(token: str = "user-a-token") -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Idempotency-Key": str(uuid4()),
+    }
+
+
 def test_lila_turn_requires_bearer_token():
     service, history, memories, adapter = build_service()
     limiter = RecordingTurnLimiter()
     with make_client(service, limiter) as client:
-        response = client.post("/v1/lila/turns", json=turn_payload())
+        response = client.post(
+            "/v1/lila/turns",
+            headers={"Idempotency-Key": str(uuid4())},
+            json=turn_payload(),
+        )
     assert response.status_code == 401
+    assert limiter.calls == []
+    assert history.calls == []
+    assert memories.calls == []
+    assert adapter.contexts == []
+
+
+def test_lila_turn_requires_idempotency_key_before_rate_limit_or_model():
+    service, history, memories, adapter = build_service()
+    limiter = RecordingTurnLimiter()
+    with make_client(service, limiter) as client:
+        response = client.post(
+            "/v1/lila/turns",
+            headers={"Authorization": "Bearer user-a-token"},
+            json=turn_payload(),
+        )
+
+    assert response.status_code == 422
     assert limiter.calls == []
     assert history.calls == []
     assert memories.calls == []
@@ -201,7 +326,7 @@ def test_lila_turn_rejects_invalid_bearer_token():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer invalid-token"},
+            headers=turn_headers("invalid-token"),
             json=turn_payload(),
         )
     assert response.status_code == 401
@@ -216,7 +341,7 @@ def test_lila_turn_uses_jwt_subject_and_returns_typed_avatar_events():
     with make_client(service, limiter) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
 
@@ -227,7 +352,11 @@ def test_lila_turn_uses_jwt_subject_and_returns_typed_avatar_events():
     assert body["emotion"] == "happy"
     assert body["provider_id"] == "test-provider"
     assert body["model_id"] == "test-model"
+    assert body["agent_id"] == PRIMARY_IDENTITY.agent_id
+    assert body["identity_revision"] == PRIMARY_IDENTITY.identity_revision
+    assert body["identity_provenance"] == "canonical"
     assert history.model_identities == [("test-provider", "test-model")]
+    assert history.identity_revisions == [PRIMARY_IDENTITY.identity_revision]
     assert body["avatar_events"][0]["type"] == "avatar.emotion"
     assert limiter.calls == ["user-a"]
     assert history.calls == [("user-a", "conversation-1", 20)]
@@ -244,7 +373,7 @@ def test_client_cannot_supply_or_override_principal_id():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(principal_id="user-b"),
         )
     assert response.status_code == 422
@@ -258,12 +387,12 @@ def test_same_conversation_id_is_scoped_by_authenticated_user():
     with make_client(service) as client:
         first = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers("user-a-token"),
             json=turn_payload(),
         )
         second = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-b-token"},
+            headers=turn_headers("user-b-token"),
             json=turn_payload(),
         )
 
@@ -290,7 +419,7 @@ def test_lila_turn_fails_closed_when_service_is_not_configured():
     with make_client() as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 503
@@ -304,7 +433,7 @@ def test_provider_failure_is_sanitized_at_api_boundary():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 503
@@ -325,7 +454,7 @@ def test_invalid_provider_output_is_sanitized_as_bad_gateway():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 502
@@ -344,7 +473,7 @@ def test_provider_response_for_another_conversation_is_sanitized():
     with make_client(service) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
     assert response.status_code == 502
@@ -364,7 +493,7 @@ def test_lila_turn_rate_limit_rejects_before_context_or_model():
     with make_client(service, limiter) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
 
@@ -382,7 +511,7 @@ def test_lila_turn_rate_limiter_backend_failure_is_sanitized():
     with make_client(service, limiter) as client:
         response = client.post(
             "/v1/lila/turns",
-            headers={"Authorization": "Bearer user-a-token"},
+            headers=turn_headers(),
             json=turn_payload(),
         )
 
@@ -419,7 +548,7 @@ def test_production_requires_shared_redis_for_lila_turn_limits():
 def build_persistent_service(database_path, *, adapter=None):
     store = SqliteLilaStore(database_path, STORE_KEY)
     model = adapter or RecordingModelAdapter()
-    service = CoreTurnService(ContextAssembler(store, store), model, store)
+    service = CoreTurnService(ContextAssembler(store, store, CanonicalIdentityRepository()), model, store)
     return service, store, model
 
 
@@ -431,11 +560,18 @@ def test_idempotency_replays_the_committed_response_without_calling_model_twice(
         "Idempotency-Key": key,
     }
 
-    with make_client(service) as client:
+    with make_client(service, lila_store=store) as client:
         first = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
         replay = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
+        status = client.get(
+            f"/v1/lila/conversations/conversation-1/turns/{key}",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
 
     assert first.status_code == replay.status_code == 200
+    assert status.status_code == 200
+    assert first.json()["identity_provenance"] == "canonical"
+    assert status.json()["response"]["identity_provenance"] == "canonical"
     assert first.json() == replay.json()
     assert len(adapter.contexts) == 1
     history = asyncio.run(store.load_recent_messages(
@@ -445,6 +581,41 @@ def test_idempotency_replays_the_committed_response_without_calling_model_twice(
         ("user", "Привет, Лила"),
         ("assistant", "Ответ Лилы"),
     ]
+
+
+def test_turn_status_reconciliation_uses_separate_quota_after_turn_limit(tmp_path):
+    service, store, adapter = build_persistent_service(tmp_path / "lila.sqlite3")
+    key = str(uuid4())
+    headers = {
+        "Authorization": "Bearer user-a-token",
+        "Idempotency-Key": key,
+    }
+    turn_limiter = LimitAfterFirstTurn()
+    status_limiter = RecordingTurnLimiter()
+
+    with make_client(
+        service,
+        turn_limiter,
+        turn_status_limiter=status_limiter,
+        lila_store=store,
+    ) as client:
+        first = client.post("/v1/lila/turns", headers=headers, json=turn_payload())
+        rate_limited_replay = client.post(
+            "/v1/lila/turns", headers=headers, json=turn_payload()
+        )
+        reconciliation = client.get(
+            f"/v1/lila/conversations/conversation-1/turns/{key}",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert first.status_code == 200
+    assert rate_limited_replay.status_code == 429
+    assert reconciliation.status_code == 200
+    assert reconciliation.json()["status"] == "completed"
+    assert reconciliation.json()["response"]["text"] == first.json()["text"]
+    assert turn_limiter.calls == ["user-a", "user-a"]
+    assert status_limiter.calls == ["user-a"]
+    assert len(adapter.contexts) == 1
 
 
 def test_idempotency_key_cannot_be_reused_for_a_different_message(tmp_path):
@@ -610,6 +781,7 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
             fallback_from_provider_id="primary-provider" if index == 2 else None,
             fallback_from_model_id="primary-model" if index == 2 else None,
             fallback_reason="primary_connection_unavailable" if index == 2 else None,
+            identity_revision=f"{index + 1:064x}",
         ))
     asyncio.run(store.append_turn(
         principal_id="user-b",
@@ -655,6 +827,8 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
     assert first.json()["messages"][1]["fallback_from_model_id"] == "primary-model"
     assert first.json()["messages"][1]["fallback_reason"] == "primary_connection_unavailable"
     assert first.json()["messages"][0]["fallback_used"] is False
+    assert first.json()["messages"][0]["identity_revision"] is None
+    assert first.json()["messages"][1]["identity_revision"] == f"{3:064x}"
     assert first.json()["next_before_sequence"] == 5
     assert [item["content"] for item in second.json()["messages"]] == [
         "user-1", "assistant-1"
@@ -667,6 +841,7 @@ def test_lila_history_is_owner_scoped_and_paginates_without_gaps(tmp_path):
     assert [item["content"] for item in other_owner.json()["messages"]] == [
         "owner-b-private", "owner-b-answer"
     ]
+    assert all(item["identity_revision"] is None for item in other_owner.json()["messages"])
     assert "owner-b-private" not in [
         item["content"]
         for page in (first.json(), second.json(), third.json())
@@ -825,10 +1000,289 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
             params={"query": "nebula"},
         )
         deleted = client.delete("/v1/lila/memories/private-memory")
+        detailed = client.get("/v1/lila/memories/private-memory")
+        corrected = client.post(
+            "/v1/lila/memories/private-memory/corrections",
+            json={
+                "content": "A corrected private memory",
+                "memory_type": "semantic",
+            },
+        )
+        backfill_status = client.get("/v1/lila/memory/vector-backfill")
+        backfill_run = client.post(
+            "/v1/lila/memory/vector-backfill",
+            json={"batch_size": 1},
+        )
 
     assert saved.status_code == 401
     assert searched.status_code == 401
     assert deleted.status_code == 401
+    assert detailed.status_code == 401
+    assert corrected.status_code == 401
+    assert backfill_status.status_code == 401
+    assert backfill_run.status_code == 401
+
+
+def test_lila_memory_backfill_status_is_owner_scoped_and_resumes_after_restart(tmp_path):
+    from dataclasses import replace
+
+    database_path = tmp_path / "lila-backfill-api.sqlite3"
+    store = SqliteLilaStore(database_path, STORE_KEY)
+    for index in range(18):
+        asyncio.run(store.save_memory(
+            principal_id="user-a",
+            memory=MemorySnippet(
+                memory_id=f"owner-a-memory-{index:02d}",
+                content=f"private owner A memory {index}",
+            ),
+        ))
+    asyncio.run(store.save_memory(
+        principal_id="user-b",
+        memory=MemorySnippet(
+            memory_id="owner-b-memory",
+            content="private owner B memory",
+        ),
+    ))
+
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    owner_a = {"Authorization": "Bearer user-a-token"}
+    owner_b = {"Authorization": "Bearer user-b-token"}
+
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=budget,
+        settings=settings,
+    ) as client:
+        initial = client.get("/v1/lila/memory/vector-backfill", headers=owner_a)
+        first = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+            json={"batch_size": 16},
+        )
+        other_owner = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_b,
+        )
+
+    assert initial.status_code == 200
+    assert initial.json() == {
+        "state": "not_started",
+        "scanned_count": 0,
+        "remaining_count": 18,
+        "updated_at_epoch_millis": 0,
+    }
+    assert first.status_code == 200
+    assert first.json()["status"]["state"] == "running"
+    assert first.json()["status"]["scanned_count"] == 16
+    assert first.json()["status"]["remaining_count"] == 2
+    assert first.json()["batch"] == {
+        "state": "progressed",
+        "scanned_count": 16,
+        "embedded_count": 16,
+        "skipped_count": 0,
+        "complete": False,
+    }
+    assert other_owner.status_code == 200
+    assert other_owner.json()["state"] == "not_started"
+    assert other_owner.json()["remaining_count"] == 1
+    assert "owner-a-memory" not in other_owner.text
+    assert "provider_id" not in first.text
+    assert "model_id" not in first.text
+    assert "lease" not in first.text.lower()
+    assert budget.calls == ["user-a"]
+    assert sum(len(call) for call in adapter.inputs) == 16
+    assert all(
+        content.startswith("private owner A")
+        for call in adapter.inputs
+        for content in call
+    )
+
+    # Reopen the same encrypted store and continue from its durable checkpoint.
+    reopened = SqliteLilaStore(database_path, STORE_KEY)
+    with make_client(
+        lila_store=reopened,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=budget,
+        settings=settings,
+    ) as client:
+        resumed = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+        )
+        second = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+            json={"batch_size": 16},
+        )
+        completed = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers=owner_a,
+            json={"batch_size": 16},
+        )
+
+    assert resumed.status_code == 200
+    assert resumed.json()["state"] == "running"
+    assert resumed.json()["scanned_count"] == 16
+    assert resumed.json()["remaining_count"] == 2
+    assert second.status_code == 200
+    assert second.json()["status"]["state"] == "complete"
+    assert second.json()["status"]["scanned_count"] == 18
+    assert second.json()["status"]["remaining_count"] == 0
+    assert second.json()["batch"]["embedded_count"] == 2
+    assert second.json()["batch"]["complete"] is True
+    assert completed.status_code == 200
+    assert completed.json()["batch"]["state"] == "complete"
+    assert budget.calls == ["user-a", "user-a"]
+    assert sum(len(call) for call in adapter.inputs) == 18
+
+
+def test_lila_memory_backfill_requires_explicit_dimension_and_has_separate_budget(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-backfill-budget.sqlite3", STORE_KEY)
+    memory = MemorySnippet(memory_id="budget-memory", content="budget private memory")
+    asyncio.run(store.save_memory(principal_id="user-a", memory=memory))
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="internal limiter detail",
+        headers={"Retry-After": "60"},
+    ))
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=budget,
+        settings=settings,
+    ) as client:
+        limited = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+
+    assert limited.status_code == 429
+    assert limited.json()["detail"] == "Lila memory backfill budget exceeded"
+    assert limited.headers["Retry-After"] == "60"
+    assert "internal limiter detail" not in limited.text
+    assert adapter.inputs == []
+    assert budget.calls == ["user-a"]
+
+    no_dimensions = replace(make_settings(), lila_memory_embedding_dimensions=None)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        settings=no_dimensions,
+    ) as client:
+        unavailable = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+    assert unavailable.status_code == 503
+    assert adapter.inputs == []
+
+
+def test_lila_memory_backfill_control_api_is_independent_from_chat_and_batch_budgets(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-backfill-api-budget-isolation.sqlite3", STORE_KEY)
+    asyncio.run(store.save_memory(
+        principal_id="user-a",
+        memory=MemorySnippet(memory_id="api-budget-memory", content="private backfill content"),
+    ))
+    adapter = RecordingEmbeddingAdapter()
+    chat_limiter = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="chat quota exhausted",
+        headers={"Retry-After": "60"},
+    ))
+    api_limiter = RecordingTurnLimiter()
+    batch_limiter = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+
+    with make_client(
+        turn_limiter=chat_limiter,
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=batch_limiter,
+        backfill_api_limiter=api_limiter,
+        settings=settings,
+    ) as client:
+        status_response = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        batch_response = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+
+    assert status_response.status_code == 200
+    assert status_response.json()["state"] == "not_started"
+    assert batch_response.status_code == 200
+    assert batch_response.json()["status"]["state"] == "complete"
+    assert batch_response.json()["batch"]["embedded_count"] == 1
+    assert chat_limiter.calls == []
+    assert api_limiter.calls == ["user-a", "user-a"]
+    assert batch_limiter.calls == ["user-a"]
+    assert sum(len(call) for call in adapter.inputs) == 1
+
+
+def test_lila_memory_backfill_control_api_has_a_separate_redacted_limit(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-backfill-api-control-limit.sqlite3", STORE_KEY)
+    asyncio.run(store.save_memory(
+        principal_id="user-a",
+        memory=MemorySnippet(memory_id="api-limit-memory", content="private backfill content"),
+    ))
+    adapter = RecordingEmbeddingAdapter()
+    chat_limiter = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="chat quota exhausted",
+    ))
+    api_limiter = RecordingTurnLimiter(HTTPException(
+        status_code=429,
+        detail="internal redis key and limiter details",
+        headers={"Retry-After": "17"},
+    ))
+    batch_limiter = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+
+    with make_client(
+        turn_limiter=chat_limiter,
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_limiter=batch_limiter,
+        backfill_api_limiter=api_limiter,
+        settings=settings,
+    ) as client:
+        status_response = client.get(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        batch_response = client.post(
+            "/v1/lila/memory/vector-backfill",
+            headers={"Authorization": "Bearer user-a-token"},
+            json={"batch_size": 1},
+        )
+
+    for response in (status_response, batch_response):
+        assert response.status_code == 429
+        assert response.json()["detail"] == "Lila memory backfill API rate limit exceeded"
+        assert response.headers["Retry-After"] == "17"
+        assert "internal redis key" not in response.text
+        assert "chat quota" not in response.text
+    assert chat_limiter.calls == []
+    assert api_limiter.calls == ["user-a", "user-a"]
+    assert batch_limiter.calls == []
+    assert adapter.inputs == []
 
 
 def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
@@ -836,13 +1290,19 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
     owner_a = {"Authorization": "Bearer user-a-token"}
     owner_b = {"Authorization": "Bearer user-b-token"}
 
-    with make_client(
-        lila_store=SqliteLilaStore(database_path, STORE_KEY)
-    ) as client:
+    memory_store = SqliteLilaStore(database_path, STORE_KEY)
+    with make_client(lila_store=memory_store) as client:
         saved = client.put(
             "/v1/lila/memories/shared-memory",
             headers=owner_a,
-            json={"content": "The user enjoys nebula photography and astronomy"},
+            json={
+                "content": "The user enjoys nebula photography and astronomy",
+                "memory_type": "episodic",
+                "status": "confirmed",
+                "confidence": 0.91,
+                "importance": 0.85,
+                "valid_from_epoch_millis": 1_795_000_000_000,
+            },
         )
         assert saved.status_code == 200
         assert saved.json() == {"memory_id": "shared-memory", "saved": True}
@@ -875,6 +1335,20 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
             }
         ]
 
+    stored_memory = asyncio.run(
+        memory_store.search_relevant_memories(
+            principal_id="user-a",
+            query="nebula",
+            limit=5,
+        )
+    )[0]
+    assert stored_memory.memory_type == "episodic"
+    assert stored_memory.status == "confirmed"
+    assert stored_memory.confidence == 0.91
+    assert stored_memory.importance == 0.85
+    assert stored_memory.provenance.source == "user_statement"
+    assert stored_memory.provenance.recorded_at_epoch_millis is not None
+
     # A new store instance models a backend restart against the same durable file.
     with make_client(
         lila_store=SqliteLilaStore(database_path, STORE_KEY)
@@ -901,6 +1375,169 @@ def test_lila_memory_api_is_owner_scoped_and_survives_store_reopen(tmp_path):
         )
         assert after_delete.status_code == 200
         assert after_delete.json()["memories"] == []
+
+
+def test_lila_memory_detail_returns_typed_record_and_storage_timestamps_only_to_owner(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", STORE_KEY)
+    owner_a = {"Authorization": "Bearer user-a-token"}
+    owner_b = {"Authorization": "Bearer user-b-token"}
+
+    with make_client(lila_store=store) as client:
+        saved = client.put(
+            "/v1/lila/memories/typed-memory",
+            headers=owner_a,
+            json={
+                "content": "The user prefers local-first model execution",
+                "memory_type": "semantic",
+                "status": "preference",
+                "confidence": 0.94,
+                "importance": 0.88,
+                "valid_from_epoch_millis": 1_795_000_000_000,
+            },
+        )
+        detail = client.get(
+            "/v1/lila/memories/typed-memory",
+            headers=owner_a,
+        )
+        other_owner = client.get(
+            "/v1/lila/memories/typed-memory",
+            headers=owner_b,
+        )
+        missing = client.get(
+            "/v1/lila/memories/missing-memory",
+            headers=owner_a,
+        )
+
+    assert saved.status_code == 200
+    assert detail.status_code == 200
+    assert other_owner.status_code == 404
+    assert missing.status_code == 404
+
+    body = detail.json()
+    memory = body["memory"]
+    assert memory["memory_id"] == "typed-memory"
+    assert memory["memory_type"] == "semantic"
+    assert memory["status"] == "preference"
+    assert memory["confidence"] == 0.94
+    assert memory["importance"] == 0.88
+    assert memory["provenance"]["source"] == "user_statement"
+    assert memory["provenance"]["recorded_at_epoch_millis"] is not None
+    assert memory["valid_from_epoch_millis"] == 1_795_000_000_000
+    assert memory["links"] == []
+    assert body["created_at_epoch_millis"] >= 0
+    assert body["updated_at_epoch_millis"] >= body["created_at_epoch_millis"]
+    assert "owner_key" not in body
+    assert "ciphertext" not in body
+
+
+def test_lila_memory_correction_is_append_only_authenticated_and_durable(tmp_path):
+    database_path = tmp_path / "lila.sqlite3"
+    owner_a = {"Authorization": "Bearer user-a-token"}
+    owner_b = {"Authorization": "Bearer user-b-token"}
+    store = SqliteLilaStore(database_path, STORE_KEY)
+
+    with make_client(lila_store=store) as client:
+        saved = client.put(
+            "/v1/lila/memories/original-preference",
+            headers=owner_a,
+            json={
+                "content": "Nebula telescope calibration is the original memory",
+                "memory_type": "semantic",
+                "status": "confirmed",
+            },
+        )
+        assert saved.status_code == 200
+
+        cross_owner = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_b,
+            json={
+                "content": "A private correction from another owner",
+                "memory_type": "semantic",
+            },
+        )
+        assert cross_owner.status_code == 404
+
+        missing_type = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_a,
+            json={"content": "Local ComfyUI workflow records the corrected preference"},
+        )
+        assert missing_type.status_code == 422
+
+        payload = {
+            "content": "Local ComfyUI workflow records the corrected preference",
+            "memory_type": "semantic",
+            "status": "confirmed",
+            "confidence": 0.99,
+            "importance": 0.95,
+        }
+        corrected = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_a,
+            json=payload,
+        )
+        assert corrected.status_code == 200
+        response = corrected.json()
+        assert response["previous_memory_id"] == "original-preference"
+        assert response["memory_id"] != "original-preference"
+        assert response["corrected"] is True
+
+        repeated = client.post(
+            "/v1/lila/memories/original-preference/corrections",
+            headers=owner_a,
+            json=payload,
+        )
+        replacement_detail = client.get(
+            f"/v1/lila/memories/{response['memory_id']}",
+            headers=owner_a,
+        )
+        previous_detail = client.get(
+            "/v1/lila/memories/original-preference",
+            headers=owner_a,
+        )
+        assert repeated.status_code == 409
+        assert replacement_detail.status_code == 200
+        assert replacement_detail.json()["memory"]["links"] == [
+            {
+                "target_memory_id": "original-preference",
+                "relation": "supersedes",
+            }
+        ]
+        assert replacement_detail.json()["memory"]["provenance"]["recorded_at_epoch_millis"] is not None
+        assert previous_detail.status_code == 200
+        assert previous_detail.json()["memory"]["status"] == "superseded"
+
+    reopened = SqliteLilaStore(database_path, STORE_KEY)
+    previous = asyncio.run(reopened.search_relevant_memories(
+        principal_id="user-a",
+        query="nebula telescope calibration",
+        limit=5,
+    ))
+    current = asyncio.run(reopened.search_relevant_memories(
+        principal_id="user-a",
+        query="local ComfyUI workflow",
+        limit=5,
+    ))
+    other_owner = asyncio.run(reopened.search_relevant_memories(
+        principal_id="user-b",
+        query="nebula telescope calibration",
+        limit=5,
+    ))
+
+    assert len(previous) == 1
+    assert previous[0].memory_id == "original-preference"
+    assert previous[0].content == "Nebula telescope calibration is the original memory"
+    assert previous[0].status == "superseded"
+    assert len(current) == 1
+    assert current[0].memory_id == response["memory_id"]
+    assert current[0].links == (
+        MemoryLink(
+            target_memory_id="original-preference",
+            relation="supersedes",
+        ),
+    )
+    assert other_owner == ()
 
 
 @pytest.mark.parametrize(
@@ -977,3 +1614,63 @@ def test_lila_memory_search_without_query_lists_recent_owner_scoped_memories(tmp
     assert [item["memory_id"] for item in recent_b.json()["memories"]] == [
         "owner-b-only"
     ]
+
+
+
+def test_lila_identity_endpoint_requires_bearer_authentication():
+    with make_client() as client:
+        response = client.get("/v1/lila/identity")
+
+    assert response.status_code == 401
+
+
+def test_lila_identity_is_identical_for_authenticated_owners_and_excludes_user_preferences():
+    with make_client() as client:
+        owner_a = client.get(
+            "/v1/lila/identity",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        owner_b = client.get(
+            "/v1/lila/identity",
+            headers={"Authorization": "Bearer user-b-token"},
+        )
+
+    assert owner_a.status_code == owner_b.status_code == 200
+    assert owner_a.json() == owner_b.json()
+    assert owner_a.headers["cache-control"] == "no-store"
+    assert owner_a.json()["agent_id"] == "lila.primary"
+    assert owner_a.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision
+    assert len(owner_a.json()["identity_revision"]) == 64
+    assert "principal_id" not in owner_a.json()
+    assert "long_term_goals" not in owner_a.json()
+    assert "decision_preferences" not in owner_a.json()
+
+
+def test_lila_identity_endpoint_fails_closed_without_generic_or_bundled_fallback():
+    class FailingIdentityRepository:
+        def get_primary_identity(self):
+            raise RuntimeError("private identity storage detail")
+
+    with make_client(identity_repository=FailingIdentityRepository()) as client:
+        response = client.get(
+            "/v1/lila/identity",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Lila identity is temporarily unavailable"
+    assert "private identity storage detail" not in response.text
+
+
+def test_lila_turn_response_contains_core_owned_identity_revision():
+    service, _, _, _ = build_service()
+    with make_client(service=service) as client:
+        response = client.post(
+            "/v1/lila/turns",
+            headers=turn_headers(),
+            json={"conversation_id": "identity-chat", "message": "Привет"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["agent_id"] == "lila.primary"
+    assert response.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision

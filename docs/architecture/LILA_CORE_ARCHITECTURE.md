@@ -33,6 +33,41 @@ Core не обязан быть одной конкретной языковой
 
 Все контуры обращаются к этому общему слою. Контекст не должен распадаться на независимые наборы воспоминаний для каждой модели или каждого клиентского приложения.
 
+### Извлечение связанных воспоминаний
+
+После первичного owner-scoped поиска Core выполняет ограниченное одношаговое раскрытие типизированных связей найденных записей. Каждая цель загружается повторно через API того же аутентифицированного владельца; идентификаторы памяти не передаются модели. В контекст добавляются только явно помеченные отношения и содержимое связанной записи. Связь `supersedes` не возвращает устаревшую запись в активный контекст, а записи со статусом `superseded` исключаются. Связи `contradicts` сохраняются как явное противоречие, а не сливаются в один факт.
+
+Раскрытие ограничено фиксированным числом рёбер и одной глубиной, чтобы циклы и большие графы не раздували контекст. Все фрагменты и связи остаются недоверенными данными, отделёнными от системной идентичности и инструкций.
+
+### Persistent semantic vectors
+
+- Backend schema 9 adds `lila_memory_vectors` to the existing `SqliteLilaStore`; vectors are encrypted with the same AES-GCM key hierarchy as memory content. Owner, memory and profile identifiers are HMAC-derived. Provider/model identifiers, source text and vector values are not stored in plaintext.
+- The profile namespace binds provider type, a one-way endpoint fingerprint, configured model ID and vector dimensions. A model or dimension change causes a cache miss and bounded re-embedding; at most four profiles are retained per memory.
+- `SemanticMemorySearch` embeds the query on each request, loads matching encrypted vectors for the current bounded recent window (maximum 31 records), and lazily backfills only missing candidates. Existing candidate vectors are reused across requests and process restarts.
+- Memory updates invalidate cached vectors. A backfill completed after a concurrent correction is rejected by comparing an owner-bound HMAC of the current source content. Superseding a memory removes its cached vector; deleting a memory cascades to its vector rows.
+- Schema 8→9 is additive and preserves existing memories/history. This slice does not perform an unbounded historical backfill: semantic candidate discovery still begins with the 31 most recently updated owner-scoped memories. Broader indexed-history retrieval and consolidation remain future work.
+
+### Безопасная консолидация долговременной памяти
+
+Консолидация работает как review-only планировщик, а не как автоматическое переписывание памяти:
+
+- Источник кандидатов — только уже проиндексированные записи текущего authenticated owner и точного embedding profile; один проход ограничен 128 записями.
+- Точные дубликаты определяются после NFKC, casefold и нормализации пробелов. Семантическое перекрытие предлагается только при cosine similarity не ниже 0.985 по умолчанию.
+- Сравниваются записи одного типа с пересекающимися интервалами валидности; superseded/future-valid записи и уже связанные пары исключаются.
+- План содержит только идентификаторы, тип, score, причину и флаг усечения — без plaintext памяти, векторов и provider metadata.
+- Planner не вызывает embedding provider, не создаёт связи, не исправляет, не объединяет и не удаляет записи. Каждое предложение требует явной проверки; дальнейшее изменение допускается только отдельным owner-authenticated действием через существующий MemoryWriter.correct_memory.
+
+## 3. Функциональные контуры Lila Core
+
+### Поиск и ранжирование памяти
+
+- Полный типизированный объект памяти (тип, статус, confidence, importance, provenance, временная валидность и связи) хранится внутри аутентифицированного шифротекста.
+- Для первичного лексического поиска используется owner-bound HMAC token index: индекс не хранит исходные слова и не позволяет одному владельцу искать по индексам другого.
+- После дешифрования и повторной проверки лексического совпадения Core выполняет детерминированное metadata reranking. Лексическая релевантность остаётся главным сигналом; статус, confidence и importance влияют только на ограниченную долю итогового score.
+- Записи с будущим `valid_from` не попадают в текущий контекст. Истёкшие записи остаются доступными для исторических запросов, но ранжируются ниже актуальных.
+- В текущей реализации **не используется FTS5**: обычный plaintext FTS-индекс вынес бы поисковые слова за пределы шифротекста. Переход на FTS5 допустим только после отдельного privacy/performance review; предпочтительный вариант должен индексировать непрозрачные HMAC-токены, а не plaintext.
+- Аутентифицированный `GET /v1/lila/memories/{memory_id}` возвращает владельцу полный типизированный объект, provenance, confidence, validity, связи и серверные timestamps создания/обновления. Для отсутствующей и чужой записи используется одинаковый 404; поисковый endpoint сохраняет прежнюю компактную проекцию.
+
 ## 3. Функциональные контуры Lila Core
 
 Контуры — специализированные функциональные подсистемы. Они могут работать совместно и передавать задачи друг другу.
@@ -78,6 +113,16 @@ Router выбирает **модель-исполнитель**, но не по�
 - специализированные возможности и масштабирование.
 
 Локальные и облачные модели — взаимодополняемые исполнители. Ни одна из них не должна становиться единственным носителем идентичности или памяти Лилы.
+
+### Серверная проверка реальных model providers
+
+Dedicated Lila Core Backend CI проверяет production composition root независимо от Android/Windows клиентов:
+
+- Реальный native Ollama endpoint проходит authenticated provider registration, model probe, per-conversation selection и model-powered turn.
+- Реальный llama.cpp server проходит тот же Core API через OpenAI-compatible adapter (/v1/models, /v1/chat/completions).
+- Оба сценария используют подписанный JWT/JWKS, owner-scoped encrypted SQLite, проверку истории после перезапуска приложения и изоляцию другого владельца.
+- Проверка фиксирует только HTTP method, port, path и status code; prompts, response bodies, authorization headers и secrets не журналируются.
+- Это подтверждает серверный контракт Ollama и OpenAI-compatible протокола. Реальный LM Studio на пользовательской Windows-среде остаётся отдельной, отложенной проверкой.
 
 ## 6. Клиентские приложения
 

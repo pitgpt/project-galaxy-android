@@ -14,8 +14,9 @@ from .adapters import (
     ModelAdapterContractError,
     ModelProviderConnectionUnavailable,
 )
-from .context import AssembledContext
+from .context import AssembledContext, render_memory_context
 from .contracts import CoreTurnResponse
+from .identity import render_provider_neutral_system_prompt
 from .openai_compatible import (
     MAX_DISCOVERED_MODELS,
     MAX_PROVIDER_MODEL_LIST_BYTES,
@@ -58,14 +59,16 @@ class OllamaModelAdapter:
 
     def _messages(self, context: AssembledContext) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": self._config.system_prompt}
+            {
+                "role": "system",
+                "content": render_provider_neutral_system_prompt(
+                    context.identity,
+                    self._config.system_prompt,
+                ),
+            }
         ]
-        if context.relevant_memories:
-            memory_payload = json.dumps(
-                [{"content": item.content} for item in context.relevant_memories],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+        if context.relevant_memories or context.memory_associations:
+            memory_payload = render_memory_context(context)
             messages.append({
                 "role": "user",
                 "content": (

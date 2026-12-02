@@ -2,8 +2,8 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 
-from .lila_core.openai_compatible import DEFAULT_LILA_SYSTEM_PROMPT
-from .lila_core.provider_registry import DEFAULT_LOCAL_PROVIDER_PORTS
+from .lila_core.openai_compatible import DEFAULT_LILA_SYSTEM_PROMPT, OpenAICompatibleConfig
+from .lila_core.provider_registry import DEFAULT_LOCAL_PROVIDER_PORTS, validate_provider_endpoint
 
 
 def _read_secret_setting(name: str, *, max_bytes: int) -> tuple[str | None, bool]:
@@ -88,6 +88,12 @@ class Settings:
     lila_database_path: str | None = None
     lila_storage_encryption_key: bytes | None = field(default=None, repr=False)
     lila_system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
+    lila_memory_embedding_provider_type: str | None = None
+    lila_memory_embedding_base_url: str | None = None
+    lila_memory_embedding_model_id: str | None = None
+    lila_memory_embedding_api_key: str | None = field(default=None, repr=False)
+    lila_memory_embedding_timeout_seconds: float = 15.0
+    lila_memory_embedding_dimensions: int | None = None
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -115,9 +121,28 @@ class Settings:
         ))
 
     @property
+    def lila_memory_embedding_configuration_requested(self) -> bool:
+        return any((
+            self.lila_memory_embedding_provider_type,
+            self.lila_memory_embedding_base_url,
+            self.lila_memory_embedding_model_id,
+            self.lila_memory_embedding_api_key,
+            self.lila_memory_embedding_dimensions,
+        ))
+
+    @property
+    def lila_memory_embedding_is_configured(self) -> bool:
+        return bool(
+            self.lila_memory_embedding_provider_type in {"local", "cloud"}
+            and self.lila_memory_embedding_base_url
+            and self.lila_memory_embedding_model_id
+        )
+
+    @property
     def lila_configuration_requested(self) -> bool:
         return any((
             self.lila_provider_configuration_requested,
+            self.lila_memory_embedding_configuration_requested,
             self.lila_database_path,
             self.lila_storage_encryption_key is not None,
         ))
@@ -222,6 +247,71 @@ class Settings:
                     "LILA_LOCAL_PROVIDER_PORTS must contain 1 to 32 unique decimal ports between 1024 and 65535"
                 ) from None
 
+        lila_memory_embedding_provider_type = (
+            os.getenv("LILA_MEMORY_EMBEDDING_PROVIDER_TYPE") or None
+        )
+        if lila_memory_embedding_provider_type is not None:
+            lila_memory_embedding_provider_type = lila_memory_embedding_provider_type.strip().lower() or None
+        lila_memory_embedding_base_url = os.getenv("LILA_MEMORY_EMBEDDING_BASE_URL") or None
+        lila_memory_embedding_model_id = os.getenv("LILA_MEMORY_EMBEDDING_MODEL_ID") or None
+        dimensions_text = os.getenv("LILA_MEMORY_EMBEDDING_DIMENSIONS") or None
+        lila_memory_embedding_dimensions = None
+        if dimensions_text is not None:
+            if not dimensions_text.isascii() or not dimensions_text.isdecimal():
+                raise RuntimeError(
+                    "LILA_MEMORY_EMBEDDING_DIMENSIONS must be an integer between 1 and 4096"
+                )
+            lila_memory_embedding_dimensions = int(dimensions_text)
+            if not 1 <= lila_memory_embedding_dimensions <= 4096:
+                raise RuntimeError(
+                    "LILA_MEMORY_EMBEDDING_DIMENSIONS must be an integer between 1 and 4096"
+                )
+        lila_memory_embedding_api_key, _ = _read_secret_setting(
+            "LILA_MEMORY_EMBEDDING_API_KEY", max_bytes=4096
+        )
+        try:
+            lila_memory_embedding_timeout_seconds = float(
+                os.getenv("LILA_MEMORY_EMBEDDING_TIMEOUT_SECONDS", "15")
+            )
+        except ValueError:
+            raise RuntimeError("LILA_MEMORY_EMBEDDING_TIMEOUT_SECONDS must be a number") from None
+        if not 1 <= lila_memory_embedding_timeout_seconds <= 120:
+            raise RuntimeError("LILA_MEMORY_EMBEDDING_TIMEOUT_SECONDS must be between 1 and 120")
+        lila_memory_embedding_requested = any((
+            lila_memory_embedding_provider_type,
+            lila_memory_embedding_base_url,
+            lila_memory_embedding_model_id,
+            lila_memory_embedding_api_key,
+            dimensions_text,
+        ))
+        lila_memory_embedding_complete = bool(
+            lila_memory_embedding_provider_type in {"local", "cloud"}
+            and lila_memory_embedding_base_url
+            and lila_memory_embedding_model_id
+        )
+        if lila_memory_embedding_requested and not lila_memory_embedding_complete:
+            raise RuntimeError(
+                "Lila memory embedding configuration requires provider type, base URL and model ID"
+            )
+        if lila_memory_embedding_complete:
+            try:
+                validate_provider_endpoint(
+                    lila_memory_embedding_provider_type,
+                    lila_memory_embedding_base_url,
+                    local_allowed_ports=lila_local_provider_ports,
+                )
+                OpenAICompatibleConfig(
+                    provider_id="memory-embedding",
+                    base_url=lila_memory_embedding_base_url,
+                    model_id=lila_memory_embedding_model_id,
+                    api_key=lila_memory_embedding_api_key,
+                    timeout_seconds=lila_memory_embedding_timeout_seconds,
+                )
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    "LILA_MEMORY_EMBEDDING provider endpoint or model configuration is invalid"
+                ) from None
+
         lila_provider_id = os.getenv("LILA_PROVIDER_ID", "default").strip()
         lila_system_prompt = os.getenv("LILA_SYSTEM_PROMPT", DEFAULT_LILA_SYSTEM_PROMPT)
         if not lila_system_prompt.strip() or len(lila_system_prompt) > 8000:
@@ -254,6 +344,12 @@ class Settings:
             raise RuntimeError(
                 "Lila configuration is incomplete: operator provider settings require LILA_PROVIDER_BASE_URL, "
                 "LILA_MODEL_ID, LILA_DATABASE_PATH and LILA_STORAGE_ENCRYPTION_KEY"
+            )
+        if lila_memory_embedding_requested and not (
+            lila_memory_embedding_complete and lila_storage_complete
+        ):
+            raise RuntimeError(
+                "Lila memory embeddings require a complete provider configuration and encrypted persistent storage"
             )
         if environment == "production" and not lila_storage_complete:
             raise RuntimeError(
@@ -305,4 +401,10 @@ class Settings:
             lila_database_path=lila_database_path,
             lila_storage_encryption_key=lila_storage_encryption_key,
             lila_system_prompt=lila_system_prompt,
+            lila_memory_embedding_provider_type=lila_memory_embedding_provider_type,
+            lila_memory_embedding_base_url=lila_memory_embedding_base_url,
+            lila_memory_embedding_model_id=lila_memory_embedding_model_id,
+            lila_memory_embedding_api_key=lila_memory_embedding_api_key,
+            lila_memory_embedding_timeout_seconds=lila_memory_embedding_timeout_seconds,
+            lila_memory_embedding_dimensions=lila_memory_embedding_dimensions,
         )

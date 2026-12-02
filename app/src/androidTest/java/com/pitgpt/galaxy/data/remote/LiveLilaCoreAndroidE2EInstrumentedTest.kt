@@ -3,6 +3,14 @@ package com.pitgpt.galaxy.data.remote
 import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.util.Base64
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -19,14 +27,17 @@ import com.pitgpt.galaxy.core.model.ConversationMessage
 import com.pitgpt.galaxy.core.model.ImageGenerationRequest
 import com.pitgpt.galaxy.core.model.ImageGenerationState
 import com.pitgpt.galaxy.core.model.MessageRole
+import com.pitgpt.galaxy.core.model.StoredGeneratedImage
 import com.pitgpt.galaxy.core.usecase.PersistGeneratedImageResult
 import com.pitgpt.galaxy.core.usecase.SubmitImageGeneration
 import com.pitgpt.galaxy.data.providers.comfyui.ComfyUiNodeInput
 import com.pitgpt.galaxy.data.providers.comfyui.ComfyUiWorkflowTemplate
 import com.pitgpt.galaxy.ui.lilaFallbackNoticeText
 import com.pitgpt.galaxy.ui.mergeRemoteHistory
+import com.pitgpt.galaxy.ui.LilaMemorySettingsScreen
 import java.io.File
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -35,6 +46,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -45,6 +57,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class LiveLilaCoreAndroidE2EInstrumentedTest {
+    @get:Rule
+    val composeRule = createComposeRule()
+
     @Test
     fun authenticatedAndroidClientSwitchesProvidersAndCommitsSqlCipherHistory() = runBlocking {
         val arguments = InstrumentationRegistry.getArguments()
@@ -63,11 +78,13 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
         val secondProviderBaseUrl = requiredString(config, "second_provider_base_url")
         val modelId = requiredString(config, "model_id")
         val llamaCppModelId = requiredString(config, "second_model_id")
+        val llamaCppProviderId = requiredString(config, "llama_cpp_provider_id")
         val conversationId = stableLilaConversationId(ownerKey, characterId)
         val storageCharacterId = "owner:$ownerKey:$characterId"
         val tokenProvider = GalaxyAccessTokenProvider { accessToken }
         val catalogRequestIds = mutableListOf<String>()
         val catalogDiagnostics = mutableListOf<LilaRequestDiagnostic>()
+        val memoryRequests = Collections.synchronizedList(mutableListOf<MemoryRequestTrace>())
         val catalog = HttpLilaProviderCatalog(
             baseUrl = baseUrl,
             accessTokenProvider = tokenProvider,
@@ -76,579 +93,867 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
             },
             diagnosticObserver = catalogDiagnostics::add
         )
-        suspend fun <T> catalogStep(name: String, action: suspend () -> T): T {
-            try {
-                return action()
-            } catch (exception: Exception) {
-                val diagnostic = catalogDiagnostics.lastOrNull()
-                val requestId = diagnostic?.requestId
-                    ?: catalogRequestIds.lastOrNull()
-                    ?: "not-issued"
-                val operation = diagnostic?.operation ?: name
-                val category = diagnostic?.category ?: "not-captured"
-                val httpStatus = diagnostic?.httpStatus?.toString() ?: "none"
-                val failure = AssertionError(
-                    "Live Lila catalog step=${operation} request_id=${requestId} " +
-                        "category=${category} http_status=${httpStatus} " +
-                        "exception=${exception.javaClass.simpleName}"
-                )
-                failure.initCause(exception)
-                throw failure
-            }
+        val memoryClient = HttpLilaMemoryClient { method, path, body ->
+            memoryRequests += MemoryRequestTrace(
+                method = method,
+                route = memoryRequestRoute(path),
+                batchSize = body?.optInt("batch_size")
+            )
+            catalog.requestJson(method, path, body)
         }
         val app = InstrumentationRegistry.getInstrumentation()
             .targetContext.applicationContext as GalaxyApplication
-        val llamaCppProviderId = requiredString(config, "llama_cpp_provider_id")
-        var generatedImageRequestId: String? = null
-        var generatedImageJobId: String? = null
-        var generatedImageAssetId: String? = null
+        val turnProvider = HttpLilaTurnProvider(baseUrl, tokenProvider)
+        val identity = catalogStep(
+            catalog,
+            catalogRequestIds,
+            catalogDiagnostics,
+            "load-primary-identity"
+        ) {
+            HttpLilaIdentityRepository(catalog).getPrimaryIdentity()
+        }
+        assertEquals("lila.primary", identity.agentId)
+        assertEquals(1, identity.schemaVersion)
+
+        val state = LiveE2eState(
+            config = config,
+            app = app,
+            catalog = catalog,
+            memoryClient = memoryClient,
+            turnProvider = turnProvider,
+            ownerKey = ownerKey,
+            characterId = characterId,
+            storageCharacterId = storageCharacterId,
+            conversationId = conversationId,
+            providerId = providerId,
+            providerBaseUrl = providerBaseUrl,
+            modelId = modelId,
+            llamaCppProviderId = llamaCppProviderId,
+            secondProviderBaseUrl = secondProviderBaseUrl,
+            llamaCppModelId = llamaCppModelId,
+            identityAgentId = identity.agentId,
+            identityRevision = identity.identityRevision,
+            catalogRequestIds = catalogRequestIds,
+            catalogDiagnostics = catalogDiagnostics,
+            memoryRequests = memoryRequests
+        )
 
         try {
-            val created = catalogStep("create-provider") {
-                catalog.createProvider(
-                    providerId = providerId,
-                    providerType = "local",
-                    baseUrl = providerBaseUrl,
-                    modelId = modelId,
-                    apiKey = null,
-                    timeoutSeconds = 120.0
-                )
-            }
-            assertEquals(providerId, created.providerId)
-            assertEquals("local", created.providerType)
-            assertTrue(!created.hasApiKey)
+            verifyAuthenticatedMemoryBackfill(state)
+            val primaryTurn = verifyPrimaryOllamaTurn(state)
+            verifyLlamaCppTurn(state, primaryTurn)
+            configureExplicitFallback(state)
+            val fallback = sendFallbackTurn(state)
+            verifyFallbackHistoryAndReplay(state, fallback)
+            val image = generateComfyUiImage(state)
+            verifyPersistedImage(state, image)
+            verifyIndependentEncryptedDatabase(state, image)
+        } finally {
+            cleanupLiveE2eState(state)
+        }
+    }
 
-            val probe = catalogStep("probe-provider") {
-                catalog.probeProvider(providerId)
-            }
-            assertTrue(probe.connectionReachable)
-            assertEquals(true, probe.configuredModelAvailable)
-            assertTrue(probe.modelIds.contains(modelId))
+    private data class LiveE2eState(
+        val config: JSONObject,
+        val app: GalaxyApplication,
+        val catalog: HttpLilaProviderCatalog,
+        val memoryClient: HttpLilaMemoryClient,
+        val turnProvider: HttpLilaTurnProvider,
+        val ownerKey: String,
+        val characterId: String,
+        val storageCharacterId: String,
+        val conversationId: String,
+        val providerId: String,
+        val providerBaseUrl: String,
+        val modelId: String,
+        val llamaCppProviderId: String,
+        val secondProviderBaseUrl: String,
+        val llamaCppModelId: String,
+        val identityAgentId: String,
+        val identityRevision: String,
+        val catalogRequestIds: MutableList<String>,
+        val catalogDiagnostics: MutableList<LilaRequestDiagnostic>,
+        val memoryRequests: MutableList<MemoryRequestTrace>,
+        val cleanup: LiveE2eCleanup = LiveE2eCleanup()
+    )
 
-            val selection = catalogStep("select-conversation-model") {
-                catalog.setConversationModel(
-                    conversationId = conversationId,
-                    providerId = providerId,
-                    modelId = modelId
-                )
-            }
-            assertTrue(selection.selected)
-            assertEquals(providerId, selection.providerId)
-            assertEquals(modelId, selection.modelId)
+    private data class MemoryRequestTrace(
+        val method: String,
+        val route: String,
+        val batchSize: Int?
+    )
 
-            val turnProvider = HttpLilaTurnProvider(baseUrl, tokenProvider)
-            val messageText = "Привет, Лила. Ответь одним коротким предложением."
-            val idempotencyKey = UUID.randomUUID().toString()
-            val createdAt = System.currentTimeMillis()
-            val pendingId = "lila-pending-$idempotencyKey"
-            val pending = ConversationMessage(
+    private data class LiveE2eCleanup(
+        val backfillMemoryIds: MutableList<String> = mutableListOf(),
+        var generatedImageRequestId: String? = null,
+        var generatedImageJobId: String? = null,
+        var generatedImageAssetId: String? = null
+    )
+
+    private data class TurnSnapshot(
+        val messageText: String,
+        val idempotencyKey: String,
+        val createdAt: Long,
+        val pendingId: String,
+        val result: LilaTurnResult
+    )
+
+    private data class ImageSnapshot(
+        val request: ImageGenerationRequest,
+        val jobId: String,
+        val storedImage: StoredGeneratedImage
+    )
+
+    private suspend fun verifyPrimaryOllamaTurn(state: LiveE2eState): TurnSnapshot {
+        val created = catalogStep(state, "create-provider") {
+            state.catalog.createProvider(
+                providerId = state.providerId,
+                providerType = "local",
+                baseUrl = state.providerBaseUrl,
+                modelId = state.modelId,
+                apiKey = null,
+                timeoutSeconds = 120.0
+            )
+        }
+        assertEquals(state.providerId, created.providerId)
+        assertEquals("local", created.providerType)
+        assertTrue(!created.hasApiKey)
+
+        val probe = catalogStep(state, "probe-provider") {
+            state.catalog.probeProvider(state.providerId)
+        }
+        assertTrue(probe.connectionReachable)
+        assertEquals(true, probe.configuredModelAvailable)
+        assertTrue(probe.modelIds.contains(state.modelId))
+
+        val selection = catalogStep(state, "select-conversation-model") {
+            state.catalog.setConversationModel(
+                conversationId = state.conversationId,
+                providerId = state.providerId,
+                modelId = state.modelId
+            )
+        }
+        assertTrue(selection.selected)
+        assertEquals(state.providerId, selection.providerId)
+        assertEquals(state.modelId, selection.modelId)
+
+        val messageText = "Привет, Лила. Ответь одним коротким предложением."
+        val idempotencyKey = UUID.randomUUID().toString()
+        val createdAt = System.currentTimeMillis()
+        val pendingId = "lila-pending-$idempotencyKey"
+        state.app.conversations.append(
+            ConversationMessage(
                 id = pendingId,
-                characterId = storageCharacterId,
+                characterId = state.storageCharacterId,
                 role = MessageRole.USER,
                 content = messageText,
                 createdAtEpochMillis = createdAt
             )
+        )
+        val result = state.turnProvider.sendTurn(
+            conversationId = state.conversationId,
+            message = messageText,
+            idempotencyKey = idempotencyKey
+        )
+        assertEquals(state.conversationId, result.conversationId)
+        assertEquals(state.identityAgentId, result.agentId)
+        assertEquals(state.identityRevision, result.identityRevision)
+        assertEquals(state.providerId, result.providerId)
+        assertEquals(state.modelId, result.modelId)
+        assertTrue(result.text.isNotBlank())
 
-            // This is the same durable outbox boundary used by GalaxyHome:
-            // persist the pending user turn before the authenticated HTTP call.
-            app.conversations.append(pending)
-            val result = turnProvider.sendTurn(
-                conversationId = conversationId,
-                message = messageText,
-                idempotencyKey = idempotencyKey
-            )
+        val remoteHistory = state.turnProvider.loadAllHistory(state.conversationId)
+        assertEquals(2, remoteHistory.size)
+        assertEquals("user", remoteHistory[0].role)
+        assertEquals(messageText, remoteHistory[0].content)
+        assertEquals("assistant", remoteHistory[1].role)
+        assertEquals(result.text, remoteHistory[1].content)
+        assertEquals(result.identityRevision, remoteHistory[1].identityRevision)
 
-            assertEquals(conversationId, result.conversationId)
-            assertEquals(providerId, result.providerId)
-            assertEquals(modelId, result.modelId)
-            assertTrue(result.text.isNotBlank())
-
-            val remoteHistory = turnProvider.loadAllHistory(conversationId)
-            assertEquals(2, remoteHistory.size)
-            assertEquals("user", remoteHistory[0].role)
-            assertEquals(messageText, remoteHistory[0].content)
-            assertEquals("assistant", remoteHistory[1].role)
-            assertEquals(result.text, remoteHistory[1].content)
-
-            val userMessage = ConversationMessage(
-                id = "lila-$conversationId-user-$idempotencyKey",
-                characterId = storageCharacterId,
+        state.app.conversations.commitPendingTurn(
+            pendingMessageId = pendingId,
+            userMessage = ConversationMessage(
+                id = "lila-${state.conversationId}-user-$idempotencyKey",
+                characterId = state.storageCharacterId,
                 role = MessageRole.USER,
                 content = messageText,
                 createdAtEpochMillis = createdAt
-            )
-            val assistantMessage = ConversationMessage(
-                id = "lila-$conversationId-assistant-$idempotencyKey",
-                characterId = storageCharacterId,
+            ),
+            assistantMessage = ConversationMessage(
+                id = "lila-${state.conversationId}-assistant-$idempotencyKey",
+                characterId = state.storageCharacterId,
                 role = MessageRole.CHARACTER,
                 content = result.text,
-                createdAtEpochMillis = System.currentTimeMillis()
+                createdAtEpochMillis = System.currentTimeMillis(),
+                identityRevision = result.identityRevision
             )
-            app.conversations.commitPendingTurn(
-                pendingMessageId = pendingId,
-                userMessage = userMessage,
-                assistantMessage = assistantMessage
+        )
+        val localHistory = state.app.conversations.getForCharacter(state.storageCharacterId)
+        assertEquals(2, localHistory.size)
+        assertEquals(listOf(MessageRole.USER, MessageRole.CHARACTER), localHistory.map { it.role })
+        assertEquals(messageText, localHistory[0].content)
+        assertEquals(result.text, localHistory[1].content)
+        assertEquals(result.identityRevision, localHistory[1].identityRevision)
+
+        return TurnSnapshot(messageText, idempotencyKey, createdAt, pendingId, result)
+    }
+
+    private suspend fun verifyLlamaCppTurn(
+        state: LiveE2eState,
+        primary: TurnSnapshot
+    ): TurnSnapshot {
+        val provider = catalogStep(state, "create-llama-cpp-provider") {
+            state.catalog.createProvider(
+                providerId = state.llamaCppProviderId,
+                providerType = "local",
+                baseUrl = state.secondProviderBaseUrl,
+                modelId = state.llamaCppModelId,
+                apiKey = null,
+                timeoutSeconds = 120.0
             )
+        }
+        assertEquals(state.llamaCppProviderId, provider.providerId)
+        assertEquals("local", provider.providerType)
+        assertTrue(!provider.hasApiKey)
 
-            val localHistory = app.conversations.getForCharacter(storageCharacterId)
-            assertEquals(2, localHistory.size)
-            assertEquals(listOf(MessageRole.USER, MessageRole.CHARACTER), localHistory.map { it.role })
-            assertEquals(messageText, localHistory[0].content)
-            assertEquals(result.text, localHistory[1].content)
+        val probe = catalogStep(state, "probe-llama-cpp-provider") {
+            state.catalog.probeProvider(state.llamaCppProviderId)
+        }
+        assertTrue(probe.connectionReachable)
+        assertEquals(true, probe.configuredModelAvailable)
+        assertTrue(probe.modelIds.contains(state.llamaCppModelId))
 
-            // Switch to a real llama.cpp server through its OpenAI-compatible /v1 API.
-            // The resolver must reach llama.cpp on its own port, not reuse Ollama's
-            // native /api/chat transport or the primary provider configuration.
-            val llamaCppProvider = catalogStep("create-llama-cpp-provider") {
-                catalog.createProvider(
-                    providerId = llamaCppProviderId,
-                    providerType = "local",
-                    baseUrl = secondProviderBaseUrl,
-                    modelId = llamaCppModelId,
-                    apiKey = null,
-                    timeoutSeconds = 120.0
-                )
+        val selection = catalogStep(state, "switch-conversation-model") {
+            state.catalog.setConversationModel(
+                conversationId = state.conversationId,
+                providerId = state.llamaCppProviderId,
+                modelId = state.llamaCppModelId
+            )
+        }
+        assertTrue(selection.selected)
+        assertEquals(state.llamaCppProviderId, selection.providerId)
+        assertEquals(state.llamaCppModelId, selection.modelId)
+
+        val messageText = "Продолжи тот же разговор и кратко подтверди переключение модели."
+        val idempotencyKey = UUID.randomUUID().toString()
+        val createdAt = System.currentTimeMillis()
+        val pendingId = "lila-pending-$idempotencyKey"
+        state.app.conversations.append(
+            ConversationMessage(
+                id = pendingId,
+                characterId = state.storageCharacterId,
+                role = MessageRole.USER,
+                content = messageText,
+                createdAtEpochMillis = createdAt
+            )
+        )
+        val result = state.turnProvider.sendTurn(
+            conversationId = state.conversationId,
+            message = messageText,
+            idempotencyKey = idempotencyKey
+        )
+        assertEquals(state.conversationId, result.conversationId)
+        assertEquals(state.identityAgentId, result.agentId)
+        assertEquals(state.identityRevision, result.identityRevision)
+        assertEquals(state.llamaCppProviderId, result.providerId)
+        assertEquals(state.llamaCppModelId, result.modelId)
+        assertTrue(result.text.isNotBlank())
+
+        val remoteHistory = state.turnProvider.loadAllHistory(state.conversationId)
+        assertEquals(4, remoteHistory.size)
+        assertEquals(
+            listOf("user", "assistant", "user", "assistant"),
+            remoteHistory.map { it.role }
+        )
+        assertEquals(primary.messageText, remoteHistory[0].content)
+        assertEquals(primary.result.text, remoteHistory[1].content)
+        assertEquals(primary.result.identityRevision, remoteHistory[1].identityRevision)
+        assertEquals(state.providerId, remoteHistory[1].providerId)
+        assertEquals(state.modelId, remoteHistory[1].modelId)
+        assertEquals(messageText, remoteHistory[2].content)
+        assertEquals(result.text, remoteHistory[3].content)
+        assertEquals(result.identityRevision, remoteHistory[3].identityRevision)
+        assertEquals(state.llamaCppProviderId, remoteHistory[3].providerId)
+        assertEquals(state.llamaCppModelId, remoteHistory[3].modelId)
+
+        state.app.conversations.commitPendingTurn(
+            pendingMessageId = pendingId,
+            userMessage = ConversationMessage(
+                id = "lila-${state.conversationId}-user-$idempotencyKey",
+                characterId = state.storageCharacterId,
+                role = MessageRole.USER,
+                content = messageText,
+                createdAtEpochMillis = createdAt
+            ),
+            assistantMessage = ConversationMessage(
+                id = "lila-${state.conversationId}-assistant-$idempotencyKey",
+                characterId = state.storageCharacterId,
+                role = MessageRole.CHARACTER,
+                content = result.text,
+                createdAtEpochMillis = System.currentTimeMillis(),
+                identityRevision = result.identityRevision
+            )
+        )
+        val localHistory = state.app.conversations.getForCharacter(state.storageCharacterId)
+        assertEquals(4, localHistory.size)
+        assertEquals(messageText, localHistory[2].content)
+        assertEquals(result.text, localHistory[3].content)
+        assertEquals(result.identityRevision, localHistory[3].identityRevision)
+
+        val restoredSelection = catalogStep(state, "restore-conversation-model") {
+            state.catalog.getConversationModel(state.conversationId)
+        }
+        assertTrue(restoredSelection.selected)
+        assertEquals(state.llamaCppProviderId, restoredSelection.providerId)
+        assertEquals(state.llamaCppModelId, restoredSelection.modelId)
+        return TurnSnapshot(messageText, idempotencyKey, createdAt, pendingId, result)
+    }
+
+    private suspend fun configureExplicitFallback(state: LiveE2eState) {
+        val fallbackSelection = catalogStep(state, "select-explicit-fallback") {
+            state.catalog.setConversationModel(
+                conversationId = state.conversationId,
+                providerId = state.providerId,
+                modelId = state.modelId,
+                fallbackProviderId = state.llamaCppProviderId,
+                fallbackModelId = state.llamaCppModelId
+            )
+        }
+        assertTrue(fallbackSelection.selected)
+        assertEquals(state.providerId, fallbackSelection.providerId)
+        assertEquals(state.llamaCppProviderId, fallbackSelection.fallbackProviderId)
+        assertEquals(state.llamaCppModelId, fallbackSelection.fallbackModelId)
+
+        val disabledPrimary = catalogStep(state, "disable-primary-provider") {
+            state.catalog.updateProvider(
+                providerId = state.providerId,
+                providerType = "local",
+                baseUrl = state.providerBaseUrl,
+                modelId = state.modelId,
+                apiKey = null,
+                clearApiKey = false,
+                timeoutSeconds = 120.0,
+                enabled = false
+            )
+        }
+        assertTrue(!disabledPrimary.enabled)
+    }
+
+    private suspend fun sendFallbackTurn(state: LiveE2eState): TurnSnapshot {
+        val messageText = "Продолжим тот же разговор через явно выбранную резервную модель."
+        val idempotencyKey = UUID.randomUUID().toString()
+        val createdAt = System.currentTimeMillis()
+        val pendingId = "lila-pending-$idempotencyKey"
+        state.app.conversations.append(
+            ConversationMessage(
+                id = pendingId,
+                characterId = state.storageCharacterId,
+                role = MessageRole.USER,
+                content = messageText,
+                createdAtEpochMillis = createdAt
+            )
+        )
+        val result = state.turnProvider.sendTurn(
+            conversationId = state.conversationId,
+            message = messageText,
+            idempotencyKey = idempotencyKey
+        )
+        assertEquals(state.conversationId, result.conversationId)
+        assertEquals(state.identityAgentId, result.agentId)
+        assertEquals(state.identityRevision, result.identityRevision)
+        assertEquals(state.llamaCppProviderId, result.providerId)
+        assertEquals(state.llamaCppModelId, result.modelId)
+        assertTrue(result.fallbackUsed)
+        assertEquals(state.providerId, result.fallbackFromProviderId)
+        assertEquals(state.modelId, result.fallbackFromModelId)
+        assertEquals("primary_provider_unavailable", result.fallbackReason)
+        assertTrue(result.text.isNotBlank())
+        return TurnSnapshot(messageText, idempotencyKey, createdAt, pendingId, result)
+    }
+
+    private suspend fun verifyFallbackHistoryAndReplay(
+        state: LiveE2eState,
+        fallback: TurnSnapshot
+    ) {
+        val remoteHistory = state.turnProvider.loadAllHistory(state.conversationId)
+        assertEquals(6, remoteHistory.size)
+        assertEquals(
+            listOf("user", "assistant", "user", "assistant", "user", "assistant"),
+            remoteHistory.map { it.role }
+        )
+        val assistant = remoteHistory.last()
+        assertEquals(fallback.messageText, remoteHistory[4].content)
+        assertEquals(fallback.result.text, assistant.content)
+        assertEquals(state.llamaCppProviderId, assistant.providerId)
+        assertEquals(state.llamaCppModelId, assistant.modelId)
+        assertTrue(assistant.fallbackUsed)
+        assertEquals(state.providerId, assistant.fallbackFromProviderId)
+        assertEquals(state.modelId, assistant.fallbackFromModelId)
+        assertEquals("primary_provider_unavailable", assistant.fallbackReason)
+        assertEquals(fallback.result.identityRevision, assistant.identityRevision)
+
+        state.app.conversations.commitPendingTurn(
+            pendingMessageId = fallback.pendingId,
+            userMessage = ConversationMessage(
+                id = "lila-${state.conversationId}-user-${fallback.idempotencyKey}",
+                characterId = state.storageCharacterId,
+                role = MessageRole.USER,
+                content = fallback.messageText,
+                createdAtEpochMillis = fallback.createdAt
+            ),
+            assistantMessage = ConversationMessage(
+                id = "lila-${state.conversationId}-assistant-${fallback.idempotencyKey}",
+                characterId = state.storageCharacterId,
+                role = MessageRole.CHARACTER,
+                content = fallback.result.text,
+                createdAtEpochMillis = fallback.createdAt + 1,
+                identityRevision = fallback.result.identityRevision
+            )
+        )
+
+        val noticeText = lilaFallbackNoticeText(
+            fallbackUsed = fallback.result.fallbackUsed,
+            providerId = fallback.result.providerId,
+            modelId = fallback.result.modelId,
+            fallbackFromProviderId = fallback.result.fallbackFromProviderId,
+            fallbackFromModelId = fallback.result.fallbackFromModelId,
+            fallbackReason = fallback.result.fallbackReason
+        )
+        assertNotNull(noticeText)
+        assertTrue(noticeText!!.contains("основной провайдер был недоступен до отправки"))
+        assertTrue(noticeText.contains("${state.llamaCppProviderId} · ${state.llamaCppModelId}"))
+
+        val restoredAfterRestart = mergeRemoteHistory(
+            characterId = state.storageCharacterId,
+            conversationId = state.conversationId,
+            local = emptyList(),
+            remote = remoteHistory
+        )
+        assertEquals(7, restoredAfterRestart.size)
+        assertEquals(
+            listOf(
+                MessageRole.USER,
+                MessageRole.CHARACTER,
+                MessageRole.USER,
+                MessageRole.CHARACTER,
+                MessageRole.USER,
+                MessageRole.CHARACTER,
+                MessageRole.SYSTEM
+            ),
+            restoredAfterRestart.map { it.role }
+        )
+        assertEquals(noticeText, restoredAfterRestart.last().content)
+        assertEquals(fallback.result.identityRevision, restoredAfterRestart[5].identityRevision)
+        state.app.conversations.replaceForCharacter(state.storageCharacterId, restoredAfterRestart)
+        val persisted = state.app.conversations.getForCharacter(state.storageCharacterId)
+        assertEquals(restoredAfterRestart, persisted)
+        assertEquals(fallback.result.identityRevision, persisted[5].identityRevision)
+
+        val replay = state.turnProvider.sendTurn(
+            conversationId = state.conversationId,
+            message = fallback.messageText,
+            idempotencyKey = fallback.idempotencyKey
+        )
+        assertEquals(fallback.result, replay)
+        assertEquals(6, state.turnProvider.loadAllHistory(state.conversationId).size)
+
+        val restoredSelection = catalogStep(state, "restore-fallback-selection") {
+            state.catalog.getConversationModel(state.conversationId)
+        }
+        assertTrue(restoredSelection.selected)
+        assertEquals(state.providerId, restoredSelection.providerId)
+        assertEquals(state.modelId, restoredSelection.modelId)
+        assertEquals(state.llamaCppProviderId, restoredSelection.fallbackProviderId)
+        assertEquals(state.llamaCppModelId, restoredSelection.fallbackModelId)
+    }
+
+    private suspend fun generateComfyUiImage(state: LiveE2eState): ImageSnapshot {
+        val imageProvider = LilaCoreImageGenerationProvider(state.catalog, state.app.comfyUiJobStore)
+        val imageWorkflowId = "lila.android-live-empty-image.v1"
+        val imageWorkflowJson = JSONObject()
+            .put(
+                "1",
+                JSONObject()
+                    .put("class_type", "EmptyImage")
+                    .put(
+                        "inputs",
+                        JSONObject()
+                            .put("width", 64)
+                            .put("height", 64)
+                            .put("batch_size", 1)
+                            .put("color", 3368652)
+                    )
+            )
+            .put(
+                "2",
+                JSONObject()
+                    .put("class_type", "SaveImage")
+                    .put(
+                        "inputs",
+                        JSONObject()
+                            .put("images", org.json.JSONArray().put("1").put(0))
+                            .put("filename_prefix", "lila-android-live")
+                    )
+            )
+            .toString()
+        val imageWorkflow = ComfyUiWorkflowTemplate(
+            id = imageWorkflowId,
+            workflowJson = imageWorkflowJson,
+            positivePrompt = ComfyUiNodeInput("2", "filename_prefix"),
+            width = ComfyUiNodeInput("1", "width"),
+            height = ComfyUiNodeInput("1", "height")
+        ).also { it.validateMappings() }
+        val configuration = imageProvider.configureProvider(
+            baseUrl = requiredString(state.config, "comfyui_base_url"),
+            workflow = imageWorkflow,
+            timeoutSeconds = 10.0
+        )
+        assertTrue(configuration.configured)
+        assertEquals(imageWorkflowId, configuration.workflowId)
+        val probe = imageProvider.testProvider()
+        assertTrue(probe.connectionReachable)
+        assertEquals(imageWorkflowId, probe.workflowId)
+
+        val request = ImageGenerationRequest(
+            id = UUID.randomUUID().toString(),
+            conversationId = state.conversationId,
+            characterId = state.storageCharacterId,
+            prompt = "lila-android-live-${UUID.randomUUID()}",
+            preferredMimeType = "image/png",
+            workflowId = imageWorkflowId,
+            width = 64,
+            height = 64,
+            createdAtEpochMillis = System.currentTimeMillis()
+        )
+        state.cleanup.generatedImageRequestId = request.id
+        state.app.imageGenerationRequests.put(request)
+        val jobId = SubmitImageGeneration(imageProvider)(request)
+        state.cleanup.generatedImageJobId = jobId
+
+        var status = imageProvider.status(jobId)
+        val deadline = System.currentTimeMillis() + 120_000L
+        while (
+            status.state != ImageGenerationState.COMPLETED &&
+            status.state != ImageGenerationState.FAILED &&
+            status.state != ImageGenerationState.CANCELLED &&
+            System.currentTimeMillis() < deadline
+        ) {
+            delay(500)
+            status = imageProvider.status(jobId)
+        }
+        assertEquals("ComfyUI image job did not complete", ImageGenerationState.COMPLETED, status.state)
+
+        val historyJob = imageProvider.history(state.conversationId)
+            .singleOrNull { it.jobId == jobId }
+        assertNotNull("The image job must be visible in the same Core conversation", historyJob)
+        assertEquals(state.conversationId, historyJob!!.conversationId)
+        assertEquals(request.prompt, historyJob.prompt)
+        assertEquals("completed", historyJob.state)
+
+        val storedImage = PersistGeneratedImageResult(imageProvider, state.app.generatedImages)(
+            request,
+            jobId
+        )
+        state.cleanup.generatedImageAssetId = storedImage.assetId
+        assertEquals(request.id, storedImage.requestId)
+        assertEquals(state.conversationId, storedImage.conversationId)
+        assertEquals(state.storageCharacterId, storedImage.characterId)
+        return ImageSnapshot(request, jobId, storedImage)
+    }
+
+    private suspend fun verifyPersistedImage(state: LiveE2eState, image: ImageSnapshot) {
+        assertEquals(
+            1,
+            state.app.generatedImages.listForConversation(state.conversationId)
+                .count { it.requestId == image.request.id }
+        )
+        assertEquals(image.request, state.app.imageGenerationRequests.get(image.request.id))
+        val localJob = state.app.comfyUiJobStore.get(image.jobId)
+        assertNotNull(localJob)
+        assertEquals(image.request.id, localJob!!.requestId)
+
+        val persistedBytes = state.app.generatedImages.read(image.storedImage.assetId)
+        try {
+            val pngSignature = byteArrayOf(
+                0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
+            )
+            assertTrue(persistedBytes.size >= 24)
+            assertTrue(persistedBytes.copyOfRange(0, 8).contentEquals(pngSignature))
+            assertEquals(64, pngInt(persistedBytes, 16))
+            assertEquals(64, pngInt(persistedBytes, 20))
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(persistedBytes)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            assertEquals(image.storedImage.sha256, digest)
+            assertEquals(image.storedImage.byteSize, persistedBytes.size.toLong())
+        } finally {
+            persistedBytes.fill(0)
+        }
+
+        assertEquals(6, state.turnProvider.loadAllHistory(state.conversationId).size)
+        val integrity = state.app.database.openHelper.writableDatabase
+            .query("PRAGMA integrity_check").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                cursor.getString(0)
             }
-            assertEquals(llamaCppProviderId, llamaCppProvider.providerId)
-            assertEquals("local", llamaCppProvider.providerType)
-            assertTrue(!llamaCppProvider.hasApiKey)
-
-            val llamaCppProbe = catalogStep("probe-llama-cpp-provider") {
-                catalog.probeProvider(llamaCppProviderId)
+        assertEquals("ok", integrity)
+        val journalMode = state.app.database.openHelper.writableDatabase
+            .query("PRAGMA journal_mode").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                cursor.getString(0).lowercase()
             }
-            assertTrue(llamaCppProbe.connectionReachable)
-            assertEquals(true, llamaCppProbe.configuredModelAvailable)
-            assertTrue(llamaCppProbe.modelIds.contains(llamaCppModelId))
+        assertEquals("The production SQLCipher Room database must use WAL", "wal", journalMode)
+    }
 
-            val switchedSelection = catalogStep("switch-conversation-model") {
-                catalog.setConversationModel(
-                    conversationId = conversationId,
-                    providerId = llamaCppProviderId,
-                    modelId = llamaCppModelId
-                )
-            }
-            assertTrue(switchedSelection.selected)
-            assertEquals(llamaCppProviderId, switchedSelection.providerId)
-            assertEquals(llamaCppModelId, switchedSelection.modelId)
+    private suspend fun verifyIndependentEncryptedDatabase(state: LiveE2eState, image: ImageSnapshot) {
+        val reopenedDatabase = openIndependentEncryptedDatabase(state.app)
+        try {
+            reopenedDatabase.openHelper.writableDatabase
+            val reopenedAssistantMessages = reopenedDatabase.conversationMessageDao()
+                .getForCharacter(state.storageCharacterId)
+                .filter { it.role == MessageRole.CHARACTER.name }
+            assertEquals(3, reopenedAssistantMessages.size)
+            assertTrue(reopenedAssistantMessages.all {
+                it.identityRevision == state.identityRevision
+            })
 
-            val secondMessage = "Продолжи тот же разговор и кратко подтверди переключение модели."
-            val secondIdempotencyKey = UUID.randomUUID().toString()
-            val secondCreatedAt = System.currentTimeMillis()
-            val secondPendingId = "lila-pending-$secondIdempotencyKey"
-            app.conversations.append(
-                ConversationMessage(
-                    id = secondPendingId,
-                    characterId = storageCharacterId,
-                    role = MessageRole.USER,
-                    content = secondMessage,
-                    createdAtEpochMillis = secondCreatedAt
-                )
+            val reopenedImages = RoomGeneratedImageRepository(
+                reopenedDatabase.generatedImageDao(),
+                EncryptedMediaStore.fromContext(state.app)
             )
-            val secondResult = turnProvider.sendTurn(
-                conversationId = conversationId,
-                message = secondMessage,
-                idempotencyKey = secondIdempotencyKey
-            )
-            assertEquals(conversationId, secondResult.conversationId)
-            assertEquals(llamaCppProviderId, secondResult.providerId)
-            assertEquals(llamaCppModelId, secondResult.modelId)
-            assertTrue(secondResult.text.isNotBlank())
-
-            val switchedRemoteHistory = turnProvider.loadAllHistory(conversationId)
-            assertEquals(4, switchedRemoteHistory.size)
-            assertEquals(listOf("user", "assistant", "user", "assistant"), switchedRemoteHistory.map { it.role })
-            assertEquals(messageText, switchedRemoteHistory[0].content)
-            assertEquals(result.text, switchedRemoteHistory[1].content)
-            assertEquals(providerId, switchedRemoteHistory[1].providerId)
-            assertEquals(modelId, switchedRemoteHistory[1].modelId)
-            assertEquals(secondMessage, switchedRemoteHistory[2].content)
-            assertEquals(secondResult.text, switchedRemoteHistory[3].content)
-            assertEquals(llamaCppProviderId, switchedRemoteHistory[3].providerId)
-            assertEquals(llamaCppModelId, switchedRemoteHistory[3].modelId)
-
-            app.conversations.commitPendingTurn(
-                pendingMessageId = secondPendingId,
-                userMessage = ConversationMessage(
-                    id = "lila-$conversationId-user-$secondIdempotencyKey",
-                    characterId = storageCharacterId,
-                    role = MessageRole.USER,
-                    content = secondMessage,
-                    createdAtEpochMillis = secondCreatedAt
-                ),
-                assistantMessage = ConversationMessage(
-                    id = "lila-$conversationId-assistant-$secondIdempotencyKey",
-                    characterId = storageCharacterId,
-                    role = MessageRole.CHARACTER,
-                    content = secondResult.text,
-                    createdAtEpochMillis = System.currentTimeMillis()
-                )
-            )
-            val switchedLocalHistory = app.conversations.getForCharacter(storageCharacterId)
-            assertEquals(4, switchedLocalHistory.size)
-            assertEquals(secondMessage, switchedLocalHistory[2].content)
-            assertEquals(secondResult.text, switchedLocalHistory[3].content)
-            val restoredSelection = catalogStep("restore-conversation-model") {
-                catalog.getConversationModel(conversationId)
-            }
-            assertTrue(restoredSelection.selected)
-            assertEquals(llamaCppProviderId, restoredSelection.providerId)
-            assertEquals(llamaCppModelId, restoredSelection.modelId)
-
-            // Configure an explicit fallback while both independently running
-            // providers are enabled and their models have already been discovered.
-            val fallbackSelection = catalogStep("select-explicit-fallback") {
-                catalog.setConversationModel(
-                    conversationId = conversationId,
-                    providerId = providerId,
-                    modelId = modelId,
-                    fallbackProviderId = llamaCppProviderId,
-                    fallbackModelId = llamaCppModelId
-                )
-            }
-            assertTrue(fallbackSelection.selected)
-            assertEquals(providerId, fallbackSelection.providerId)
-            assertEquals(llamaCppProviderId, fallbackSelection.fallbackProviderId)
-            assertEquals(llamaCppModelId, fallbackSelection.fallbackModelId)
-
-            // Disable only the test-owned primary provider after the selection has
-            // been validated. Core must use the explicitly selected fallback and
-            // must not silently choose any third provider.
-            val disabledPrimary = catalogStep("disable-primary-provider") {
-                catalog.updateProvider(
-                    providerId = providerId,
-                    providerType = "local",
-                    baseUrl = providerBaseUrl,
-                    modelId = modelId,
-                    apiKey = null,
-                    clearApiKey = false,
-                    timeoutSeconds = 120.0,
-                    enabled = false
-                )
-            }
-            assertTrue(!disabledPrimary.enabled)
-
-            val fallbackMessage = "Продолжим тот же разговор через явно выбранную резервную модель."
-            val fallbackIdempotencyKey = UUID.randomUUID().toString()
-            val fallbackCreatedAt = System.currentTimeMillis()
-            val fallbackPendingId = "lila-pending-$fallbackIdempotencyKey"
-            app.conversations.append(
-                ConversationMessage(
-                    id = fallbackPendingId,
-                    characterId = storageCharacterId,
-                    role = MessageRole.USER,
-                    content = fallbackMessage,
-                    createdAtEpochMillis = fallbackCreatedAt
-                )
-            )
-            val fallbackResult = turnProvider.sendTurn(
-                conversationId = conversationId,
-                message = fallbackMessage,
-                idempotencyKey = fallbackIdempotencyKey
-            )
-            assertEquals(conversationId, fallbackResult.conversationId)
-            assertEquals(llamaCppProviderId, fallbackResult.providerId)
-            assertEquals(llamaCppModelId, fallbackResult.modelId)
-            assertTrue(fallbackResult.fallbackUsed)
-            assertEquals(providerId, fallbackResult.fallbackFromProviderId)
-            assertEquals(modelId, fallbackResult.fallbackFromModelId)
-            assertEquals("primary_provider_unavailable", fallbackResult.fallbackReason)
-            assertTrue(fallbackResult.text.isNotBlank())
-
-            val fallbackRemoteHistory = turnProvider.loadAllHistory(conversationId)
-            assertEquals(6, fallbackRemoteHistory.size)
+            assertEquals(image.storedImage, reopenedImages.get(image.storedImage.assetId))
             assertEquals(
-                listOf("user", "assistant", "user", "assistant", "user", "assistant"),
-                fallbackRemoteHistory.map { it.role }
+                listOf(image.storedImage),
+                reopenedImages.listForConversation(state.conversationId)
             )
-            val fallbackHistoryAssistant = fallbackRemoteHistory.last()
-            assertEquals(fallbackMessage, fallbackRemoteHistory[4].content)
-            assertEquals(fallbackResult.text, fallbackHistoryAssistant.content)
-            assertEquals(llamaCppProviderId, fallbackHistoryAssistant.providerId)
-            assertEquals(llamaCppModelId, fallbackHistoryAssistant.modelId)
-            assertTrue(fallbackHistoryAssistant.fallbackUsed)
-            assertEquals(providerId, fallbackHistoryAssistant.fallbackFromProviderId)
-            assertEquals(modelId, fallbackHistoryAssistant.fallbackFromModelId)
-            assertEquals("primary_provider_unavailable", fallbackHistoryAssistant.fallbackReason)
-
-            app.conversations.commitPendingTurn(
-                pendingMessageId = fallbackPendingId,
-                userMessage = ConversationMessage(
-                    id = "lila-$conversationId-user-$fallbackIdempotencyKey",
-                    characterId = storageCharacterId,
-                    role = MessageRole.USER,
-                    content = fallbackMessage,
-                    createdAtEpochMillis = fallbackCreatedAt
-                ),
-                assistantMessage = ConversationMessage(
-                    id = "lila-$conversationId-assistant-$fallbackIdempotencyKey",
-                    characterId = storageCharacterId,
-                    role = MessageRole.CHARACTER,
-                    content = fallbackResult.text,
-                    createdAtEpochMillis = fallbackCreatedAt + 1
-                )
-            )
-
-            val noticeText = lilaFallbackNoticeText(
-                fallbackUsed = fallbackResult.fallbackUsed,
-                providerId = fallbackResult.providerId,
-                modelId = fallbackResult.modelId,
-                fallbackFromProviderId = fallbackResult.fallbackFromProviderId,
-                fallbackFromModelId = fallbackResult.fallbackFromModelId,
-                fallbackReason = fallbackResult.fallbackReason
-            )
-            assertNotNull(noticeText)
-            assertTrue(noticeText!!.contains("основной провайдер был недоступен до отправки"))
-            assertTrue(noticeText.contains("$llamaCppProviderId · $llamaCppModelId"))
-
-            // Exercise the same remote-history merge used when Galaxy reopens a
-            // conversation after process restart. The durable Core disclosure must
-            // recreate exactly one visible system notice without local cache state.
-            val restoredAfterRestart = mergeRemoteHistory(
-                characterId = storageCharacterId,
-                conversationId = conversationId,
-                local = emptyList(),
-                remote = fallbackRemoteHistory
-            )
-            assertEquals(7, restoredAfterRestart.size)
+            assertEquals(image.storedImage, reopenedImages.getForRequest(image.request.id))
             assertEquals(
-                listOf(
-                    MessageRole.USER,
-                    MessageRole.CHARACTER,
-                    MessageRole.USER,
-                    MessageRole.CHARACTER,
-                    MessageRole.USER,
-                    MessageRole.CHARACTER,
-                    MessageRole.SYSTEM
-                ),
-                restoredAfterRestart.map { it.role }
+                image.request,
+                RoomImageGenerationRequestStore(reopenedDatabase.imageGenerationRequestDao())
+                    .get(image.request.id)
             )
-            assertEquals(noticeText, restoredAfterRestart.last().content)
-            app.conversations.replaceForCharacter(storageCharacterId, restoredAfterRestart)
-            val persistedRestoredHistory = app.conversations.getForCharacter(storageCharacterId)
-            assertEquals(restoredAfterRestart, persistedRestoredHistory)
+            val reopenedJob = RoomComfyUiJobStore(reopenedDatabase.comfyUiJobDao())
+                .get(image.jobId)
+            assertNotNull(reopenedJob)
+            assertEquals(image.request.id, reopenedJob!!.requestId)
 
-            val fallbackReplay = turnProvider.sendTurn(
-                conversationId = conversationId,
-                message = fallbackMessage,
-                idempotencyKey = fallbackIdempotencyKey
-            )
-            assertEquals(fallbackResult, fallbackReplay)
-            assertEquals(6, turnProvider.loadAllHistory(conversationId).size)
-
-            val restoredFallbackSelection = catalogStep("restore-fallback-selection") {
-                catalog.getConversationModel(conversationId)
-            }
-            assertTrue(restoredFallbackSelection.selected)
-            assertEquals(providerId, restoredFallbackSelection.providerId)
-            assertEquals(modelId, restoredFallbackSelection.modelId)
-            assertEquals(llamaCppProviderId, restoredFallbackSelection.fallbackProviderId)
-            assertEquals(llamaCppModelId, restoredFallbackSelection.fallbackModelId)
-
-            // Generate an image through the same authenticated Core and conversation used
-            // by the real Ollama/llama.cpp chat above. ComfyUI runs as a pinned CPU API
-            // server in this job; this verifies the complete transport/storage path without
-            // claiming SDXL checkpoint inference.
-            val imageProvider = LilaCoreImageGenerationProvider(catalog, app.comfyUiJobStore)
-            val imageWorkflowId = "lila.android-live-empty-image.v1"
-            val imageWorkflowJson = JSONObject()
-                .put(
-                    "1",
-                    JSONObject()
-                        .put("class_type", "EmptyImage")
-                        .put(
-                            "inputs",
-                            JSONObject()
-                                .put("width", 64)
-                                .put("height", 64)
-                                .put("batch_size", 1)
-                                .put("color", 3368652)
-                        )
-                )
-                .put(
-                    "2",
-                    JSONObject()
-                        .put("class_type", "SaveImage")
-                        .put(
-                            "inputs",
-                            JSONObject()
-                                .put("images", org.json.JSONArray().put("1").put(0))
-                                .put("filename_prefix", "lila-android-live")
-                        )
-                )
-                .toString()
-            val imageWorkflow = ComfyUiWorkflowTemplate(
-                id = imageWorkflowId,
-                workflowJson = imageWorkflowJson,
-                positivePrompt = ComfyUiNodeInput("2", "filename_prefix"),
-                width = ComfyUiNodeInput("1", "width"),
-                height = ComfyUiNodeInput("1", "height")
-            ).also { it.validateMappings() }
-            val imageConfiguration = imageProvider.configureProvider(
-                baseUrl = requiredString(config, "comfyui_base_url"),
-                workflow = imageWorkflow,
-                timeoutSeconds = 10.0
-            )
-            assertTrue(imageConfiguration.configured)
-            assertEquals(imageWorkflowId, imageConfiguration.workflowId)
-            val imageProbe = imageProvider.testProvider()
-            assertTrue(imageProbe.connectionReachable)
-            assertEquals(imageWorkflowId, imageProbe.workflowId)
-
-            val imageRequest = ImageGenerationRequest(
-                id = UUID.randomUUID().toString(),
-                conversationId = conversationId,
-                characterId = storageCharacterId,
-                prompt = "lila-android-live-${UUID.randomUUID()}",
-                preferredMimeType = "image/png",
-                workflowId = imageWorkflowId,
-                width = 64,
-                height = 64,
-                createdAtEpochMillis = System.currentTimeMillis()
-            )
-            generatedImageRequestId = imageRequest.id
-            app.imageGenerationRequests.put(imageRequest)
-            val imageJobId = SubmitImageGeneration(imageProvider)(imageRequest)
-            generatedImageJobId = imageJobId
-
-            var imageStatus = imageProvider.status(imageJobId)
-            val imageDeadline = System.currentTimeMillis() + 120_000L
-            while (
-                imageStatus.state != ImageGenerationState.COMPLETED &&
-                imageStatus.state != ImageGenerationState.FAILED &&
-                imageStatus.state != ImageGenerationState.CANCELLED &&
-                System.currentTimeMillis() < imageDeadline
-            ) {
-                delay(500)
-                imageStatus = imageProvider.status(imageJobId)
-            }
-            assertEquals("ComfyUI image job did not complete", ImageGenerationState.COMPLETED, imageStatus.state)
-
-            val imageHistoryJob = imageProvider.history(conversationId)
-                .singleOrNull { it.jobId == imageJobId }
-            assertNotNull("The image job must be visible in the same Core conversation", imageHistoryJob)
-            assertEquals(conversationId, imageHistoryJob!!.conversationId)
-            assertEquals(imageRequest.prompt, imageHistoryJob.prompt)
-            assertEquals("completed", imageHistoryJob.state)
-
-            val storedImage = PersistGeneratedImageResult(imageProvider, app.generatedImages)(
-                imageRequest,
-                imageJobId
-            )
-            generatedImageAssetId = storedImage.assetId
-            assertEquals(imageRequest.id, storedImage.requestId)
-            assertEquals(conversationId, storedImage.conversationId)
-            assertEquals(storageCharacterId, storedImage.characterId)
-            assertEquals(
-                1,
-                app.generatedImages.listForConversation(conversationId)
-                    .count { it.requestId == imageRequest.id }
-            )
-            assertEquals(imageRequest, app.imageGenerationRequests.get(imageRequest.id))
-            val localJob = app.comfyUiJobStore.get(imageJobId)
-            assertNotNull(localJob)
-            assertEquals(imageRequest.id, localJob!!.requestId)
-
-            val persistedBytes = app.generatedImages.read(storedImage.assetId)
+            val reopenedBytes = reopenedImages.read(image.storedImage.assetId)
             try {
-                val pngSignature = byteArrayOf(
-                    0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
-                )
-                assertTrue(persistedBytes.size >= 24)
-                assertTrue(persistedBytes.copyOfRange(0, 8).contentEquals(pngSignature))
-                fun pngInt(offset: Int): Int =
-                    ((persistedBytes[offset].toInt() and 0xff) shl 24) or
-                        ((persistedBytes[offset + 1].toInt() and 0xff) shl 16) or
-                        ((persistedBytes[offset + 2].toInt() and 0xff) shl 8) or
-                        (persistedBytes[offset + 3].toInt() and 0xff)
-                assertEquals(64, pngInt(16))
-                assertEquals(64, pngInt(20))
+                assertEquals(image.storedImage.byteSize, reopenedBytes.size.toLong())
                 val digest = MessageDigest.getInstance("SHA-256")
-                    .digest(persistedBytes)
+                    .digest(reopenedBytes)
                     .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-                assertEquals(storedImage.sha256, digest)
-                assertEquals(storedImage.byteSize, persistedBytes.size.toLong())
+                assertEquals(image.storedImage.sha256, digest)
             } finally {
-                persistedBytes.fill(0)
+                reopenedBytes.fill(0)
             }
 
-            // The text turns and image job share the same stable conversation ID.
-            assertEquals(6, turnProvider.loadAllHistory(conversationId).size)
-
-            val integrity = app.database.openHelper.writableDatabase
+            val integrity = reopenedDatabase.openHelper.writableDatabase
                 .query("PRAGMA integrity_check").use { cursor ->
                     assertTrue(cursor.moveToFirst())
                     cursor.getString(0)
                 }
             assertEquals("ok", integrity)
-
-            val journalMode = app.database.openHelper.writableDatabase
-                .query("PRAGMA journal_mode").use { cursor ->
-                    assertTrue(cursor.moveToFirst())
-                    cursor.getString(0).lowercase()
-                }
-            assertEquals("The production SQLCipher Room database must use WAL", "wal", journalMode)
-
-            // Open a second Room/SQLCipher instance against the same encrypted file.
-            // This forces a fresh Android Keystore unwrap and verifies that the image
-            // metadata, request/job correlation, and AES-GCM bytes survive a database reopen.
-            val reopenedDatabase = openIndependentEncryptedDatabase(app)
-            try {
-                reopenedDatabase.openHelper.writableDatabase
-                val reopenedImages = RoomGeneratedImageRepository(
-                    reopenedDatabase.generatedImageDao(),
-                    EncryptedMediaStore.fromContext(app)
-                )
-                assertEquals(storedImage, reopenedImages.get(storedImage.assetId))
-                assertEquals(
-                    listOf(storedImage),
-                    reopenedImages.listForConversation(conversationId)
-                )
-                assertEquals(storedImage, reopenedImages.getForRequest(imageRequest.id))
-                assertEquals(
-                    imageRequest,
-                    RoomImageGenerationRequestStore(reopenedDatabase.imageGenerationRequestDao())
-                        .get(imageRequest.id)
-                )
-                val reopenedJob = RoomComfyUiJobStore(reopenedDatabase.comfyUiJobDao())
-                    .get(imageJobId)
-                assertNotNull(reopenedJob)
-                assertEquals(imageRequest.id, reopenedJob!!.requestId)
-
-                val reopenedBytes = reopenedImages.read(storedImage.assetId)
-                try {
-                    assertEquals(storedImage.byteSize, reopenedBytes.size.toLong())
-                    val reopenedDigest = MessageDigest.getInstance("SHA-256")
-                        .digest(reopenedBytes)
-                        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-                    assertEquals(storedImage.sha256, reopenedDigest)
-                } finally {
-                    reopenedBytes.fill(0)
-                }
-
-                val reopenedIntegrity = reopenedDatabase.openHelper.writableDatabase
-                    .query("PRAGMA integrity_check").use { cursor ->
-                        assertTrue(cursor.moveToFirst())
-                        cursor.getString(0)
-                    }
-                assertEquals("ok", reopenedIntegrity)
-            } finally {
-                reopenedDatabase.close()
-            }
         } finally {
-            // The owner and provider are unique to this CI invocation. Remove only
-            // this test's local data; the backend database and ComfyUI runtime are ephemeral.
-            generatedImageAssetId?.let { assetId ->
-                runCatching { app.generatedImages.delete(assetId) }
+            reopenedDatabase.close()
+        }
+    }
+
+    private fun pngInt(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xff) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xff) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xff) shl 8) or
+            (bytes[offset + 3].toInt() and 0xff)
+
+    private suspend fun cleanupLiveE2eState(state: LiveE2eState) {
+        state.cleanup.generatedImageAssetId?.let { assetId ->
+            runCatching { state.app.generatedImages.delete(assetId) }
+        }
+        state.cleanup.generatedImageRequestId?.let { requestId ->
+            runCatching { state.app.imageGenerationRequests.delete(requestId) }
+        }
+        state.cleanup.generatedImageJobId?.let { jobId ->
+            runCatching { state.app.comfyUiJobStore.delete(jobId) }
+        }
+        runCatching { state.app.conversations.clearForCharacter(state.storageCharacterId) }
+        state.cleanup.backfillMemoryIds.forEach { memoryId ->
+            runCatching { state.memoryClient.delete(memoryId) }
+        }
+        runCatching { state.catalog.deleteProvider(state.llamaCppProviderId) }
+        runCatching { state.catalog.deleteProvider(state.providerId) }
+    }
+
+    private suspend fun <T> catalogStep(
+        catalog: HttpLilaProviderCatalog,
+        requestIds: MutableList<String>,
+        diagnostics: MutableList<LilaRequestDiagnostic>,
+        name: String,
+        action: suspend () -> T
+    ): T {
+        try {
+            return action()
+        } catch (exception: Exception) {
+            val diagnostic = diagnostics.lastOrNull()
+            val requestId = diagnostic?.requestId ?: requestIds.lastOrNull() ?: "not-issued"
+            val operation = diagnostic?.operation ?: name
+            val category = diagnostic?.category ?: "not-captured"
+            val httpStatus = diagnostic?.httpStatus?.toString() ?: "none"
+            val failure = AssertionError(
+                "Live Lila catalog step=$operation request_id=$requestId " +
+                    "category=$category http_status=$httpStatus " +
+                    "exception=${exception.javaClass.simpleName}"
+            )
+            failure.initCause(exception)
+            throw failure
+        }
+    }
+
+    private suspend fun <T> catalogStep(
+        state: LiveE2eState,
+        name: String,
+        action: suspend () -> T
+    ): T = catalogStep(
+        state.catalog,
+        state.catalogRequestIds,
+        state.catalogDiagnostics,
+        name,
+        action
+    )
+
+    private suspend fun verifyAuthenticatedMemoryBackfill(state: LiveE2eState) {
+        val memoryEntries = listOf(
+            UUID.randomUUID().toString() to
+                "The cobalt archive opens at sunrise and stores the Galaxy architecture notes.",
+            UUID.randomUUID().toString() to
+                "A silver compass points toward the quiet northern observatory."
+        )
+        memoryEntries.forEach { (memoryId, memoryContent) ->
+            state.cleanup.backfillMemoryIds += memoryId
+            val savedMemory = memoryStep(state, "save-memory-for-backfill") {
+                state.memoryClient.save(memoryId, memoryContent)
             }
-            generatedImageRequestId?.let { requestId ->
-                runCatching { app.imageGenerationRequests.delete(requestId) }
+            assertEquals(memoryId, savedMemory.memoryId)
+        }
+
+        state.memoryRequests.clear()
+        val screenVisible = mutableStateOf(true)
+        var screenContentInstalled = false
+        try {
+            composeRule.setContent {
+                if (screenVisible.value) {
+                    LilaMemorySettingsScreen(
+                        client = state.memoryClient,
+                        onBack = {}
+                    )
+                }
             }
-            generatedImageJobId?.let { jobId ->
-                runCatching { app.comfyUiJobStore.delete(jobId) }
+            screenContentInstalled = true
+
+            composeRule.waitUntil(30_000) {
+                composeRule.onAllNodesWithText("ЕЩЁ НЕ ЗАПУЩЕНО")
+                    .fetchSemanticsNodes().isNotEmpty()
             }
-            runCatching { app.conversations.clearForCharacter(storageCharacterId) }
-            runCatching { catalog.deleteProvider(llamaCppProviderId) }
-            runCatching { catalog.deleteProvider(providerId) }
+            composeRule.onNodeWithText("ИНДЕКСАЦИЯ ВЕКТОРОВ").assertIsDisplayed()
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").assertIsEnabled()
+            assertMemoryScreenRequestCounts(
+                state = state,
+                expectedScreenLoads = 1,
+                expectedBatchPosts = 0
+            )
+
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").performClick()
+            composeRule.waitUntil(120_000) {
+                composeRule.onAllNodesWithText(
+                    "Пакет обработан: проверено 2, создано embeddings 2, пропущено 0."
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("ИНДЕКСАЦИЯ ЗАВЕРШЕНА").assertIsDisplayed()
+            composeRule.onNodeWithText("Обработано: 2 · Осталось: 0").assertIsDisplayed()
+            assertMemoryScreenRequestCounts(
+                state = state,
+                expectedScreenLoads = 1,
+                expectedBatchPosts = 1
+            )
+
+            composeRule.runOnIdle { screenVisible.value = false }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle { screenVisible.value = true }
+            composeRule.waitUntil(30_000) {
+                composeRule.onAllNodesWithText("ИНДЕКСАЦИЯ ЗАВЕРШЕНА")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").assertIsNotEnabled()
+            composeRule.onNodeWithText("Обработано: 2 · Осталось: 0").assertIsDisplayed()
+            assertMemoryScreenRequestCounts(
+                state = state,
+                expectedScreenLoads = 2,
+                expectedBatchPosts = 1
+            )
+        } finally {
+            // Keep the single Compose content root; dispose the screen through state.
+            if (screenContentInstalled) {
+                composeRule.runOnIdle { screenVisible.value = false }
+                composeRule.waitForIdle()
+            }
+        }
+
+        val semanticResults = memoryStep(state, "search-backfilled-memory") {
+            state.memoryClient.search(query = memoryEntries.first().second, limit = 8)
+        }
+        assertTrue(semanticResults.any { it.memoryId == memoryEntries.first().first })
+    }
+
+    private fun assertMemoryScreenRequestCounts(
+        state: LiveE2eState,
+        expectedScreenLoads: Int,
+        expectedBatchPosts: Int
+    ) {
+        val requests = synchronized(state.memoryRequests) { state.memoryRequests.toList() }
+        assertEquals(
+            expectedScreenLoads,
+            requests.count { it.method == "GET" && it.route == "memories.search" }
+        )
+        assertEquals(
+            expectedScreenLoads,
+            requests.count { it.method == "GET" && it.route == "memory.backfill" }
+        )
+        val batchPosts = requests.filter {
+            it.method == "POST" && it.route == "memory.backfill"
+        }
+        assertEquals(expectedBatchPosts, batchPosts.size)
+        assertTrue(batchPosts.all { it.batchSize == 16 })
+        assertTrue(requests.none { it.route == "other" })
+    }
+
+    private fun memoryRequestRoute(path: String): String = when {
+        path.startsWith("/v1/lila/memories/search") -> "memories.search"
+        path == "/v1/lila/memory/vector-backfill" -> "memory.backfill"
+        path.startsWith("/v1/lila/memories/") -> "memories.item"
+        else -> "other"
+    }
+
+    private suspend fun <T> memoryStep(
+        state: LiveE2eState,
+        name: String,
+        action: suspend () -> T
+    ): T {
+        try {
+            return action()
+        } catch (exception: Exception) {
+            val diagnostic = state.catalogDiagnostics.lastOrNull()
+            val requestId = diagnostic?.requestId
+                ?: state.catalogRequestIds.lastOrNull()
+                ?: "not-issued"
+            val operation = diagnostic?.operation ?: name
+            val category = diagnostic?.category ?: "not-captured"
+            val httpStatus = diagnostic?.httpStatus?.toString() ?: "none"
+            val failure = AssertionError(
+                "Live Lila memory step=$operation request_id=$requestId " +
+                    "category=$category http_status=$httpStatus " +
+                    "exception=${exception.javaClass.simpleName}"
+            )
+            failure.initCause(exception)
+            throw failure
         }
     }
 
@@ -683,7 +988,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 GalaxyDatabaseFactory.MIGRATION_2_3,
                 GalaxyDatabaseFactory.MIGRATION_3_4,
                 GalaxyDatabaseFactory.MIGRATION_4_5,
-                GalaxyDatabaseFactory.MIGRATION_5_6
+                GalaxyDatabaseFactory.MIGRATION_5_6,
+                GalaxyDatabaseFactory.MIGRATION_6_7
             )
             .build()
     }

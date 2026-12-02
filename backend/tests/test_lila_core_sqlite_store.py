@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import stat
 import time
@@ -9,6 +10,8 @@ from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryCorrectionConflict,
+    MemoryLink,
     MemorySnippet,
 )
 from galaxy_backend.lila_core.sqlite_store import (
@@ -22,6 +25,46 @@ KEY = bytes.fromhex("30313233343536373839616263646566303132333435363738396162636
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def rewrite_cached_response_fields(
+    store,
+    path,
+    *,
+    principal_id,
+    conversation_id,
+    idempotency_key,
+    user_message,
+    remove_fields,
+):
+    owner_key, _, request_key, _ = store._idempotency_material(
+        principal_id, conversation_id, idempotency_key, user_message
+    )
+    aad = store._aad("turn_response", owner_key, request_key)
+    database = sqlite3.connect(path)
+    try:
+        row = database.execute(
+            "SELECT response_nonce, response_ciphertext FROM lila_turn_requests "
+            "WHERE owner_key=? AND request_key=?",
+            (owner_key, request_key),
+        ).fetchone()
+        assert row is not None
+        plaintext = store._decrypt(row[0], row[1], aad)
+        payload = json.loads(plaintext.decode("utf-8"))
+        for field in remove_fields:
+            payload.pop(field, None)
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        nonce, ciphertext = store._encrypt(encoded, aad)
+        database.execute(
+            "UPDATE lila_turn_requests SET response_nonce=?, response_ciphertext=? "
+            "WHERE owner_key=? AND request_key=?",
+            (nonce, ciphertext, owner_key, request_key),
+        )
+        database.commit()
+    finally:
+        database.close()
 
 
 def test_history_and_memory_survive_recreation_and_are_owner_scoped(tmp_path):
@@ -183,6 +226,160 @@ def test_memory_upsert_and_delete_are_owner_scoped(tmp_path):
     ))[0].content == "second fact"
 
 
+def test_memory_correction_preserves_previous_record_and_owner_scope(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner-a",
+        memory=MemorySnippet(
+            memory_id="shared-memory",
+            content="nebula telescope calibration notes",
+            status="confirmed",
+            confidence=0.9,
+        ),
+    ))
+    run(store.save_memory(
+        principal_id="owner-b",
+        memory=MemorySnippet(
+            memory_id="shared-memory",
+            content="owner b independent preference",
+            status="confirmed",
+            confidence=0.8,
+        ),
+    ))
+
+    replacement = MemorySnippet(
+        memory_id="owner-a-correction",
+        content="local ComfyUI workflow settings",
+        status="confirmed",
+        confidence=0.99,
+        links=(
+            MemoryLink(
+                target_memory_id="shared-memory",
+                relation="supersedes",
+            ),
+        ),
+    )
+    assert run(store.correct_memory(
+        principal_id="owner-a",
+        previous_memory_id="shared-memory",
+        replacement=replacement,
+    )) is True
+
+    previous = run(store.search_relevant_memories(
+        principal_id="owner-a",
+        query="nebula telescope calibration notes",
+        limit=5,
+    ))
+    corrected = run(store.search_relevant_memories(
+        principal_id="owner-a",
+        query="local ComfyUI workflow settings",
+        limit=5,
+    ))
+    other_owner = run(store.search_relevant_memories(
+        principal_id="owner-b",
+        query="owner b independent preference",
+        limit=5,
+    ))
+
+    assert len(previous) == 1
+    assert previous[0].memory_id == "shared-memory"
+    assert previous[0].content == "nebula telescope calibration notes"
+    assert previous[0].status == "superseded"
+    assert corrected == (replacement,)
+    assert corrected[0].links == (
+        MemoryLink(target_memory_id="shared-memory", relation="supersedes"),
+    )
+    assert len(other_owner) == 1
+    assert other_owner[0].content == "owner b independent preference"
+    assert other_owner[0].status == "confirmed"
+
+    with pytest.raises(MemoryCorrectionConflict):
+        run(store.correct_memory(
+            principal_id="owner-a",
+            previous_memory_id="shared-memory",
+            replacement=MemorySnippet(
+                memory_id="second-correction",
+                content="must not branch from an already superseded record",
+                links=(
+                    MemoryLink(
+                        target_memory_id="shared-memory",
+                        relation="supersedes",
+                    ),
+                ),
+            ),
+        ))
+
+    reopened = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    restored_previous = run(reopened.search_relevant_memories(
+        principal_id="owner-a",
+        query="nebula telescope calibration notes",
+        limit=5,
+    ))
+    restored_corrected = run(reopened.search_relevant_memories(
+        principal_id="owner-a",
+        query="local ComfyUI workflow settings",
+        limit=5,
+    ))
+    assert restored_previous[0].status == "superseded"
+    assert restored_corrected[0].links == replacement.links
+
+
+def test_memory_correction_rolls_back_both_records_on_partial_encryption_failure(
+    tmp_path,
+    monkeypatch,
+):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="original",
+            content="original nebula telescope calibration",
+            status="confirmed",
+        ),
+    ))
+    original_encrypt = store._encrypt
+    calls = 0
+
+    def fail_when_superseding_previous(plaintext, aad):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected correction encryption failure")
+        return original_encrypt(plaintext, aad)
+
+    monkeypatch.setattr(store, "_encrypt", fail_when_superseding_previous)
+    with pytest.raises(RuntimeError, match="injected correction encryption failure"):
+        run(store.correct_memory(
+            principal_id="owner",
+            previous_memory_id="original",
+            replacement=MemorySnippet(
+                memory_id="replacement",
+                content="corrected local workflow deployment",
+                links=(
+                    MemoryLink(
+                        target_memory_id="original",
+                        relation="supersedes",
+                    ),
+                ),
+            ),
+        ))
+    monkeypatch.setattr(store, "_encrypt", original_encrypt)
+
+    previous = run(store.search_relevant_memories(
+        principal_id="owner",
+        query="original nebula telescope calibration",
+        limit=5,
+    ))
+    replacement = run(store.search_relevant_memories(
+        principal_id="owner",
+        query="corrected local workflow deployment",
+        limit=5,
+    ))
+    assert len(previous) == 1
+    assert previous[0].status == "confirmed"
+    assert replacement == ()
+
+
 def test_concurrent_turn_appends_keep_each_pair_atomic(tmp_path):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
 
@@ -267,7 +464,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -460,6 +657,9 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         text="private idempotent assistant response",
         provider_id="cloud-primary",
         model_id="model-a",
+        agent_id="lila.primary",
+        identity_revision="a" * 64,
+        identity_provenance="canonical",
     )
     run(store.complete_idempotent_turn(
         principal_id="owner-a",
@@ -469,6 +669,15 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         assistant_message=response.text,
         response=response,
     ))
+    rewrite_cached_response_fields(
+        store,
+        path,
+        principal_id="owner-a",
+        conversation_id="chat",
+        idempotency_key=key,
+        user_message="private idempotent user message",
+        remove_fields=("identity_provenance",),
+    )
 
     replay = run(store.reserve_idempotent_turn(
         principal_id="owner-a",
@@ -477,6 +686,11 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
         user_message="private idempotent user message",
     ))
     assert replay == response
+    status, status_response = run(store.get_idempotent_turn_result(
+        principal_id="owner-a", conversation_id="chat", idempotency_key=key
+    ))
+    assert status == "completed"
+    assert status_response == response
 
     with pytest.raises(IdempotencyKeyConflict):
         run(store.reserve_idempotent_turn(
@@ -524,6 +738,7 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
     assert page[0].provider_id is None and page[0].model_id is None
     assert page[1].provider_id == "cloud-primary"
     assert page[1].model_id == "model-a"
+    assert page[1].identity_revision == "a" * 64
 
 
 def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp_path):
@@ -545,6 +760,8 @@ def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp
         fallback_from_provider_id="primary-provider",
         fallback_from_model_id="primary-model",
         fallback_reason="primary_connection_unavailable",
+        agent_id="lila.primary",
+        identity_revision="b" * 64,
     )
     run(store.complete_idempotent_turn(
         **values,
@@ -564,11 +781,31 @@ def test_idempotent_fallback_disclosure_is_persisted_in_owner_scoped_history(tmp
     assert assistant.fallback_from_provider_id == "primary-provider"
     assert assistant.fallback_from_model_id == "primary-model"
     assert assistant.fallback_reason == "primary_connection_unavailable"
-    assert run(reopened.reserve_idempotent_turn(**values)) == response
+    assert assistant.identity_revision == "b" * 64
+    assert run(reopened.reserve_idempotent_turn(**values)) == response.model_copy(
+        update={"identity_provenance": "canonical"}
+    )
     other_owner, _ = run(reopened.load_conversation_page(
         principal_id="owner-b", conversation_id="fallback-chat", limit=20
     ))
     assert other_owner == ()
+
+
+def test_invalid_identity_revision_rolls_back_the_entire_turn(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    with pytest.raises(ValueError, match="lowercase SHA-256"):
+        run(store.append_turn(
+            principal_id="owner",
+            conversation_id="chat",
+            user_message="hello",
+            assistant_message="answer",
+            provider_id="local-ollama",
+            model_id="qwen-local",
+            identity_revision="not-a-digest",
+        ))
+    assert run(store.load_recent_messages(
+        principal_id="owner", conversation_id="chat", limit=10
+    )) == ()
 
 
 def test_provider_model_identity_is_persisted_with_assistant_history_after_restart(tmp_path):
@@ -581,6 +818,7 @@ def test_provider_model_identity_is_persisted_with_assistant_history_after_resta
         assistant_message="Ответ",
         provider_id="local-ollama",
         model_id="qwen-local",
+        identity_revision="c" * 64,
     ))
 
     reopened = SqliteLilaStore(path, KEY)
@@ -593,6 +831,44 @@ def test_provider_model_identity_is_persisted_with_assistant_history_after_resta
         ("user", None, None),
         ("assistant", "local-ollama", "qwen-local"),
     ]
+    assert page[0].identity_revision is None
+    assert page[1].identity_revision == "c" * 64
+
+
+def test_schema_v7_migration_adds_identity_revision_without_losing_provider_metadata(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    run(original.append_turn(
+        principal_id="owner",
+        conversation_id="legacy-chat",
+        user_message="legacy user",
+        assistant_message="legacy assistant",
+        provider_id="legacy-provider",
+        model_id="legacy-model",
+        identity_revision="d" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    database.execute("ALTER TABLE lila_turn_metadata DROP COLUMN identity_revision")
+    database.execute("PRAGMA user_version=7")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    run(migrated.initialize())
+    page, cursor = run(migrated.load_conversation_page(
+        principal_id="owner", conversation_id="legacy-chat", limit=20
+    ))
+    assert cursor is None
+    assert page[1].provider_id == "legacy-provider"
+    assert page[1].model_id == "legacy-model"
+    assert page[1].identity_revision is None
+
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
+    assert "identity_revision" in columns
+    database.close()
 
 
 def test_releasing_pre_provider_reservation_allows_safe_retry(tmp_path):
@@ -634,7 +910,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -676,5 +952,240 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    database.close()
+
+
+def test_legacy_idempotent_turn_replay_is_explicitly_unattributed(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    key = "00000000-0000-4000-8000-000000000129"
+    user_message = "legacy cached user message"
+    response = CoreTurnResponse(
+        conversation_id="legacy-chat",
+        text="legacy cached assistant response",
+        provider_id="cloud-primary",
+        model_id="model-a",
+    )
+
+    assert run(store.reserve_idempotent_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+    )) is None
+    run(store.complete_idempotent_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+        assistant_message=response.text,
+        response=response,
+    ))
+    rewrite_cached_response_fields(
+        store,
+        path,
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+        remove_fields=("agent_id", "identity_revision", "identity_provenance"),
+    )
+
+    replay = run(store.reserve_idempotent_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-chat",
+        idempotency_key=key,
+        user_message=user_message,
+    ))
+    assert replay is not None
+    assert replay.identity_provenance == "legacy_unattributed"
+    assert replay.agent_id is None
+    assert replay.identity_revision is None
+
+    status, status_response = run(store.get_idempotent_turn_result(
+        principal_id="owner-a", conversation_id="legacy-chat", idempotency_key=key
+    ))
+    assert status == "completed"
+    assert status_response == replay
+    history, cursor = run(store.load_conversation_page(
+        principal_id="owner-a", conversation_id="legacy-chat", limit=20
+    ))
+    assert cursor is None
+    assert history[-1].identity_revision is None
+
+
+def test_memory_vectors_are_encrypted_owner_scoped_profile_bound_and_survive_recreation(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    memory = MemorySnippet(
+        memory_id="vector-memory",
+        content="private semantic vector source phrase",
+    )
+    store = SqliteLilaStore(path, KEY)
+    run(store.save_memory(principal_id="owner-a", memory=memory))
+    saved = run(store.save_memory_vectors(
+        principal_id="owner-a",
+        embeddings=((memory, (0.125, 0.875)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v1",
+    ))
+    assert saved == ("vector-memory",)
+
+    reopened = SqliteLilaStore(path, KEY)
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=(memory,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v1",
+        dimensions=2,
+    )) == {"vector-memory": (0.125, 0.875)}
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-b",
+        memories=(memory,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v1",
+        dimensions=2,
+    )) == {}
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=(memory,),
+        provider_id="cloud:memory-embedding:fedcba9876543210",
+        model_id="nomic-embed-text-v1",
+        dimensions=2,
+    )) == {}
+    assert run(reopened.load_memory_vectors(
+        principal_id="owner-a",
+        memories=(memory,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="nomic-embed-text-v2",
+        dimensions=2,
+    )) == {}
+
+    database_bytes = b"".join(
+        candidate.read_bytes()
+        for candidate in (
+            path,
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        )
+        if candidate.exists()
+    )
+    for private_value in (
+        b"private semantic vector source phrase",
+        b"0.125,0.875",
+        b"nomic-embed-text-v1",
+        b"local:memory-embedding",
+    ):
+        assert private_value not in database_bytes
+
+
+def test_memory_vector_index_invalidates_updates_and_rejects_stale_backfill(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    original = MemorySnippet(memory_id="mutable-memory", content="original source")
+    run(store.save_memory(principal_id="owner", memory=original))
+    run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((original, (1.0, 0.0)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    ))
+
+    replacement = MemorySnippet(
+        memory_id="mutable-memory",
+        content="corrected source",
+    )
+    run(store.save_memory(principal_id="owner", memory=replacement))
+    assert run(store.load_memory_vectors(
+        principal_id="owner",
+        memories=(replacement,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+        dimensions=2,
+    )) == {}
+
+    # A slow embedding request based on the old snapshot cannot repopulate stale data.
+    assert run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((original, (1.0, 0.0)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    )) == ()
+    assert run(store.load_memory_vectors(
+        principal_id="owner",
+        memories=(replacement,),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+        dimensions=2,
+    )) == {}
+
+
+def test_memory_vector_ciphertext_tampering_fails_closed(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(memory_id="tampered-vector", content="tamper source")
+    run(store.save_memory(principal_id="owner", memory=memory))
+    run(store.save_memory_vectors(
+        principal_id="owner",
+        embeddings=((memory, (0.6, 0.8)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    ))
+
+    owner_key = store._owner_key("owner")
+    memory_key = store._resource_key("memory", memory.memory_id, 128)
+    database = sqlite3.connect(path)
+    try:
+        row = database.execute(
+            "SELECT profile_key, ciphertext FROM lila_memory_vectors "
+            "WHERE owner_key=? AND memory_key=?",
+            (owner_key, memory_key),
+        ).fetchone()
+        assert row is not None
+        corrupted = bytearray(row[1])
+        corrupted[0] ^= 0x01
+        database.execute(
+            "UPDATE lila_memory_vectors SET ciphertext=? "
+            "WHERE owner_key=? AND memory_key=? AND profile_key=?",
+            (bytes(corrupted), owner_key, memory_key, row[0]),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_memory_vectors(
+            principal_id="owner",
+            memories=(memory,),
+            provider_id="local:memory-embedding:0123456789abcdef",
+            model_id="embed-v1",
+            dimensions=2,
+        ))
+
+
+def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    memory = MemorySnippet(memory_id="legacy-vector-memory", content="legacy memory survives")
+    run(original.save_memory(principal_id="owner", memory=memory))
+
+    database = sqlite3.connect(path)
+    database.execute("DROP TABLE lila_memory_vectors")
+    database.execute("PRAGMA user_version=8")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    run(migrated.initialize())
+    record = run(migrated.get_memory(
+        principal_id="owner",
+        memory_id="legacy-vector-memory",
+    ))
+    assert record is not None
+    assert record.memory.content == "legacy memory survives"
+
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
+    ).fetchone() is not None
     database.close()
