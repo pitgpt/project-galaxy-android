@@ -408,15 +408,23 @@ def test_consolidation_skips_cross_type_linked_superseded_future_and_disjoint_re
         MemorySnippet(memory_id="current", content="same superseded memory"),
         MemorySnippet(memory_id="current-future", content="same future memory"),
     )
+    # Orthogonal vectors isolate the metadata/link filters from semantic overlap.
+    vectors = tuple(
+        tuple(
+            1.0 if vector_index == index else 0.0
+            for vector_index in range(len(memories))
+        )
+        for index in range(len(memories))
+    )
     reader = FakePersistentMemoryReader(
-        indexed=tuple((memory, (1.0, 0.0)) for memory in memories),
+        indexed=tuple(zip(memories, vectors, strict=True)),
     )
     plan = asyncio.run(SemanticMemorySearch(
         reader,
         FakeEmbeddingAdapter({}),
     ).propose_consolidation(
         principal_id="owner-a",
-        dimensions=2,
+        dimensions=len(memories),
     ))
 
     assert plan.proposals == ()
