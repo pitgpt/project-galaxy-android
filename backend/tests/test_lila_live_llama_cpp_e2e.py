@@ -18,22 +18,20 @@ from galaxy_backend.lila_core.provider_egress import create_provider_http_client
 from galaxy_backend.main import create_app
 
 
-@pytest.mark.skipif(
-    not all(
-        os.getenv(name)
-        for name in (
-            "LILA_LIVE_LLAMA_CPP_URL",
-            "LILA_LIVE_LLAMA_CPP_MODEL",
-            "REDIS_URL",
-        )
-    ),
-    reason="requires the dedicated live llama.cpp and Redis Core CI services",
+@pytest.mark.parametrize(
+    ("provider_label", "url_env", "model_env", "expected_port"),
+    [
+        ("llama-cpp", "LILA_LIVE_LLAMA_CPP_URL", "LILA_LIVE_LLAMA_CPP_MODEL", 8080),
+        ("lmstudio", "LILA_LIVE_LMSTUDIO_URL", "LILA_LIVE_LMSTUDIO_MODEL", 1234),
+    ],
 )
-def test_live_llama_cpp_authenticated_chat_survives_restart_and_is_owner_scoped(
-    tmp_path,
+def test_live_local_openai_compatible_provider_authenticated_chat_survives_restart_and_is_owner_scoped(
+    tmp_path, provider_label, url_env, model_env, expected_port
 ):
-    base_url = os.environ["LILA_LIVE_LLAMA_CPP_URL"].rstrip("/")
-    model_id = os.environ["LILA_LIVE_LLAMA_CPP_MODEL"]
+    if not all(os.getenv(name) for name in (url_env, model_env, "REDIS_URL")):
+        pytest.skip(f"requires the dedicated live {provider_label} and Redis Core services")
+    base_url = os.environ[url_env].rstrip("/")
+    model_id = os.environ[model_env]
     redis_url = os.environ["REDIS_URL"]
     parsed = urlsplit(base_url)
     assert (
@@ -43,7 +41,7 @@ def test_live_llama_cpp_authenticated_chat_survives_restart_and_is_owner_scoped(
         parsed.path,
         parsed.query,
         parsed.fragment,
-    ) == ("http", "127.0.0.1", 8080, "/v1", "", "")
+    ) == ("http", "127.0.0.1", expected_port, "/v1", "", "")
     assert model_id.strip()
 
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -74,7 +72,7 @@ def test_live_llama_cpp_authenticated_chat_survives_restart_and_is_owner_scoped(
     jwks_thread = threading.Thread(target=jwks_server.serve_forever, daemon=True)
     jwks_thread.start()
 
-    issuer = "https://lila-llama-cpp-live.example/"
+    issuer = f"https://lila-{provider_label}-live.example/"
     audience = "galaxy-android"
     now = int(time.time())
 
@@ -149,13 +147,13 @@ def test_live_llama_cpp_authenticated_chat_survives_restart_and_is_owner_scoped(
         )
 
     owner_headers = {
-        "Authorization": "Bearer " + token_for("live-llama-cpp-owner")
+        "Authorization": "Bearer " + token_for(f"live-{provider_label}-owner")
     }
     other_owner_headers = {
-        "Authorization": "Bearer " + token_for("live-llama-cpp-other-owner")
+        "Authorization": "Bearer " + token_for(f"live-{provider_label}-other-owner")
     }
-    provider_id = "llama-cpp-live-" + uuid.uuid4().hex[:12]
-    conversation_id = "llama-cpp-live-" + uuid.uuid4().hex
+    provider_id = provider_label + "-live-" + uuid.uuid4().hex[:12]
+    conversation_id = provider_label + "-live-" + uuid.uuid4().hex
     provider_payload = {
         "provider_id": provider_id,
         "provider_type": "local",
@@ -263,18 +261,18 @@ def test_live_llama_cpp_authenticated_chat_survives_restart_and_is_owner_scoped(
             assert second_turn.json()["provider_id"] == provider_id
             assert second_turn.json()["model_id"] == model_id
 
-        assert ("GET", 8080, "/v1/models") in provider_requests
-        assert provider_requests.count(("POST", 8080, "/v1/chat/completions")) == 2
+        assert ("GET", expected_port, "/v1/models") in provider_requests
+        assert provider_requests.count(("POST", expected_port, "/v1/chat/completions")) == 2
         assert (
             "POST",
-            8080,
+            expected_port,
             "/v1/chat/completions",
             200,
         ) in provider_responses
         assert sum(
             1
             for method, port, path, status_code in provider_responses
-            if (method, port, path) == ("POST", 8080, "/v1/chat/completions")
+            if (method, port, path) == ("POST", expected_port, "/v1/chat/completions")
             and status_code == 200
         ) == 2
     finally:

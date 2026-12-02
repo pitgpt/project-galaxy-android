@@ -1,5 +1,14 @@
 # Component: Lila Core
 
+## Live LM Studio provider verification — 2026-12-02
+
+- The existing provider-neutral Core path now has a dedicated LM Studio service-level E2E alongside the real Ollama and llama.cpp scenarios.
+- CI uses the official llmster headless daemon on Linux, a bounded 0.5B Q4_K_M model, CPU inference, and loopback-only binding. It tests the production composition root rather than a mock adapter.
+- The scenario authenticates through a local JWKS, registers/probes the provider, discovers and selects the model, sends two real turns, recreates the application against the same SQLite store with AES-GCM-protected message payloads, and proves another owner cannot read the conversation.
+- The workflow downloads the versioned official archive and verifies its SHA-512 sidecar before executing the bootstrap binary. No provider request body or credential is captured in diagnostics.
+- The exact-head Backend CI for the current PR #147 head is the acceptance gate; its terminal result is recorded in PR checks. Previous #147 HEAD `88cd43c` passed Backend CI [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639).
+- This verifies a Linux llmster runtime, not the user's Windows LM Studio desktop. Android/Windows client tests remain **DEFERRED / NOT TESTED**.
+
 ## Review-only Memory Engine consolidation planner — 2026-12-02
 
 Draft PR #145 HEAD `9f3cfb5d330943590926c8d525ffe9e82432b65f`, OPEN / Draft, **71 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. Metadata BASE SHA is stale; live compare confirms the active ancestry.

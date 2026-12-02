@@ -101,3 +101,10 @@
 - сообщения пользователю с точными SHA, ссылкой, результатами проверок и оставшимися рисками.
 
 Не создавать commit ради видимости активности. Если полезной безопасной задачи нет, сообщить почему и не симулировать прогресс.
+
+
+## 8. Backend live local-provider E2E
+
+- The Lila Core Backend CI owns service-level provider acceptance. It runs authenticated production-composition scenarios against Ollama, a pinned llama.cpp server and LM Studio's headless llmster runtime.
+- LM Studio CI binds the server only to loopback, uses a bounded CPU model and verifies the OpenAI-compatible `/v1/models` and `/v1/chat/completions` paths. The test also checks durable history after application recreation and owner isolation.
+- Do not interpret the Linux llmster job as validation of the Windows desktop application or a user's local LM Studio configuration. Android and Windows client tests remain deferred until the Core MVP gate is explicitly met and separately authorized.

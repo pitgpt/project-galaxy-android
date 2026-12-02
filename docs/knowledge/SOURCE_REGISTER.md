@@ -1,5 +1,15 @@
 # Source Register
 
+## LM Studio headless provider verification — 2026-12-02
+
+- Core integration test: `backend/tests/test_lila_live_llama_cpp_e2e.py` (parameterized for llama.cpp and LM Studio).
+- Backend CI: `.github/workflows/lila-core-backend-ci.yml`.
+- Official LM Studio headless runtime guide: https://lmstudio.ai/docs/developer/core/headless
+- Official `lms get` model download reference: https://lmstudio.ai/docs/cli/local-models/get
+- Official `lms load` model loading reference: https://lmstudio.ai/docs/cli/local-models/load
+- Official `lms server start` reference: https://lmstudio.ai/docs/cli/serve/server-start
+- Official OpenAI-compatible API changelog: https://lmstudio.ai/docs/developer/api-changelog
+
 ## Current canonical branch and CI snapshot — 2026-12-02 11:35 MSK
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |

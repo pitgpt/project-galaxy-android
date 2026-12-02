@@ -1,5 +1,13 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — add real LM Studio headless provider E2E to Lila Core
+
+- Reused the existing provider-neutral production composition root and parameterized the live local OpenAI-compatible provider scenario for llama.cpp and LM Studio.
+- Added a Linux CI service using the official llmster binary archive, a required official SHA-512 sidecar, a bounded Qwen 2.5 0.5B Q4_K_M model, CPU inference and loopback-only HTTP binding.
+- The scenario covers authenticated provider registration/probe, model discovery/selection, two live chat turns, durable AES-GCM-protected history after application recreation and cross-owner isolation.
+- Diagnostics capture only method/port/path/status; no prompt, body, authorization header or secret is recorded.
+- The exact-head Backend CI for the resulting commit must be checked at terminal status. Android and Windows remain DEFERRED / NOT TESTED.
+
 ## 2026-12-02 — add review-only Memory Engine consolidation planner
 
 - Inspected the existing typed memory contracts, encrypted HMAC lexical index, metadata ranking, encrypted vector cache, bounded historical keyset retrieval, durable explicit backfill, corrections and typed links; no consolidation planner existed.

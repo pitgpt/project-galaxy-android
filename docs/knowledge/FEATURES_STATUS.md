@@ -1,15 +1,12 @@
-## Live verification update — 2026-12-02 11:35 MSK
+## Live LM Studio local-provider E2E — 2026-12-02
 
-- PR #145 HEAD `9f3cfb5d330943590926c8d525ffe9e82432b65f`, OPEN / Draft, **71 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`; metadata BASE SHA is stale, but live compare confirms ancestry.
-- New Memory Engine slice: immutable `MemoryConsolidationProposal` / `MemoryConsolidationPlan` and `SemanticMemorySearch.propose_consolidation`. It reads at most 128 already-indexed records from the authenticated owner's exact embedding profile; no embedding-provider call or storage mutation occurs.
-- Proposals cover normalized NFKC/casefold/whitespace exact duplicates or high-similarity overlaps (default cosine threshold 0.985), only for matching memory types and overlapping validity intervals. Superseded/future-valid records and already-linked pairs are excluded.
-- Four regressions cover exact duplicates/no provider egress, semantic-overlap threshold and truncation, safety filters, and SQLite owner isolation. A fixture failure on superseded HEAD `3059bc3` was fixed with orthogonal vectors in `9f3cfb5`.
-- Exact-head Backend CI [#46843821691](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821691) **PASS** — 391 passed, 2 skipped, 1 existing warning.
-- Exact-head Android CI [#46843821692](https://github.com/pitgpt/project-galaxy-android/actions/runs/46843821692) remains **IN PROGRESS**; backend-test and Windows self-tests passed, while Android unit tests, instrumentation and live E2E were running at the last poll.
-- PR #146 before this refresh was at `cd8d96515c2a436fe22708791d683d3690ea8bc6`, 81/0 over main; exact-head CI [#46834755565](https://github.com/pitgpt/project-galaxy-android/actions/runs/46834755565) passed 3/3. This docs commit requires a new exact-head run.
-- Main remains `fa790c1cfb30111463d469b00d056f107b448db2`. P0-A physical SQLCipher/Keystore/backup acceptance and P0-C live Windows LM Studio/cloud-provider acceptance remain open. No merge or physical-device/user-Windows verification is claimed.
-
----
+- Implemented in the existing Draft PR #147 branch `feature/lila-memory-consolidation-review-api`; no second Core or provider adapter is introduced.
+- The live provider scenario is now parameterized for llama.cpp and LM Studio. Both run through `create_app` (the production composition root), RS256 JWT/JWKS authentication, provider registration and probe, model discovery/selection, two real chat turns, AES-GCM-protected history in the same SQLite store after application recreation, and cross-owner history isolation.
+- Backend CI installs the official headless LM Studio runtime (llmster), checks the expected archive version and verifies the official SHA-512 sidecar, downloads `qwen2.5-0.5b-instruct@q4_k_m`, loads it on CPU, and binds the API only to `127.0.0.1:1234`.
+- The E2E records only HTTP method, loopback port, path and status; it does not capture prompts, response bodies, authorization headers or secrets.
+- The exact-head Backend CI for this commit is triggered by the backend test change and must be inspected at terminal status. The previous PR #147 HEAD `88cd43c` had Backend CI [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639) PASS.
+- This Linux headless service test is not a Windows desktop test and does not verify the user's local Windows installation. **Android and Windows remain DEFERRED / NOT TESTED.**
+- Main remains unchanged; PR #147 stays OPEN / Draft.
 
 # Features Status
 

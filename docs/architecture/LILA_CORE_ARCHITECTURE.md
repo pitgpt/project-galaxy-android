@@ -197,3 +197,8 @@ flowchart TB
 ## 10. Что эта схема определяет — и чего пока не определяет
 
 Документ фиксирует концептуальную архитектуру и отношения между уровнями системы. Он **не** задаёт окончательные технологии, протоколы, API, схемы базы данных, формат памяти, конкретные модели или распределение процессов по устройствам. Эти решения должны оформляться отдельно в технических спецификациях и ADR, не нарушая перечисленные архитектурные инварианты.
+
+
+## Live LM Studio provider verification
+
+The provider-neutral Core adapter is exercised against LM Studio's real headless `llmster` runtime in the Linux Backend CI. The runtime serves a bounded CPU GGUF model through the OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints and is bound only to `127.0.0.1`. The authenticated E2E verifies provider discovery/selection, chat, durable AES-GCM-protected history after application recreation and owner isolation. This is service-level Linux verification, not Windows desktop or Android client verification; those remain deferred by user decision.

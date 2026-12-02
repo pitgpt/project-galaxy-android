@@ -29,6 +29,8 @@ A Gradle Wrapper is a planned build-reproducibility improvement and is not yet c
 
 ## Architecture
 
+The current architecture and live development status are documented in the [Galaxy Knowledge Base](docs/knowledge/README.md).
+
 The project currently remains a single Gradle module. Package boundaries are established before considering separate Gradle modules:
 
 - `MainActivity`: Android entry point and window setup
