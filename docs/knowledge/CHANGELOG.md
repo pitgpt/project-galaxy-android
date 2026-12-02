@@ -1,5 +1,15 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — prevent backup/restore destination races
+
+- Replaced racy `lexists() + os.replace()` publication with same-directory atomic hard-link create-if-absent for the Core backup database, signed manifest and restored database.
+- A competing writer that creates a destination after preflight now wins safely: publication raises `FileExistsError` and preserves the competing bytes. No clobbering fallback exists.
+- Rollback is device/inode-scoped and removes only files published by the current operation. Temporary links are removed before directory fsync.
+- Added three race-injection regressions for backup database, backup manifest and restore destination; exact-head Backend CI for this change is pending.
+- Previous exact-head Backend CI on `3be98ab9…` passed (420 passed, 4 skipped, 1 warning), including authenticated live Ollama, llama.cpp and LM Studio service E2E. Those results are not transferred to the new commit.
+- PR #147 remains OPEN / Draft; Android and Windows remain DEFERRED / NOT TESTED.
+
+
 ## 2026-12-02 — authenticate persisted turn-provenance metadata
 
 - SQLite schema v11 adds lila_messages.turn_metadata_mac, a domain-separated HMAC binding the assistant message to its owner, conversation, sequence, provider/model selection, explicit fallback provenance and identity revision.
