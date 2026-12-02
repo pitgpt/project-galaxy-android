@@ -233,6 +233,7 @@ class SqliteLilaStore:
                     raise LilaStoreIntegrityError("Lila backup is not a self-contained snapshot")
             self._validate_private_regular_file(temporary_database)
             self._verify_backup_database(temporary_database, self._key_check())
+            self._verify_encrypted_records_sync(temporary_database)
             self._fsync_file(temporary_database)
             digest, size = self._sha256_file(temporary_database)
 
@@ -330,6 +331,8 @@ class SqliteLilaStore:
             index_key, b"lila-store-key-check-v1", hashlib.sha256
         ).digest()
         cls._verify_backup_database(backup_path, expected_key_check)
+        verifier = cls(backup_path, master)
+        verifier._verify_encrypted_records_sync(backup_path)
 
         parent = destination_path.parent
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -357,6 +360,7 @@ class SqliteLilaStore:
             if restored_size != size or not hmac.compare_digest(restored_digest, digest):
                 raise LilaStoreIntegrityError("Restored Lila database failed digest validation")
             cls._verify_backup_database(temporary_restore, expected_key_check)
+            verifier._verify_encrypted_records_sync(temporary_restore)
             os.replace(temporary_restore, destination_path)
             cls._fsync_directory(parent)
         finally:
@@ -478,6 +482,290 @@ class SqliteLilaStore:
         except sqlite3.Error:
             raise LilaStoreIntegrityError(
                 "Lila backup database failed integrity validation"
+            ) from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+
+    def _verify_encrypted_records_sync(self, path: Path) -> dict[str, int]:
+        """Authenticate every encrypted record before a backup is published or restored.
+
+        The explicit column registry is intentional: adding a new nonce/ciphertext
+        column without extending this verifier makes backup and restore fail closed.
+        """
+        expected_encrypted_columns = {
+            "lila_messages": {"nonce", "ciphertext"},
+            "lila_memories": {"nonce", "ciphertext"},
+            "lila_memory_vectors": {"nonce", "ciphertext"},
+            "lila_turn_requests": {"response_nonce", "response_ciphertext"},
+            "lila_providers": {"nonce", "ciphertext"},
+            "lila_conversation_models": {"nonce", "ciphertext"},
+        }
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=5.0
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+
+            tables = {
+                str(row["name"])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            actual_encrypted_columns: dict[str, set[str]] = {}
+            for table in sorted(tables):
+                escaped_table = table.replace('"', '""')
+                columns = {
+                    str(row["name"])
+                    for row in connection.execute(
+                        'PRAGMA table_info("' + escaped_table + '")'
+                    ).fetchall()
+                }
+                protected = {
+                    column
+                    for column in columns
+                    if column in {"nonce", "ciphertext"}
+                    or column.endswith("_nonce")
+                    or column.endswith("_ciphertext")
+                }
+                if protected:
+                    actual_encrypted_columns[table] = protected
+
+            if actual_encrypted_columns != expected_encrypted_columns:
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record schema is not fully covered by integrity verification"
+                )
+            if int(connection.execute("PRAGMA user_version").fetchone()[0]) != self._SCHEMA_VERSION:
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record schema version is unsupported"
+                )
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record database has foreign-key violations"
+                )
+            key_row = connection.execute(
+                "SELECT key_check FROM lila_meta WHERE singleton=1"
+            ).fetchone()
+            if key_row is None or not hmac.compare_digest(
+                bytes(key_row["key_check"]), self._key_check()
+            ):
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record storage key does not match"
+                )
+
+            def require_index(value: object) -> str:
+                if (
+                    not isinstance(value, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila authenticated index is invalid"
+                    )
+                return value
+
+            counts = {
+                "messages": 0,
+                "memories": 0,
+                "memory_vectors": 0,
+                "idempotent_responses": 0,
+                "providers": 0,
+                "conversation_models": 0,
+            }
+
+            for row in connection.execute(
+                "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext "
+                "FROM lila_messages"
+            ):
+                owner_key = require_index(row["owner_key"])
+                conversation_key = require_index(row["conversation_key"])
+                sequence = row["sequence"]
+                role = row["role"]
+                if (
+                    type(sequence) is not int
+                    or sequence < 1
+                    or role not in {"user", "assistant"}
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila message metadata is invalid"
+                    )
+                plaintext = self._decrypt(
+                    row["nonce"],
+                    row["ciphertext"],
+                    self._aad(
+                        "message",
+                        owner_key,
+                        conversation_key,
+                        str(sequence) + ":" + str(role),
+                    ),
+                )
+                try:
+                    ConversationMessage(
+                        role=role,
+                        content=plaintext.decode("utf-8"),
+                    )
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila message failed validation"
+                    ) from None
+                counts["messages"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, memory_key, nonce, ciphertext "
+                "FROM lila_memories"
+            ):
+                owner_key = require_index(row["owner_key"])
+                memory_key = require_index(row["memory_key"])
+                memory = self._decode_memory(
+                    owner_key,
+                    memory_key,
+                    row["nonce"],
+                    row["ciphertext"],
+                )
+                if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory identifier does not match its authenticated index"
+                    )
+                counts["memories"] += 1
+
+            vector_query = (
+                "SELECT v.owner_key, v.memory_key, v.profile_key, v.source_digest, "
+                "v.nonce, v.ciphertext, m.nonce AS memory_nonce, "
+                "m.ciphertext AS memory_ciphertext "
+                "FROM lila_memory_vectors AS v "
+                "JOIN lila_memories AS m "
+                "ON m.owner_key=v.owner_key AND m.memory_key=v.memory_key"
+            )
+            for row in connection.execute(vector_query):
+                owner_key = require_index(row["owner_key"])
+                memory_key = require_index(row["memory_key"])
+                profile_key = require_index(row["profile_key"])
+                source_digest = require_index(row["source_digest"])
+                memory = self._decode_memory(
+                    owner_key,
+                    memory_key,
+                    row["memory_nonce"],
+                    row["memory_ciphertext"],
+                )
+                if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila vector memory identifier does not match its authenticated index"
+                    )
+                expected_source_digest = self._memory_vector_source_digest(
+                    owner_key, memory.content
+                )
+                if not hmac.compare_digest(source_digest, expected_source_digest):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory vector source does not match its memory"
+                    )
+                plaintext = self._decrypt(
+                    row["nonce"],
+                    row["ciphertext"],
+                    self._aad(
+                        "memory_embedding", owner_key, memory_key, profile_key
+                    ),
+                )
+                try:
+                    payload = json.loads(plaintext.decode("utf-8"))
+                    if (
+                        not isinstance(payload, dict)
+                        or type(payload.get("schema_version")) is not int
+                        or payload["schema_version"] != 1
+                        or type(payload.get("dimensions")) is not int
+                        or not 1 <= payload["dimensions"] <= self._MAX_MEMORY_VECTOR_DIMENSIONS
+                    ):
+                        raise ValueError("invalid vector payload metadata")
+                    vector = self._validate_memory_vector(payload.get("vector"))
+                    if len(vector) != payload["dimensions"]:
+                        raise ValueError("vector dimensions do not match payload metadata")
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory vector failed validation"
+                    ) from None
+                counts["memory_vectors"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, request_key, conversation_key, request_digest, state, "
+                "response_nonce, response_ciphertext FROM lila_turn_requests"
+            ):
+                owner_key = require_index(row["owner_key"])
+                request_key = require_index(row["request_key"])
+                conversation_key = require_index(row["conversation_key"])
+                require_index(row["request_digest"])
+                state = row["state"]
+                nonce = row["response_nonce"]
+                ciphertext = row["response_ciphertext"]
+                if state == "pending":
+                    if nonce is not None or ciphertext is not None:
+                        raise LilaStoreIntegrityError(
+                            "Stored Lila pending idempotency record is invalid"
+                        )
+                    continue
+                if (
+                    state != "completed"
+                    or nonce is None
+                    or ciphertext is None
+                    or len(bytes(nonce)) != self._NONCE_BYTES
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila idempotency result is invalid"
+                    )
+                plaintext = self._decrypt(
+                    nonce,
+                    ciphertext,
+                    self._aad("turn_response", owner_key, request_key),
+                )
+                try:
+                    response = CoreTurnResponse.model_validate_json(plaintext)
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila idempotency result failed validation"
+                    ) from None
+                if (
+                    self._resource_key("conversation", response.conversation_id, 128)
+                    != conversation_key
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila idempotency result belongs to another conversation"
+                    )
+                counts["idempotent_responses"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, provider_key, nonce, ciphertext FROM lila_providers"
+            ):
+                owner_key = require_index(row["owner_key"])
+                provider_key = require_index(row["provider_key"])
+                self._decode_provider(
+                    owner_key, provider_key, row["nonce"], row["ciphertext"]
+                )
+                counts["providers"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, conversation_key, provider_key, nonce, ciphertext "
+                "FROM lila_conversation_models"
+            ):
+                owner_key = require_index(row["owner_key"])
+                conversation_key = require_index(row["conversation_key"])
+                provider_key = require_index(row["provider_key"])
+                self._decode_conversation_model(
+                    owner_key,
+                    conversation_key,
+                    provider_key,
+                    row["nonce"],
+                    row["ciphertext"],
+                )
+                counts["conversation_models"] += 1
+
+            return counts
+        except LilaStoreIntegrityError:
+            raise
+        except sqlite3.Error:
+            raise LilaStoreIntegrityError(
+                "Stored Lila database failed integrity validation"
             ) from None
         finally:
             if connection is not None:

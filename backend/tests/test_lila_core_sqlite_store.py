@@ -1,9 +1,12 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
 import stat
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1339,3 +1342,251 @@ def test_backup_rejects_non_private_destination_directory(tmp_path):
             ))
     finally:
         shared_directory.chmod(0o700)
+
+
+
+_AEAD_RECORD_CASES = (
+    pytest.param(
+        "lila_messages",
+        "ciphertext",
+        ("owner_key", "conversation_key", "sequence"),
+        "role='user'",
+        id="messages",
+    ),
+    pytest.param(
+        "lila_memories",
+        "ciphertext",
+        ("owner_key", "memory_key"),
+        "",
+        id="memories",
+    ),
+    pytest.param(
+        "lila_memory_vectors",
+        "ciphertext",
+        ("owner_key", "memory_key", "profile_key"),
+        "",
+        id="memory-vectors",
+    ),
+    pytest.param(
+        "lila_turn_requests",
+        "response_ciphertext",
+        ("owner_key", "request_key"),
+        "state='completed'",
+        id="idempotency-responses",
+    ),
+    pytest.param(
+        "lila_providers",
+        "ciphertext",
+        ("owner_key", "provider_key"),
+        "",
+        id="providers",
+    ),
+    pytest.param(
+        "lila_conversation_models",
+        "ciphertext",
+        ("owner_key", "conversation_key"),
+        "",
+        id="conversation-models",
+    ),
+)
+
+
+def seed_all_encrypted_record_families(store):
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="backup-chat",
+        user_message="backup integrity question",
+        assistant_message="backup integrity answer",
+    ))
+    run(store.append_turn(
+        principal_id="owner-b",
+        conversation_id="backup-chat",
+        user_message="owner b integrity question",
+        assistant_message="owner b integrity answer",
+    ))
+
+    memory = MemorySnippet(
+        memory_id="backup-integrity-memory",
+        content="encrypted memory vector source",
+    )
+    run(store.save_memory(principal_id="owner-a", memory=memory))
+    run(store.save_memory_vectors(
+        principal_id="owner-a",
+        embeddings=((memory, (0.25, 0.75)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    ))
+
+    idempotency = {
+        "principal_id": "owner-a",
+        "conversation_id": "backup-chat",
+        "idempotency_key": "00000000-0000-4000-8000-000000000321",
+        "user_message": "idempotent backup question",
+    }
+    assert run(store.reserve_idempotent_turn(**idempotency)) is None
+    response = CoreTurnResponse(
+        conversation_id="backup-chat",
+        text="idempotent backup answer",
+        provider_id="cloud-primary",
+        model_id="model-a",
+        agent_id="lila.primary",
+        identity_revision="a" * 64,
+        identity_provenance="canonical",
+    )
+    run(store.complete_idempotent_turn(
+        **idempotency,
+        assistant_message=response.text,
+        response=response,
+    ))
+
+    provider = {
+        "provider_id": "cloud-primary",
+        "provider_type": "cloud",
+        "base_url": "https://api.vendor.example/v1",
+        "model_id": "model-a",
+        "api_key": "test-only-provider-secret",
+        "timeout_seconds": 30.0,
+        "capabilities": ["chat"],
+        "enabled": True,
+    }
+    run(store.save_provider(
+        principal_id="owner-a",
+        provider=provider,
+        create_only=True,
+    ))
+    run(store.set_conversation_model(
+        principal_id="owner-a",
+        conversation_id="backup-chat",
+        provider_id="cloud-primary",
+        model_id="model-a",
+    ))
+
+
+def flip_aead_payload(path, table, payload_column, key_columns, extra_where):
+    database = sqlite3.connect(path)
+    try:
+        selected = ", ".join((*key_columns, payload_column))
+        query = "SELECT " + selected + " FROM " + table
+        if extra_where:
+            query += " WHERE " + extra_where
+        query += " LIMIT 1"
+        row = database.execute(query).fetchone()
+        assert row is not None
+        damaged = bytearray(row[-1])
+        damaged[-1] ^= 0x01
+        where = " AND ".join(column + "=?" for column in key_columns)
+        cursor = database.execute(
+            "UPDATE " + table + " SET " + payload_column + "=? WHERE " + where,
+            (bytes(damaged), *row[:-1]),
+        )
+        assert cursor.rowcount == 1
+        database.commit()
+    finally:
+        database.close()
+
+
+def resign_backup_manifest_for_test(backup_path):
+    manifest_path = Path(str(backup_path) + ".manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    database_bytes = backup_path.read_bytes()
+    manifest["database_size"] = len(database_bytes)
+    manifest["database_sha256"] = hashlib.sha256(database_bytes).hexdigest()
+    fields = {
+        key: manifest[key]
+        for key in (
+            "format",
+            "version",
+            "schema_version",
+            "created_at_ms",
+            "database_size",
+            "database_sha256",
+        )
+    }
+    canonical = json.dumps(
+        fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+    manifest_key = hmac.new(
+        KEY, b"lila-backup-manifest-v1", hashlib.sha256
+    ).digest()
+    manifest["signature"] = hmac.new(
+        manifest_key,
+        b"lila-backup-manifest-v1\0" + canonical,
+        hashlib.sha256,
+    ).hexdigest()
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+        encoding="ascii",
+    )
+
+
+@pytest.mark.parametrize(
+    ("table", "payload_column", "key_columns", "extra_where"),
+    _AEAD_RECORD_CASES,
+)
+def test_backup_rejects_ciphertext_tampering_in_every_encrypted_record_family(
+    tmp_path, table, payload_column, key_columns, extra_where
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    seed_all_encrypted_record_families(store)
+    flip_aead_payload(
+        source_path, table, payload_column, key_columns, extra_where
+    )
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.create_backup(backup_path))
+
+    assert not backup_path.exists()
+    assert not Path(str(backup_path) + ".manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("table", "payload_column", "key_columns", "extra_where"),
+    _AEAD_RECORD_CASES,
+)
+def test_restore_rejects_authenticated_manifest_with_corrupted_aead_record(
+    tmp_path, table, payload_column, key_columns, extra_where
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    seed_all_encrypted_record_families(store)
+    run(store.create_backup(backup_path))
+
+    # Re-signing the modified test fixture proves restore checks the AEAD tags,
+    # not only the outer SHA-256 digest and manifest HMAC.
+    flip_aead_payload(
+        backup_path, table, payload_column, key_columns, extra_where
+    )
+    resign_backup_manifest_for_test(backup_path)
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(
+            backup_path, restored_path, KEY
+        ))
+
+    assert not restored_path.exists()
+
+
+def test_backup_fails_closed_when_new_aead_columns_are_not_registered(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.initialize())
+
+    database = sqlite3.connect(source_path)
+    try:
+        database.execute(
+            "CREATE TABLE lila_future_secret (nonce BLOB NOT NULL, ciphertext BLOB NOT NULL)"
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.create_backup(backup_path))
+
+    assert not backup_path.exists()
+    assert not Path(str(backup_path) + ".manifest.json").exists()
