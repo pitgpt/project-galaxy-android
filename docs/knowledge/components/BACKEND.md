@@ -139,3 +139,10 @@ The existing backup/restore primitive now closes the preflight-to-publication ra
 Rollback is bound to the published device/inode and will not unlink a path that no longer names this operation's file. Temporary names are removed before the directory is fsynced. The destination filesystem must support hard links; unsupported filesystems fail closed.
 
 Three backend regressions inject a competing writer at each publication point. Exact-head CI for the new commit remains pending; prior successful provider E2E results apply only to the previous SHA.
+
+
+## SQLite transcript integrity (schema v12)
+
+The Core store now persists per-message HMAC chain values and a per-conversation authenticated head. The backend validates transcript completeness before serving history, before extending a conversation, and during backup/restore integrity sweeps. The v11→v12 migration backfills chains while preserving existing sequence numbers. Regression coverage includes middle-row deletion, tail truncation, missing seals, and v11 migration.
+
+The integrity chain supplements (does not replace) AES-GCM authentication of each message and HMAC protection of turn provenance. It does not provide whole-database anti-rollback or a store-wide inventory for memory deletions.
