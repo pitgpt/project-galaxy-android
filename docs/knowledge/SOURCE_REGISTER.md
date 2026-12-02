@@ -1,15 +1,13 @@
 # Source Register
 
-## Latest live Android/Core Memory Engine E2E and bounded SQLCipher dependency recovery — 2026-12-02
+## Latest live Android/Core Compose lifecycle correction — 2026-12-02
 
 | PR / branch | Exact HEAD | Live compare | Exact-head CI |
 |---|---|---:|---|
-| #145 Lila Core | e30a34ad3bfb2e428b7b927af6f23f0ae312687f | 64/0 over #132 f0fb9f74a7cc64759e54190c272946d3ad795e21 | Android [#46781750471](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750471) PENDING; Backend [#46781750712](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750712) PENDING |
-| #146 Knowledge Base, current pre-refresh | dfd6890f3adfb285abb07aa72211ecef1a4b35c1 | 63/0 over main fa790c1cfb30111463d469b00d056f107b448db2 | Android [#46781604890](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781604890) IN PROGRESS; backend/unit jobs PASS, APK build running |
+| #145 Lila Core | `069da4e14dd9adac9a4900c92e6697eaa50527e3` | 66/0 over #132 `f0fb9f74a7cc64759e54190c272946d3ad795e21` | Android [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) IN PROGRESS; Backend [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) IN PROGRESS |
+| #146 Knowledge Base, before this refresh | `4e91ce2cb74ed3cadc0c928f17a9597ca5c08728` | 75/0 over main `fa790c1cfb30111463d469b00d056f107b448db2` | Android [#46781977929](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781977929) PASS (3/3); this documentation refresh requires its own exact-head CI |
 
-The #145 live Android/Core E2E creates two test-owned memories through authenticated HttpLilaMemoryClient, runs one bounded backfill batch, verifies 2 embeddings and a durable COMPLETE checkpoint, verifies completed-request idempotency, and retrieves an indexed memory. The isolated Core composition uses native Ollama /api/embed with nomic-embed-text (768 dimensions). Diagnostics retain only method, port and path; request bodies, memory text, credentials and vectors are never logged. Test-owned memories are deleted during cleanup.
-
-The 341f0142 instrumentation failure was MethodTooLargeException in the generated suspend method; 3a32dd4e split the test and added MIGRATION_6_7 to independent Room reopen. The next 3a32dd4e run encountered a missing resolution response for the exact pinned SQLCipher 4.20.0 Maven Central POM. Zetetic's official Community Edition and migration docs confirm that coordinate: https://www.zetetic.net/sqlcipher/sqlcipher-for-android-community/ and https://www.zetetic.net/sqlcipher/sqlcipher-for-android-migration/. Commits 2c3c8bb9/e30a34ad add a bounded retry for only this exact POM; other missing dependencies are not retried. Current e30a34ad exact-head CI is pending; no previous PASS is transferred.
+The previous #145 Android run [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed at the live Android/Core step because `verifyAuthenticatedMemoryBackfill` called `composeRule.setContent { }` a second time in `finally`. Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) keeps one Compose root and disposes the screen through its visibility state. The existing screen recreation instrumentation regression now exercises this state-based cleanup. New exact-head workflows are pending; no current-head success is claimed.
 
 PR #145 and #146 remain OPEN / Draft. Main is unchanged. No physical Android, user-Windows, live LM Studio/cloud-provider or SDXL GPU verification is implied.
 

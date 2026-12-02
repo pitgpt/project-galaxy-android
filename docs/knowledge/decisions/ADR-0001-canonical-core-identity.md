@@ -75,3 +75,12 @@ Acceptance still requires physical-device validation, user-Windows LM Studio and
 - Previous identity exact-head evidence remains the successful run on `ea0859f61892ebee09c9e92176888434d49616bb`; do not transfer that PASS to the new branch HEAD.
 - Current exact-head Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS.
 - PR #145 remains OPEN / Draft and is not merged into main. No physical-device identity or backup/restore acceptance is claimed.
+
+
+## Live branch verification — 2026-12-02 07:10 MSK
+
+- Current Draft PR #145 HEAD: `069da4e14dd9adac9a4900c92e6697eaa50527e3`; live compare with #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`: 66 ahead / 0 behind; merge base equals #132.
+- The identity implementation, canonical prompt envelope and identity revision persistence are unchanged by this Compose memory-screen lifecycle correction.
+- Superseded exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed in the memory-screen live E2E because cleanup called Compose setContent twice; backend CI [#46792389817](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389817) passed 387 tests, 2 skipped and one existing warning.
+- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) retains one Compose root and hides the screen through the existing state in finally. New exact-head Android CI [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend CI [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS; no new-head PASS is claimed.
+- PR #145 remains OPEN / Draft, not merged into main and not physical-device verified. The accepted identity ADR is unchanged; no identity contract or fallback behavior was modified.

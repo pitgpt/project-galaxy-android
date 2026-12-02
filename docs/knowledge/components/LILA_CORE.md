@@ -1,19 +1,16 @@
 # Component: Lila Core
 
 
-## Live Android/Core Memory Engine E2E and CI recovery — 2026-12-02
+## Live Compose memory-backfill E2E lifecycle correction — 2026-12-02
 
-Draft PR #145 current HEAD: e30a34ad3bfb2e428b7b927af6f23f0ae312687f, OPEN / Draft, **64 ahead / 0 behind** #132 HEAD f0fb9f74a7cc64759e54190c272946d3ad795e21. No second Core, memory store, transport or worker is added.
+Draft PR #145 current HEAD `069da4e14dd9adac9a4900c92e6697eaa50527e3`, OPEN / Draft, **66 ahead / 0 behind** #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`. The branch retains the existing Core, owner-scoped memory store, authenticated transport and Ollama embedding adapter.
 
-- The existing API 33 live companion test uses authenticated HttpLilaMemoryClient through the existing HttpLilaProviderCatalog.requestJson transport and the same verified JWT boundary as Core chat.
-- It creates two unique owner-scoped memories, reads the durable checkpoint, explicitly runs one batch of at most 16, asserts 2 scanned / 2 embedded / 0 skipped and COMPLETE, verifies a repeated completed POST performs zero new work, and searches for an indexed record.
-- The isolated Core composition configures the existing ManagedEmbeddingAdapter against native Ollama /api/embed, dedicated nomic-embed-text, and explicit 768 dimensions. The shell checks route-only evidence for a real POST to port 11434; no request body, memory content, credentials, provider response or vector is captured. Test-owned memories are deleted in cleanup.
-- Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) on superseded 341f0142 failed instrumentation compilation with MethodTooLargeException. Commit 3a32dd4e decomposes the coroutine test into separate suspend scenarios and adds MIGRATION_6_7 to the independent SQLCipher reopen path.
-- Android CI [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) on 3a32dd4e then failed instrumentation dependency resolution for the exact SQLCipher 4.20.0 Maven Central POM; the live E2E job remained active at last poll. The dependency is confirmed in Zetetic's official Community Edition and migration documentation.
-- Commits 2c3c8bb9 and e30a34ad extend the existing bounded Gradle retry wrapper to retry only that exact pinned POM miss, no more than three times; unrelated missing dependencies still fail immediately. Regression tests cover the transient, persistent and unrelated cases.
-- Current exact-head Backend CI [#46781750712](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750712) and Android CI [#46781750471](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750471) are PENDING on e30a34ad. No current-head PASS is claimed before terminal status.
-- PR #145 remains OPEN / Draft and is not merged. No production or physical-device backfill is claimed.
-
+- The previous exact-head Android run [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed only in the live API 33 E2E. The failing test's cleanup invoked `composeRule.setContent { }` after its initial `setContent`, which Compose rejects with `Cannot call setContent twice per test!`.
+- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) keeps a single Compose content root and disposes `LilaMemorySettingsScreen` by toggling the existing `screenVisible` state in `finally`, followed by `waitForIdle()`. The test-owned memory cleanup remains in the outer E2E cleanup path.
+- The UI instrumentation regression `explicitBatchSurvivesScreenRecreationWithoutAnAutomaticSecondBatch` now exercises the same state-based unmount path. The live scenario continues to assert GET-only entry, one explicit POST, two real Ollama embeddings, durable COMPLETE checkpoint, screen recreation without a second POST and semantic retrieval.
+- The exact-head Android workflow [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend workflow [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS on `069da4e`; no PASS is claimed until terminal status.
+- The failure on `967a06a` is superseded; its Backend CI [#46792389817](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389817) passed 387 tests, 2 skipped and one existing warning. That result does not validate `069da4e`.
+- No live Android/Core memory-screen E2E success, physical-device verification, production backfill or user-Windows verification is claimed yet. PR #145 remains OPEN / Draft.
 
 ## Isolated memory backfill API/control and provider budgets — 2026-12-01
 

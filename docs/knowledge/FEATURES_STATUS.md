@@ -1,16 +1,14 @@
 # Features Status
 
 
-## Live Android/Core Memory Engine E2E and bounded CI dependency recovery — 2026-12-02
+## Live Compose E2E correction — 2026-12-02
 
-- **Implemented in Draft PR #145** at exact HEAD e30a34ad3bfb2e428b7b927af6f23f0ae312687f; not merged. Live compare: **64/0** over #132 HEAD f0fb9f74a7cc64759e54190c272946d3ad795e21.
-- The live API 33 companion E2E exercises authenticated Android HttpLilaMemoryClient → Core → encrypted SQLite checkpoint/vector store → native Ollama /api/embed. It creates two test-owned memories, runs one explicit 16-record batch, verifies 2 embeddings, COMPLETE status, completed-request idempotency and semantic retrieval. The test server pins nomic-embed-text and 768 dimensions; redacted route diagnostics prove the native embedding endpoint was called without recording bodies, memory text, credentials or vectors.
-- The earlier 341f0142 exact-head Android run [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) exposed MethodTooLargeException in the generated suspend method. Commit 3a32dd4e splits the large test into a short orchestrator and separate suspend scenario methods; it also adds Room MIGRATION_6_7 to the independent encrypted reopen test.
-- The subsequent 3a32dd4e Android run [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) failed instrumentation dependency resolution because Gradle could not resolve the exact SQLCipher 4.20.0 POM from Maven Central. Zetetic's official Community Edition and migration docs confirm that exact coordinate. This was treated as a transient repository-resolution miss, not as permission to downgrade/change SQLCipher.
-- Commits 2c3c8bb9 and e30a34ad add a narrowly scoped retry only for the exact published net.zetetic:sqlcipher-android:4.20.0 Maven Central POM miss, bounded to three attempts with 10s/20s backoff. Other missing dependencies/coordinates are not retried. Shell regressions cover transient recovery, persistent bounded failure and immediate failure for unrelated artifacts.
-- Current exact-head Backend CI [#46781750712](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750712) and Android CI [#46781750471](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750471) are PENDING on e30a34ad; all required jobs were still running at the last poll. No current-head PASS is claimed.
-- PR #145 remains OPEN / Draft. No production backfill, automatic scheduling, merge, physical Android or user-Windows verification is claimed.
-
+- **Implemented in Draft PR #145** at HEAD `069da4e14dd9adac9a4900c92e6697eaa50527e3`; not merged. Live compare: **66/0** over #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) on superseded HEAD `967a06a8566067e0629df879c8ce32ed6b9a83e9` failed in the live API 33 E2E because its `finally` block called `composeRule.setContent { }` a second time. The exact runtime exception was `Cannot call setContent twice per test!`; backend CI #46792389817 passed (387 passed, 2 skipped, 1 existing warning).
+- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) retains one Compose root and unmounts the memory screen by toggling the existing visibility state in `finally`. No second `setContent` call remains in the live memory scenario.
+- The existing `explicitBatchSurvivesScreenRecreationWithoutAnAutomaticSecondBatch` instrumentation test now also exercises the same state-based unmount cleanup. The live test still verifies GET-only entry, one explicit batch POST, durable COMPLETE state, screen recreation without a second POST, and semantic retrieval.
+- New exact-head Android CI [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend CI [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS at the latest poll. No new-head PASS is claimed.
+- PR #145 remains OPEN / Draft; no live memory-screen acceptance, physical Android verification or user-Windows verification is claimed until the new exact-head jobs pass.
 
 ## Isolated memory backfill API/control quota — 2026-12-01
 

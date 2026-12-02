@@ -1,5 +1,14 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — fix duplicate Compose content root in live memory E2E
+
+- Exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) on superseded HEAD `967a06a8566067e0629df879c8ce32ed6b9a83e9` failed in Live Android/Core E2E with `IllegalStateException: Cannot call setContent twice per test!`; the failure was caused by calling `composeRule.setContent { }` in the test's `finally` after the initial content root was already installed.
+- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) removes the second `setContent` call. Cleanup now toggles the existing screen visibility state to false and waits for Compose to become idle, retaining one content root.
+- The screen-recreation instrumentation regression now exercises the same state-based unmount path.
+- New exact-head Android CI [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend CI [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS on `069da4e`; no PASS is claimed before terminal status.
+- PR #145 remains OPEN / Draft; no merge, main change, physical-device verification or user-Windows verification is claimed.
+
+
 ## 2026-12-02 — bounded retry for the verified SQLCipher Maven Central resolution miss
 
 - PR #145 superseded HEAD 3a32dd4e Android CI [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) failed instrumentation dependency resolution: Gradle reported that the exact pinned net.zetetic:sqlcipher-android:4.20.0 POM could not be found at Maven Central. The Live Android/Core E2E job remained in progress at the last poll.

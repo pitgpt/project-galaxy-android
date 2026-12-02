@@ -1,16 +1,13 @@
-# Component: Galaxy Android
-
 ## Latest exact-head update — 2026-12-02
 
-PR #145 current HEAD e30a34ad3bfb2e428b7b927af6f23f0ae312687f keeps Android as the authenticated Lila Core client and extends only the existing live test/CI path.
+PR #145 current HEAD `069da4e14dd9adac9a4900c92e6697eaa50527e3` retains Android as the authenticated Lila Core client. This increment corrects the live memory-screen Compose lifecycle test only.
 
-- The former large suspend test is split into a short runBlocking orchestrator and separate suspend methods for primary Ollama chat, llama.cpp switching, explicit fallback, authenticated memory backfill, ComfyUI image persistence and independent encrypted Room reopen.
-- The independent Room reopen test includes GalaxyDatabaseFactory.MIGRATION_6_7, matching schema v7 and identity-revision persistence.
-- The live memory scenario uses the real authenticated HttpLilaMemoryClient, Core checkpoint and native Ollama /api/embed with nomic-embed-text (768 dimensions). Diagnostics are route-only; test-owned memories are cleaned up.
-- Superseded Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) failed compilation with MethodTooLargeException. The subsequent [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) failed instrumentation dependency resolution for the exact published SQLCipher 4.20.0 POM from Maven Central, while its live E2E job remained active at last poll.
-- The existing Gradle retry wrapper now retries only this exact verified SQLCipher coordinate, bounded to three attempts; other missing artifacts fail immediately. Shell regressions are added for transient, persistent and unrelated missing-artifact cases.
-- Current exact-head Android CI [#46781750471](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750471) and Backend CI [#46781750712](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750712) are PENDING on e30a34ad. No current-head PASS is claimed until all required jobs finish.
-- PR #145 remains OPEN / Draft. This is emulator/CI work, not physical-device verification; the user's Windows machine is not verified.
+- The previous exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed in Live Android/Core E2E with `IllegalStateException: Cannot call setContent twice per test!`. The instrumentation job and all other pre-build jobs passed; the build job was skipped after the live job failure.
+- The defect was the cleanup call `composeRule.setContent { }` in `verifyAuthenticatedMemoryBackfill` after the same test had already installed its content root.
+- Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) keeps one content root and hides the screen through its existing `screenVisible` state in `finally`, then waits for idle. It does not replace the root.
+- The UI instrumentation regression test now verifies this same safe unmount path after screen recreation. The live scenario still checks explicit one-batch behavior and restoration without a second POST.
+- New exact-head Android CI [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend CI [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS; no new-head instrumentation or Live E2E PASS is claimed.
+- PR #145 remains OPEN / Draft. CI/emulator evidence is not physical Android verification; the user's Windows machine is not verified.
 
 ## Назначение
 
