@@ -1,5 +1,13 @@
 # Source Register
 
+## Core SQLite backup/restore no-clobber publication — 2026-12-02
+
+- PR #147, branch `feature/lila-memory-consolidation-review-api`: `backend/galaxy_backend/lila_core/sqlite_store.py` now publishes backup DB, signed manifest and restored DB via same-directory hard links with atomic create-if-absent semantics.
+- `backend/tests/test_lila_core_sqlite_store.py` adds three race-injection regressions for destinations created after preflight. They assert the competing file is preserved and temporary files are removed.
+- Previous exact-head Backend CI for SHA `3be98ab9f9b2d9780bdf3f8e5790889bfc93a6b8`: PR [#46918992052](https://github.com/pitgpt/project-galaxy-android/actions/runs/46918992052) and push [#46918975986](https://github.com/pitgpt/project-galaxy-android/actions/runs/46918975986) PASS; 420 passed, 4 skipped, 1 warning; authenticated live Ollama, llama.cpp and LM Studio E2E passed. These runs precede the current change.
+- New exact-head Backend CI is pending. No Android/Windows test was started; both remain DEFERRED / NOT TESTED.
+
+
 ## Current exact-head Lila Core verification — 2026-12-02 18:24 MSK
 
 | PR / branch | Verified code HEAD | Live compare | Exact-head Backend CI |
