@@ -20,6 +20,7 @@ from galaxy_backend.lila_core.embeddings import (
 from galaxy_backend.lila_core.identity import CanonicalIdentityRepository
 from galaxy_backend.lila_core.memory import (
     IndexedMemoryCandidatePage,
+    MemoryLink,
     MemorySnippet,
     MemoryVectorBackfillLeaseLost,
     MemoryVectorCursor,
@@ -283,6 +284,189 @@ class FakeEmbeddingAdapter:
     async def embed(self, inputs):
         self.inputs.append(tuple(inputs))
         return tuple(self.vectors[item] for item in inputs)
+
+
+def test_consolidation_proposes_exact_duplicates_without_provider_calls_or_mutation():
+    first = MemorySnippet(
+        memory_id="duplicate-a",
+        content="  Lila   remembers the Project Galaxy architecture. ",
+        memory_type="semantic",
+        status="confirmed",
+    )
+    second = MemorySnippet(
+        memory_id="duplicate-b",
+        content="lila remembers the project galaxy architecture.",
+        memory_type="semantic",
+        status="confirmed",
+    )
+    reader = FakePersistentMemoryReader(
+        indexed=((first, (1.0, 0.0)), (second, (1.0, 0.0))),
+    )
+    adapter = FakeEmbeddingAdapter({})
+    planner = SemanticMemorySearch(reader, adapter)
+
+    plan = asyncio.run(planner.propose_consolidation(
+        principal_id="owner-a",
+        dimensions=2,
+    ))
+
+    assert plan.candidate_count == 2
+    assert len(plan.proposals) == 1
+    proposal = plan.proposals[0]
+    assert (proposal.first_memory_id, proposal.second_memory_id) == (
+        "duplicate-a",
+        "duplicate-b",
+    )
+    assert proposal.reason == "exact_text_duplicate"
+    assert proposal.requires_review is True
+    assert proposal.mutation_applied is False
+    assert adapter.inputs == []
+    assert len(reader.indexed_calls) == 1
+
+
+def test_consolidation_flags_high_similarity_as_review_only_and_reports_truncation():
+    first = MemorySnippet(
+        memory_id="semantic-a",
+        content="LM Studio runs locally on the Windows workstation.",
+        memory_type="procedural",
+        status="confirmed",
+    )
+    second = MemorySnippet(
+        memory_id="semantic-b",
+        content="The Windows workstation hosts a local LM Studio endpoint.",
+        memory_type="procedural",
+        status="confirmed",
+    )
+    cursor = MemoryVectorCursor(
+        updated_at_epoch_millis=10,
+        resource_key="a" * 64,
+        scope_key="b" * 64,
+    )
+    reader = FakePersistentMemoryReader(
+        indexed_pages=(
+            IndexedMemoryCandidatePage(
+                entries=((first, (1.0, 0.0)), (second, (0.999, 0.0447))),
+                next_cursor=cursor,
+            ),
+        ),
+    )
+    adapter = FakeEmbeddingAdapter({})
+    plan = asyncio.run(SemanticMemorySearch(reader, adapter).propose_consolidation(
+        principal_id="owner-a",
+        dimensions=2,
+        min_similarity=0.98,
+    ))
+
+    assert len(plan.proposals) == 1
+    assert plan.proposals[0].reason == "semantic_overlap"
+    assert plan.proposals[0].similarity >= 0.98
+    assert plan.proposals[0].mutation_applied is False
+    assert plan.truncated is True
+    assert adapter.inputs == []
+
+
+def test_consolidation_skips_cross_type_linked_superseded_future_and_disjoint_records():
+    memories = (
+        MemorySnippet(
+            memory_id="linked-a",
+            content="same linked memory",
+            links=(MemoryLink(target_memory_id="linked-b", relation="related_to"),),
+        ),
+        MemorySnippet(memory_id="linked-b", content="same linked memory"),
+        MemorySnippet(
+            memory_id="type-a",
+            content="same typed memory",
+            memory_type="semantic",
+        ),
+        MemorySnippet(
+            memory_id="type-b",
+            content="same typed memory",
+            memory_type="identity",
+        ),
+        MemorySnippet(
+            memory_id="time-a",
+            content="same time-scoped memory",
+            valid_from_epoch_millis=1,
+            valid_until_epoch_millis=2,
+        ),
+        MemorySnippet(
+            memory_id="time-b",
+            content="same time-scoped memory",
+            valid_from_epoch_millis=3,
+            valid_until_epoch_millis=4,
+        ),
+        MemorySnippet(
+            memory_id="superseded",
+            content="same superseded memory",
+            status="superseded",
+        ),
+        MemorySnippet(
+            memory_id="future",
+            content="same future memory",
+            valid_from_epoch_millis=9_999_999_999_999,
+        ),
+        MemorySnippet(memory_id="current", content="same superseded memory"),
+        MemorySnippet(memory_id="current-future", content="same future memory"),
+    )
+    reader = FakePersistentMemoryReader(
+        indexed=tuple((memory, (1.0, 0.0)) for memory in memories),
+    )
+    plan = asyncio.run(SemanticMemorySearch(
+        reader,
+        FakeEmbeddingAdapter({}),
+    ).propose_consolidation(
+        principal_id="owner-a",
+        dimensions=2,
+    ))
+
+    assert plan.proposals == ()
+    assert plan.candidate_count == 8
+
+
+def test_consolidation_reads_only_the_authenticated_owners_indexed_memories(tmp_path):
+    store = SqliteLilaStore(tmp_path / "consolidation-owner.sqlite3", KEY)
+    owner_a = (
+        MemorySnippet(memory_id="owner-a-1", content="same owner a memory"),
+        MemorySnippet(memory_id="owner-a-2", content="same owner a memory"),
+    )
+    owner_b = MemorySnippet(
+        memory_id="owner-b-1",
+        content="same owner a memory",
+    )
+    for memory in owner_a:
+        asyncio.run(store.save_memory(principal_id="owner-a", memory=memory))
+        asyncio.run(store.save_memory_vectors(
+            principal_id="owner-a",
+            embeddings=((memory, (1.0, 0.0)),),
+            provider_id="local:consolidation",
+            model_id="embed-v1",
+        ))
+    asyncio.run(store.save_memory(principal_id="owner-b", memory=owner_b))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="owner-b",
+        embeddings=((owner_b, (1.0, 0.0)),),
+        provider_id="local:consolidation",
+        model_id="embed-v1",
+    ))
+
+    adapter = FakeEmbeddingAdapter({})
+    adapter.provider_id = "local:consolidation"
+    adapter.model_id = "embed-v1"
+    planner = SemanticMemorySearch(store, adapter)
+    owner_a_plan = asyncio.run(planner.propose_consolidation(
+        principal_id="owner-a",
+        dimensions=2,
+    ))
+    owner_b_plan = asyncio.run(planner.propose_consolidation(
+        principal_id="owner-b",
+        dimensions=2,
+    ))
+
+    assert owner_a_plan.candidate_count == 2
+    assert len(owner_a_plan.proposals) == 1
+    assert owner_b_plan.candidate_count == 1
+    assert owner_b_plan.proposals == ()
+    assert adapter.inputs == []
 
 
 def test_cosine_similarity_handles_zero_vectors_and_rejects_dimension_mismatch():

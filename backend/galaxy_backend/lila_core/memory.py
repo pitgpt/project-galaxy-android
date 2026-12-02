@@ -331,6 +331,39 @@ class MemoryAssociation(BaseModel):
     target: MemorySnippet
 
 
+class MemoryConsolidationProposal(BaseModel):
+    """Review-only pair suggestion; it never mutates or deletes a memory."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    first_memory_id: str = Field(min_length=1, max_length=128)
+    second_memory_id: str = Field(min_length=1, max_length=128)
+    memory_type: Literal["episodic", "semantic", "identity", "procedural"]
+    similarity: float = Field(ge=-1.0, le=1.0)
+    reason: Literal["exact_text_duplicate", "semantic_overlap"]
+    requires_review: Literal[True] = True
+    mutation_applied: Literal[False] = False
+
+    @model_validator(mode="after")
+    def validate_canonical_pair(self):
+        if self.first_memory_id >= self.second_memory_id:
+            raise ValueError("consolidation proposal IDs must be distinct and canonical")
+        return self
+
+
+class MemoryConsolidationPlan(BaseModel):
+    """Bounded, non-destructive consolidation candidates for one owner/profile."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    candidate_count: int = Field(ge=0, le=128)
+    proposals: tuple[MemoryConsolidationProposal, ...] = Field(
+        default_factory=tuple,
+        max_length=32,
+    )
+    truncated: bool = False
+
+
 class StoredMemoryRecord(BaseModel):
     """One owner-scoped memory record with durable storage timestamps."""
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import time
+import unicodedata
+from itertools import combinations
 from typing import Protocol, Sequence
 
 from .embeddings import (
@@ -12,6 +14,8 @@ from .embeddings import (
 )
 from .memory import (
     IndexedMemoryCandidatePage,
+    MemoryConsolidationPlan,
+    MemoryConsolidationProposal,
     MemorySnippet,
     MemoryVectorBackfillBatch,
     MemoryVectorBackfillResult,
@@ -108,6 +112,36 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
             "Embedding similarity is not finite"
         )
     return max(-1.0, min(1.0, score))
+
+
+def _normalized_memory_content(content: str) -> str:
+    """Normalize only for duplicate detection; never persist this representation."""
+    return " ".join(unicodedata.normalize("NFKC", content).casefold().split())
+
+
+def _memory_validity_intervals_overlap(
+    left: MemorySnippet,
+    right: MemorySnippet,
+) -> bool:
+    left_start = left.valid_from_epoch_millis or 0
+    right_start = right.valid_from_epoch_millis or 0
+    return (
+        (left.valid_until_epoch_millis is None
+         or right_start <= left.valid_until_epoch_millis)
+        and
+        (right.valid_until_epoch_millis is None
+         or left_start <= right.valid_until_epoch_millis)
+    )
+
+
+def _memory_pair_already_linked(
+    left: MemorySnippet,
+    right: MemorySnippet,
+) -> bool:
+    return (
+        any(link.target_memory_id == right.memory_id for link in left.links)
+        or any(link.target_memory_id == left.memory_id for link in right.links)
+    )
 
 
 class SemanticMemorySearch:
@@ -221,6 +255,169 @@ class SemanticMemorySearch:
                 "Persistent memory store returned invalid backfill progress"
             )
         return result
+
+    async def propose_consolidation(
+        self,
+        *,
+        principal_id: str,
+        dimensions: int,
+        min_similarity: float = 0.985,
+        candidate_limit: int = 128,
+        proposal_limit: int = 32,
+    ) -> MemoryConsolidationPlan:
+        """Suggest likely duplicate/overlapping memories without changing storage.
+
+        The planner reads only already-indexed vectors for the exact owner and
+        embedding profile. It performs no embedding-provider request, write,
+        correction, link creation, or deletion. Every result requires review.
+        """
+        if (
+            not isinstance(principal_id, str)
+            or not principal_id.strip()
+            or len(principal_id) > 256
+        ):
+            raise ValueError("principal_id must be an authenticated owner")
+        if (
+            isinstance(dimensions, bool)
+            or not isinstance(dimensions, int)
+            or not 1 <= dimensions <= 4_096
+        ):
+            raise ValueError("consolidation embedding dimensions are invalid")
+        if (
+            isinstance(min_similarity, bool)
+            or not isinstance(min_similarity, (int, float))
+            or not math.isfinite(min_similarity)
+            or not 0.95 <= min_similarity <= 1.0
+        ):
+            raise ValueError("consolidation similarity threshold must be between 0.95 and 1.0")
+        if (
+            isinstance(candidate_limit, bool)
+            or not isinstance(candidate_limit, int)
+            or not 1 <= candidate_limit <= 128
+        ):
+            raise ValueError("consolidation candidate limit must be between 1 and 128")
+        if (
+            isinstance(proposal_limit, bool)
+            or not isinstance(proposal_limit, int)
+            or not 1 <= proposal_limit <= 32
+        ):
+            raise ValueError("consolidation proposal limit must be between 1 and 32")
+
+        load_candidates = getattr(
+            self._reader,
+            "load_indexed_memory_candidates",
+            None,
+        )
+        if not callable(load_candidates):
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store does not support indexed consolidation review"
+            )
+
+        page = await load_candidates(
+            principal_id=principal_id,
+            provider_id=self._adapter.provider_id,
+            model_id=self._adapter.model_id,
+            dimensions=dimensions,
+            limit=candidate_limit,
+            cursor=None,
+        )
+        if not isinstance(page, IndexedMemoryCandidatePage):
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store returned an invalid consolidation page"
+            )
+        if len(page) > candidate_limit:
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store exceeded the consolidation candidate bound"
+            )
+        if page.next_cursor is not None and not isinstance(
+            page.next_cursor,
+            MemoryVectorCursor,
+        ):
+            raise EmbeddingAdapterContractError(
+                "Persistent memory store returned an invalid consolidation cursor"
+            )
+
+        now_epoch_millis = time.time_ns() // 1_000_000
+        candidates: list[tuple[MemorySnippet, tuple[float, ...], str]] = []
+        seen_ids: set[str] = set()
+        for entry in page:
+            try:
+                raw_memory, raw_vector = entry
+            except (TypeError, ValueError):
+                raise EmbeddingAdapterContractError(
+                    "Persistent memory store returned an invalid consolidation candidate"
+                ) from None
+            memory = MemorySnippet.model_validate(raw_memory)
+            if memory.memory_id in seen_ids:
+                raise EmbeddingAdapterContractError(
+                    "Persistent memory store repeated a consolidation candidate"
+                )
+            seen_ids.add(memory.memory_id)
+            if (
+                memory.status == "superseded"
+                or (
+                    memory.valid_from_epoch_millis is not None
+                    and memory.valid_from_epoch_millis > now_epoch_millis
+                )
+            ):
+                continue
+            vector = validate_embedding_vectors(
+                (raw_vector,),
+                expected_count=1,
+            )[0]
+            if len(vector) != dimensions:
+                raise EmbeddingAdapterContractError(
+                    "Consolidation candidate has an incompatible embedding dimension"
+                )
+            normalized_content = _normalized_memory_content(memory.content)
+            if normalized_content:
+                candidates.append((memory, vector, normalized_content))
+
+        proposals: list[MemoryConsolidationProposal] = []
+        for left_entry, right_entry in combinations(candidates, 2):
+            left, left_vector, left_text = left_entry
+            right, right_vector, right_text = right_entry
+            if left.memory_type != right.memory_type:
+                continue
+            if not _memory_validity_intervals_overlap(left, right):
+                continue
+            if _memory_pair_already_linked(left, right):
+                continue
+
+            similarity = cosine_similarity(left_vector, right_vector)
+            if left_text == right_text:
+                reason = "exact_text_duplicate"
+            elif similarity >= min_similarity:
+                reason = "semantic_overlap"
+            else:
+                continue
+
+            first_id, second_id = sorted((left.memory_id, right.memory_id))
+            proposals.append(
+                MemoryConsolidationProposal(
+                    first_memory_id=first_id,
+                    second_memory_id=second_id,
+                    memory_type=left.memory_type,
+                    similarity=similarity,
+                    reason=reason,
+                )
+            )
+
+        proposals.sort(
+            key=lambda proposal: (
+                -proposal.similarity,
+                proposal.first_memory_id,
+                proposal.second_memory_id,
+            )
+        )
+        return MemoryConsolidationPlan(
+            candidate_count=len(candidates),
+            proposals=tuple(proposals[:proposal_limit]),
+            truncated=(
+                page.next_cursor is not None
+                or len(proposals) > proposal_limit
+            ),
+        )
 
     async def search(
         self,
