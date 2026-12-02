@@ -242,3 +242,10 @@ The Core SQLite backup adapter publishes a database and signed manifest as separ
 After a destination may have been published, the adapter must not attempt pathname-based rollback with a separate inode check and unlink: that sequence is not atomic and can delete a replacement. Post-link verification and directory-fsync failures surface as `LilaStorePublicationUncertainError`; the destination is preserved and must be inspected before retrying. This deliberately prefers a visible orphan/uncertain result over destructive cleanup.
 
 This contract covers the Core SQLite file only. It does not imply off-site replication, media/Redis backup or a production restore drill.
+
+
+## Authenticated transcript completeness (SQLite schema v12)
+
+Conversation history is protected by a per-message HMAC chain and a per-conversation authenticated head. The message MAC binds owner and conversation indexes, sequence, role, timestamp, nonce/ciphertext digests, and the previous MAC. The head binds message count, last sequence, and final MAC. Reads, turn appends (including idempotent completion), backup, and restore verify the chain and head.
+
+The v11→v12 migration backfills existing rows while preserving strictly increasing legacy sequence values. This detects message-row deletion, truncation, reordering, and modification while the authenticated seal remains present. It does not detect deletion of an entire conversation together with its seal or rollback of the complete database to an earlier valid snapshot; those require an external monotonic checkpoint or authenticated store-wide inventory. Memory-record deletion inventory remains separate work.
