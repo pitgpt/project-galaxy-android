@@ -1,5 +1,15 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — split live Android/Core E2E suspend scenarios after bytecode-size failure
+
+- PR #145 superseded HEAD 341f0142f68bed31bfd8ffe24e29774167ae305a exact-head Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) completed FAIL: Kotlin emitted MethodTooLargeException for the large suspend test method; instrumentation and live E2E did not execute.
+- Commit [#3a32dd4e](https://github.com/pitgpt/project-galaxy-android/commit/3a32dd4e74bf6210dae167822c84dcf81e2f1bbe) splits the test into a small orchestrator and separate suspend scenario methods for Ollama chat, llama.cpp switching, explicit fallback, memory backfill, ComfyUI image persistence and encrypted database reopen.
+- The independent SQLCipher reopen test now includes Room MIGRATION_6_7, matching database schema v7 and the persisted identity-revision column.
+- Exact-head Backend CI [#46781319081](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319081) and Android CI [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) are PENDING on 3a32dd4e; no success is claimed before terminal status.
+- PR #145 remains OPEN / Draft. No main integration, merge, physical-device verification or user-Windows verification is claimed.
+
+
+
 
 ## 2026-12-02 — instrument Android memory backfill lifecycle
 
