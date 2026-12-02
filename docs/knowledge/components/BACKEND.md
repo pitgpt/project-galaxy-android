@@ -121,3 +121,12 @@ The existing SqliteLilaStore now provides an operator-only backup/restore primit
 - restore_backup() checks manifest authentication, file digest, SQLite integrity_check, foreign-key consistency, current schema and the existing lila_meta.key_check. It restores only to a new path; it never replaces the configured live database.
 - This covers the Core SQLite store only. The separate image/media store and Redis state are not included. Backup scheduling, off-site retention and a production restore drill remain operational follow-ups.
 
+
+
+## Core SQLite backup/restore no-clobber publication — 2026-12-02
+
+The existing backup/restore primitive now closes the preflight-to-publication race. Database, manifest and restored database are linked into their final same-directory names with `os.link(..., follow_symlinks=False)`. This operation is atomic and refuses any existing destination, including one created after `lexists()` preflight. No clobbering rename fallback is used.
+
+Rollback is bound to the published device/inode and will not unlink a path that no longer names this operation's file. Temporary names are removed before the directory is fsynced. The destination filesystem must support hard links; unsupported filesystems fail closed.
+
+Three backend regressions inject a competing writer at each publication point. Exact-head CI for the new commit remains pending; prior successful provider E2E results apply only to the previous SHA.
