@@ -14,6 +14,7 @@ on:
       - feature/lila-provider-model-discovery
       - feature/lila-encrypted-provider-registry
       - feature/galaxy-lila-core-chat-client
+      - feature/lila-memory-consolidation-review-api
     paths:
       - "backend/**"
       - ".github/workflows/lila-core-backend-ci.yml"
@@ -24,6 +25,7 @@ on:
       - "feature/galaxy-lila-comfyui-full-integration"
     paths:
       - "backend/**"
+      - ".github/workflows/lila-core-backend-ci.yml"
 
 jobs:
   backend-test:

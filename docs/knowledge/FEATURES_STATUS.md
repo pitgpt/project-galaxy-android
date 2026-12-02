@@ -4,7 +4,7 @@
 - The live provider scenario is now parameterized for llama.cpp and LM Studio. Both run through `create_app` (the production composition root), RS256 JWT/JWKS authentication, provider registration and probe, model discovery/selection, two real chat turns, AES-GCM-protected history in the same SQLite store after application recreation, and cross-owner history isolation.
 - Backend CI installs the official headless LM Studio runtime (llmster), checks the expected archive version and verifies the official SHA-512 sidecar, downloads `qwen2.5-0.5b-instruct@q4_k_m`, loads it on CPU, and binds the API only to `127.0.0.1:1234`.
 - The E2E records only HTTP method, loopback port, path and status; it does not capture prompts, response bodies, authorization headers or secrets.
-- The exact-head Backend CI for this commit is triggered by the backend test change and must be inspected at terminal status. The previous PR #147 HEAD `88cd43c` had Backend CI [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639) PASS.
+- The feature branch has an explicit push trigger for Lila Core Backend CI, and changes to this backend workflow itself also trigger it; the new exact-head run must be inspected at terminal status. The previous PR #147 HEAD `88cd43c` had Backend CI [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639) PASS.
 - This Linux headless service test is not a Windows desktop test and does not verify the user's local Windows installation. **Android and Windows remain DEFERRED / NOT TESTED.**
 - Main remains unchanged; PR #147 stays OPEN / Draft.
 

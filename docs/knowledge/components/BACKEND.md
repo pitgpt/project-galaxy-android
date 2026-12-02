@@ -5,7 +5,7 @@
 - Backend CI exercises the same production FastAPI composition root with real local inference services: Ollama, pinned llama.cpp, and now LM Studio's official headless llmster runtime.
 - The LM Studio test binds only to `127.0.0.1:1234`, uses a small CPU GGUF model, and checks `GET /v1/models` plus two `POST /v1/chat/completions` requests through the owner-authenticated Core API.
 - It also checks provider/model selection, application recreation against the same SQLite store with AES-GCM-protected content, and cross-owner conversation isolation. Diagnostics are restricted to request metadata; prompts, headers and secrets are not logged.
-- The exact-head Backend CI triggered by the current PR #147 commit is the acceptance gate. Android/Windows workflows are not used as gates and remain **DEFERRED / NOT TESTED**.
+- The feature branch is explicitly included in the Backend CI push trigger; workflow-file changes also trigger the backend-only PR check. The exact-head run remains the acceptance gate. Android/Windows workflows are not used as gates and remain **DEFERRED / NOT TESTED**.
 
 ## Назначение
 

@@ -441,3 +441,6 @@ When adding a new subsystem:
 - PR #145, branch `feature/lila-core-identity-snapshot`, HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`, OPEN / Draft, 68 ahead / 0 behind #132. Exact-head Backend CI #46824898258 PASS (387 passed, 2 skipped, 1 existing warning); Android CI #46824898213 IN PROGRESS. The current code slice adds installed-APK backup exclusion instrumentation and a merged-manifest verifier with regression tests.
 - PR #146, branch `docs/galaxy-knowledge-base`, HEAD `0a8873c2cf7a3b11b4222e1cbd7fff0444be07e5`, OPEN / Draft, 76 ahead / 0 behind main. Exact-head Android CI #46808412163 PASS, 3/3 jobs.
 - Audit source: Galaxy Dev Audit #23 (2026-12-02 08:35:24–08:41:06 MSK), 129 OPEN/Draft PRs, 133/133 exact-head workflow PASS at its cutoff; it predates #145 HEAD `dc459422`.
+
+
+- The Lila Core Backend CI push trigger explicitly includes `feature/lila-memory-consolidation-review-api`; its pull-request path filter also watches `.github/workflows/lila-core-backend-ci.yml`. This does not alter client workflow triggers.
