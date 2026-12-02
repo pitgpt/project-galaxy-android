@@ -47,6 +47,16 @@ Core не обязан быть одной конкретной языковой
 - Memory updates invalidate cached vectors. A backfill completed after a concurrent correction is rejected by comparing an owner-bound HMAC of the current source content. Superseding a memory removes its cached vector; deleting a memory cascades to its vector rows.
 - Schema 8→9 is additive and preserves existing memories/history. This slice does not perform an unbounded historical backfill: semantic candidate discovery still begins with the 31 most recently updated owner-scoped memories. Broader indexed-history retrieval and consolidation remain future work.
 
+### Безопасная консолидация долговременной памяти
+
+Консолидация работает как review-only планировщик, а не как автоматическое переписывание памяти:
+
+- Источник кандидатов — только уже проиндексированные записи текущего authenticated owner и точного embedding profile; один проход ограничен 128 записями.
+- Точные дубликаты определяются после NFKC, casefold и нормализации пробелов. Семантическое перекрытие предлагается только при cosine similarity не ниже 0.985 по умолчанию.
+- Сравниваются записи одного типа с пересекающимися интервалами валидности; superseded/future-valid записи и уже связанные пары исключаются.
+- План содержит только идентификаторы, тип, score, причину и флаг усечения — без plaintext памяти, векторов и provider metadata.
+- Planner не вызывает embedding provider, не создаёт связи, не исправляет, не объединяет и не удаляет записи. Каждое предложение требует явной проверки; дальнейшее изменение допускается только отдельным owner-authenticated действием через существующий MemoryWriter.correct_memory.
+
 ## 3. Функциональные контуры Lila Core
 
 ### Поиск и ранжирование памяти
@@ -103,6 +113,16 @@ Router выбирает **модель-исполнитель**, но не по�
 - специализированные возможности и масштабирование.
 
 Локальные и облачные модели — взаимодополняемые исполнители. Ни одна из них не должна становиться единственным носителем идентичности или памяти Лилы.
+
+### Серверная проверка реальных model providers
+
+Dedicated Lila Core Backend CI проверяет production composition root независимо от Android/Windows клиентов:
+
+- Реальный native Ollama endpoint проходит authenticated provider registration, model probe, per-conversation selection и model-powered turn.
+- Реальный llama.cpp server проходит тот же Core API через OpenAI-compatible adapter (/v1/models, /v1/chat/completions).
+- Оба сценария используют подписанный JWT/JWKS, owner-scoped encrypted SQLite, проверку истории после перезапуска приложения и изоляцию другого владельца.
+- Проверка фиксирует только HTTP method, port, path и status code; prompts, response bodies, authorization headers и secrets не журналируются.
+- Это подтверждает серверный контракт Ollama и OpenAI-compatible протокола. Реальный LM Studio на пользовательской Windows-среде остаётся отдельной, отложенной проверкой.
 
 ## 6. Клиентские приложения
 
