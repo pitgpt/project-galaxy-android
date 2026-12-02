@@ -232,7 +232,7 @@ Assistant-turn provider/model provenance is now cryptographically bound to its r
 
 ## P0 storage recovery — atomic no-replace publication
 
-The existing Core SQLite backup and restore paths publish their completed files with same-directory hard links. This closes the time-of-check/time-of-use window between an existence preflight and final publication: a competing destination causes an atomic `FileExistsError`, never an overwrite. Rollback is device/inode-scoped, temporary links are removed before directory fsync, and filesystems without hard-link support fail closed. The backend regression suite injects competing writers at the backup database, signed manifest and restore destination.
+The Core SQLite backup and restore paths publish files with same-directory hard links and create-if-absent semantics; competing destinations are never overwritten and unsupported hard-link filesystems fail closed. After a destination may have been published, no pathname-based rollback deletion is attempted. See the following “SQLite backup publication and recovery semantics” section for uncertain outcomes, orphan handling and operator recovery.
 
 
 ## SQLite backup publication and recovery semantics

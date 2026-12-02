@@ -600,3 +600,9 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Documented the signed manifest as the backup commit marker and the deliberate retention of non-restorable database-only orphans after a manifest collision.
 - Added backup/restore race-injection regression coverage. Parent exact-head Backend CI passed; the new code HEAD still requires its own Backend CI.
 - Android/Windows remain DEFERRED / NOT TESTED.
+
+
+## 2026-12-02 — clarify main versus Draft integration state
+
+- Corrected the root README so SQLCipher/Keystore, Gradle Wrapper and Redis-backed Lila Core turn limiting are described as present in the Draft integration chain but not merged into main.
+- Replaced the stale architecture claim that rollback is device/inode-scoped; published backup/restore destinations are now preserved after uncertain publication rather than removed through a pathname check/unlink sequence.
