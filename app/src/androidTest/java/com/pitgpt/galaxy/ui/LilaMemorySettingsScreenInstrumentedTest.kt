@@ -100,36 +100,41 @@ class LilaMemorySettingsScreenInstrumentedTest {
                 LilaMemorySettingsScreen(client = client, onBack = {})
             }
         }
+        try {
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText("МОЖНО ПРОДОЛЖИТЬ")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").performClick()
 
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithText("МОЖНО ПРОДОЛЖИТЬ")
-                .fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithText("ОБРАБОТАТЬ ПАКЕТ").performClick()
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText(
+                    "Пакет обработан: проверено 16, создано embeddings 14, пропущено 2."
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Обработано: 16 · Осталось: 4").assertIsDisplayed()
 
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithText(
-                "Пакет обработан: проверено 16, создано embeddings 14, пропущено 2."
-            ).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithText("Обработано: 16 · Осталось: 4").assertIsDisplayed()
+            composeRule.runOnIdle { visible.value = false }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle { visible.value = true }
 
-        composeRule.runOnIdle { visible.value = false }
-        composeRule.waitForIdle()
-        composeRule.runOnIdle { visible.value = true }
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText("Обработано: 16 · Осталось: 4")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
 
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithText("Обработано: 16 · Осталось: 4")
-                .fetchSemanticsNodes().isNotEmpty()
-        }
-
-        composeRule.runOnIdle {
-            assertEquals(1, requests.count { it.method == "POST" && it.path == BACKFILL_PATH })
-            assertEquals(2, requests.count { it.method == "GET" && it.path == BACKFILL_PATH })
-            assertTrue(
-                requests.filter { it.method == "POST" }
-                    .all { it.batchSize == 16 }
-            )
+            composeRule.runOnIdle {
+                assertEquals(1, requests.count { it.method == "POST" && it.path == BACKFILL_PATH })
+                assertEquals(2, requests.count { it.method == "GET" && it.path == BACKFILL_PATH })
+                assertTrue(
+                    requests.filter { it.method == "POST" }
+                        .all { it.batchSize == 16 }
+                )
+            }
+        } finally {
+            // Exercise the same safe unmount path used by the live Core E2E.
+            composeRule.runOnIdle { visible.value = false }
+            composeRule.waitForIdle()
         }
     }
 

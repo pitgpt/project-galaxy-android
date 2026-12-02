@@ -837,6 +837,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
 
         state.memoryRequests.clear()
         val screenVisible = mutableStateOf(true)
+        var screenContentInstalled = false
         try {
             composeRule.setContent {
                 if (screenVisible.value) {
@@ -846,6 +847,7 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                     )
                 }
             }
+            screenContentInstalled = true
 
             composeRule.waitUntil(30_000) {
                 composeRule.onAllNodesWithText("ЕЩЁ НЕ ЗАПУЩЕНО")
@@ -888,7 +890,11 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 expectedBatchPosts = 1
             )
         } finally {
-            composeRule.setContent { }
+            // Keep the single Compose content root; dispose the screen through state.
+            if (screenContentInstalled) {
+                composeRule.runOnIdle { screenVisible.value = false }
+                composeRule.waitForIdle()
+            }
         }
 
         val semanticResults = memoryStep(state, "search-backfilled-memory") {
