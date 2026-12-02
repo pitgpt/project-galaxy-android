@@ -1,5 +1,15 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — bounded retry for the verified SQLCipher Maven Central resolution miss
+
+- PR #145 superseded HEAD 3a32dd4e Android CI [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) failed instrumentation dependency resolution: Gradle reported that the exact pinned net.zetetic:sqlcipher-android:4.20.0 POM could not be found at Maven Central. The Live Android/Core E2E job remained in progress at the last poll.
+- The dependency coordinate/version is confirmed by Zetetic's official Community Edition and migration documentation. No version downgrade or alternate repository was introduced.
+- Commit [#2c3c8bb9](https://github.com/pitgpt/project-galaxy-android/commit/2c3c8bb920b47d7cf96a5a5037de35a868a3a736) adds a bounded retry only for the exact published SQLCipher 4.20.0 POM miss; commit [#e30a34ad](https://github.com/pitgpt/project-galaxy-android/commit/e30a34ad3bfb2e428b7b927af6f23f0ae312687f) adds shell regressions for transient recovery, persistent three-attempt failure and immediate failure for unrelated missing artifacts.
+- The previous compiler bytecode-size issue is separately addressed in [#3a32dd4e](https://github.com/pitgpt/project-galaxy-android/commit/3a32dd4e74bf6210dae167822c84dcf81e2f1bbe) by splitting the large suspend test and adding the missing Room MIGRATION_6_7 to the independent reopen builder.
+- Exact-head Backend CI [#46781750712](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750712) and Android CI [#46781750471](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781750471) are PENDING on e30a34ad; no current-head success is claimed.
+- PR #145 remains OPEN / Draft. No merge, main change, physical-device verification or user-Windows verification is claimed.
+
+
 ## 2026-12-02 — split live Android/Core E2E suspend scenarios after bytecode-size failure
 
 - PR #145 superseded HEAD 341f0142f68bed31bfd8ffe24e29774167ae305a exact-head Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) completed FAIL: Kotlin emitted MethodTooLargeException for the large suspend test method; instrumentation and live E2E did not execute.
