@@ -608,7 +608,7 @@ class SqliteLilaStore:
                 "conversation_models": 0,
                 "conversation_seals": 0,
             }
-            conversation_states: dict[tuple[str, str], tuple[int, bytes]] = {}
+            conversation_states: dict[tuple[str, str], tuple[int, int, bytes]] = {}
 
             for row in connection.execute(
                 "SELECT m.owner_key, m.conversation_key, m.sequence, m.role, "
@@ -638,10 +638,10 @@ class SqliteLilaStore:
                     )
                 chain_key = (owner_key, conversation_key)
                 previous_state = conversation_states.get(chain_key)
-                previous_count, previous_mac = (
-                    previous_state if previous_state is not None else (0, bytes(32))
+                previous_count, previous_sequence, previous_mac = (
+                    previous_state if previous_state is not None else (0, 0, bytes(32))
                 )
-                if sequence != previous_count + 1:
+                if sequence <= previous_sequence:
                     raise LilaStoreIntegrityError(
                         "Stored Lila conversation history is incomplete or out of order"
                     )
@@ -664,7 +664,9 @@ class SqliteLilaStore:
                     raise LilaStoreIntegrityError(
                         "Stored Lila conversation history failed completeness authentication"
                     )
-                conversation_states[chain_key] = (sequence, expected_integrity_mac)
+                conversation_states[chain_key] = (
+                    previous_count + 1, sequence, expected_integrity_mac
+                )
                 plaintext = self._decrypt(
                     row["nonce"],
                     row["ciphertext"],
@@ -717,12 +719,12 @@ class SqliteLilaStore:
                     raise LilaStoreIntegrityError(
                         "Stored Lila conversation seal has no matching history"
                     )
-                message_count, last_mac = state
+                message_count, last_sequence, last_mac = state
                 if (
                     type(seal["message_count"]) is not int
                     or type(seal["last_sequence"]) is not int
                     or seal["message_count"] != message_count
-                    or seal["last_sequence"] != message_count
+                    or seal["last_sequence"] != last_sequence
                     or not isinstance(seal["last_mac"], (bytes, bytearray, memoryview))
                     or len(seal["last_mac"]) != hashlib.sha256().digest_size
                     or not hmac.compare_digest(bytes(seal["last_mac"]), last_mac)
@@ -734,7 +736,7 @@ class SqliteLilaStore:
                     owner_key=seal_owner,
                     conversation_key=seal_conversation,
                     message_count=message_count,
-                    last_sequence=message_count,
+                    last_sequence=last_sequence,
                     last_mac=last_mac,
                 )
                 if (
@@ -1198,7 +1200,6 @@ class SqliteLilaStore:
                         last_mac BLOB NOT NULL CHECK(length(last_mac)=32),
                         seal_mac BLOB NOT NULL CHECK(length(seal_mac)=32),
                         PRIMARY KEY(owner_key, conversation_key),
-                        CHECK(message_count=last_sequence)
                     ) WITHOUT ROWID"""
                 )
 
@@ -1609,7 +1610,7 @@ class SqliteLilaStore:
         connection: sqlite3.Connection,
         owner_key: str,
         conversation_key: str,
-    ) -> tuple[int, bytes]:
+    ) -> tuple[int, int, bytes]:
         rows = connection.execute(
             "SELECT sequence, role, nonce, ciphertext, created_at_ms, integrity_mac "
             "FROM lila_messages WHERE owner_key=? AND conversation_key=? ORDER BY sequence",
@@ -1633,13 +1634,14 @@ class SqliteLilaStore:
 
         previous_mac = bytes(32)
         count = 0
+        last_sequence = 0
         for row in rows:
             sequence = row["sequence"]
             role = row["role"]
             created_at_ms = row["created_at_ms"]
             if (
                 type(sequence) is not int
-                or sequence != count + 1
+                or sequence <= last_sequence
                 or role not in {"user", "assistant"}
                 or type(created_at_ms) is not int
                 or created_at_ms < 0
@@ -1667,13 +1669,14 @@ class SqliteLilaStore:
                     "Stored Lila conversation history failed completeness authentication"
                 )
             previous_mac = expected_mac
-            count = sequence
+            count += 1
+            last_sequence = sequence
 
         if (
             type(seal["message_count"]) is not int
             or type(seal["last_sequence"]) is not int
             or seal["message_count"] != count
-            or seal["last_sequence"] != count
+            or seal["last_sequence"] != last_sequence
             or not isinstance(seal["last_mac"], (bytes, bytearray, memoryview))
             or len(seal["last_mac"]) != hashlib.sha256().digest_size
             or not hmac.compare_digest(bytes(seal["last_mac"]), previous_mac)
@@ -1685,7 +1688,7 @@ class SqliteLilaStore:
             owner_key=owner_key,
             conversation_key=conversation_key,
             message_count=count,
-            last_sequence=count,
+            last_sequence=last_sequence,
             last_mac=previous_mac,
         )
         if (
@@ -1694,13 +1697,13 @@ class SqliteLilaStore:
             or not hmac.compare_digest(bytes(seal["seal_mac"]), expected_seal_mac)
         ):
             raise LilaStoreIntegrityError("Stored Lila conversation seal failed authentication")
-        return count, previous_mac
+        return last_sequence, count, previous_mac
 
     def _backfill_conversation_integrity_sync(
         self, connection: sqlite3.Connection
     ) -> None:
         connection.execute("DELETE FROM lila_conversation_seals")
-        states: dict[tuple[str, str], tuple[int, bytes]] = {}
+        states: dict[tuple[str, str], tuple[int, int, bytes]] = {}
         rows = connection.execute(
             "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext, created_at_ms "
             "FROM lila_messages ORDER BY owner_key, conversation_key, sequence"
@@ -1723,8 +1726,10 @@ class SqliteLilaStore:
                     "Legacy Lila conversation history cannot be authenticated"
                 )
             key = (owner_key, conversation_key)
-            previous_count, previous_mac = states.get(key, (0, bytes(32)))
-            if sequence != previous_count + 1:
+            previous_count, previous_sequence, previous_mac = states.get(
+                key, (0, 0, bytes(32))
+            )
+            if sequence <= previous_sequence:
                 raise LilaStoreIntegrityError(
                     "Legacy Lila conversation history is incomplete or out of order"
                 )
@@ -1743,11 +1748,11 @@ class SqliteLilaStore:
                 "WHERE owner_key=? AND conversation_key=? AND sequence=?",
                 (integrity_mac, owner_key, conversation_key, sequence),
             )
-            states[key] = (sequence, integrity_mac)
+            states[key] = (previous_count + 1, sequence, integrity_mac)
 
-        for (owner_key, conversation_key), (count, last_mac) in states.items():
+        for (owner_key, conversation_key), (count, last_sequence, last_mac) in states.items():
             self._write_conversation_seal(
-                connection, owner_key, conversation_key, count, count, last_mac
+                connection, owner_key, conversation_key, count, last_sequence, last_mac
             )
 
     def _turn_metadata_mac(
@@ -2380,7 +2385,7 @@ class SqliteLilaStore:
                 ):
                     raise IdempotencyKeyConflict("Idempotent turn reservation is no longer available")
 
-                current, previous_mac = self._verify_conversation_chain_connection(
+                current, message_count, previous_mac = self._verify_conversation_chain_connection(
                     connection, owner_key, conversation_key
                 )
                 now = int(time.time() * 1000)
@@ -2438,7 +2443,7 @@ class SqliteLilaStore:
                     connection,
                     owner_key,
                     conversation_key,
-                    current + 2,
+                    message_count + 2,
                     current + 2,
                     previous_mac,
                 )
@@ -2640,7 +2645,7 @@ class SqliteLilaStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                current, previous_mac = self._verify_conversation_chain_connection(
+                current, message_count, previous_mac = self._verify_conversation_chain_connection(
                     connection, owner_key, conversation_key
                 )
                 now = int(time.time() * 1000)
@@ -2683,7 +2688,7 @@ class SqliteLilaStore:
                     connection,
                     owner_key,
                     conversation_key,
-                    current + 2,
+                    message_count + 2,
                     current + 2,
                     previous_mac,
                 )
