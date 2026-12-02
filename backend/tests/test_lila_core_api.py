@@ -1013,6 +1013,7 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
             "/v1/lila/memory/vector-backfill",
             json={"batch_size": 1},
         )
+        consolidation = client.get("/v1/lila/memory/consolidation/proposals")
 
     assert saved.status_code == 401
     assert searched.status_code == 401
@@ -1021,6 +1022,117 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
     assert corrected.status_code == 401
     assert backfill_status.status_code == 401
     assert backfill_run.status_code == 401
+    assert consolidation.status_code == 401
+
+
+def test_lila_memory_consolidation_proposals_are_owner_scoped_and_review_only(tmp_path):
+    from dataclasses import replace
+
+    database_path = tmp_path / "lila-consolidation-api.sqlite3"
+    store = SqliteLilaStore(database_path, STORE_KEY)
+    owner_a_memories = (
+        MemorySnippet(
+            memory_id="owner-a-duplicate-1",
+            content="Lila remembers the Galaxy architecture.",
+            memory_type="semantic",
+            status="confirmed",
+        ),
+        MemorySnippet(
+            memory_id="owner-a-duplicate-2",
+            content="  lila remembers the galaxy architecture. ",
+            memory_type="semantic",
+            status="confirmed",
+        ),
+    )
+    owner_b_memory = MemorySnippet(
+        memory_id="owner-b-single",
+        content="Lila remembers the Galaxy architecture.",
+        memory_type="semantic",
+        status="confirmed",
+    )
+    adapter = RecordingEmbeddingAdapter()
+    for memory in owner_a_memories:
+        asyncio.run(store.save_memory(principal_id="user-a", memory=memory))
+    asyncio.run(store.save_memory(principal_id="user-b", memory=owner_b_memory))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="user-a",
+        embeddings=tuple((memory, (1.0, 0.0)) for memory in owner_a_memories),
+        provider_id=adapter.provider_id,
+        model_id=adapter.model_id,
+    ))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="user-b",
+        embeddings=((owner_b_memory, (1.0, 0.0)),),
+        provider_id=adapter.provider_id,
+        model_id=adapter.model_id,
+    ))
+
+    api_budget = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=api_budget,
+        settings=settings,
+    ) as client:
+        owner_a = client.get(
+            "/v1/lila/memory/consolidation/proposals",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        owner_b = client.get(
+            "/v1/lila/memory/consolidation/proposals",
+            headers={"Authorization": "Bearer user-b-token"},
+        )
+
+    assert owner_a.status_code == owner_b.status_code == 200
+    assert owner_a.headers["Cache-Control"] == "no-store"
+    assert owner_a.json()["candidate_count"] == 2
+    assert owner_a.json()["truncated"] is False
+    assert len(owner_a.json()["proposals"]) == 1
+    proposal = owner_a.json()["proposals"][0]
+    assert proposal["first_memory_id"] == "owner-a-duplicate-1"
+    assert proposal["second_memory_id"] == "owner-a-duplicate-2"
+    assert proposal["reason"] == "exact_text_duplicate"
+    assert proposal["requires_review"] is True
+    assert proposal["mutation_applied"] is False
+    assert "content" not in proposal
+    assert owner_b.json()["candidate_count"] == 1
+    assert owner_b.json()["proposals"] == []
+    assert "Galaxy architecture" not in owner_a.text
+    assert "Galaxy architecture" not in owner_b.text
+    assert "owner-a-duplicate" not in owner_b.text
+    assert adapter.inputs == []
+    assert api_budget.calls == ["user-a", "user-b"]
+
+
+def test_lila_memory_consolidation_proposals_use_independent_maintenance_budget(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-consolidation-budget.sqlite3", STORE_KEY)
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter(
+        error=HTTPException(
+            status_code=429,
+            detail="maintenance budget exhausted",
+            headers={"Retry-After": "60"},
+        )
+    )
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=budget,
+        settings=settings,
+    ) as client:
+        response = client.get(
+            "/v1/lila/memory/consolidation/proposals",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "60"
+    assert budget.calls == ["user-a"]
+    assert adapter.inputs == []
 
 
 def test_lila_memory_backfill_status_is_owner_scoped_and_resumes_after_restart(tmp_path):
