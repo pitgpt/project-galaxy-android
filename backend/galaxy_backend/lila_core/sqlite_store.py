@@ -73,6 +73,10 @@ class LilaStoreIntegrityError(RuntimeError):
     """Stored Lila data failed authenticated decryption or validation."""
 
 
+class LilaStorePublicationUncertainError(RuntimeError):
+    """A destination may be visible, but directory durability is uncertain."""
+
+
 class SqliteLilaStore:
     """One-file encrypted store implementing history and memory reader/writers.
 
@@ -183,7 +187,6 @@ class SqliteLilaStore:
         token = secrets.token_hex(12)
         temporary_database = parent / f".{destination.name}.{token}.tmp"
         temporary_manifest = parent / f".{destination.name}.{token}.manifest.tmp"
-        published: list[tuple[Path, tuple[int, int]]] = []
         try:
             descriptor = os.open(
                 temporary_database,
@@ -273,28 +276,26 @@ class SqliteLilaStore:
 
             # Hard-link publication is atomic and never replaces an existing
             # target. The manifest remains the commit marker for restore.
-            database_identity = self._publish_file_no_replace(
-                temporary_database, destination
-            )
-            published.append((destination, database_identity))
-            manifest_identity = self._publish_file_no_replace(
-                temporary_manifest, manifest_path
-            )
-            published.append((manifest_path, manifest_identity))
-            temporary_database.unlink()
-            temporary_manifest.unlink()
-            self._fsync_directory(parent)
+            self._publish_file_no_replace(temporary_database, destination)
+            self._publish_file_no_replace(temporary_manifest, manifest_path)
+            try:
+                temporary_database.unlink()
+                temporary_manifest.unlink()
+                self._fsync_directory(parent)
+            except OSError as exc:
+                raise LilaStorePublicationUncertainError(
+                    "Lila backup may be published; inspect the database and manifest before retrying"
+                ) from exc
             return {
                 **fields,
                 "backup_path": str(destination),
                 "manifest_path": str(manifest_path),
             }
         except BaseException:
-            for path, identity in reversed(published):
-                try:
-                    self._unlink_if_same_file(path, identity)
-                except OSError:
-                    pass
+            # Published paths are never rolled back by pathname. A lstat/unlink
+            # sequence can delete a different file if the destination is swapped
+            # between the check and unlink. The manifest is the backup commit
+            # marker; an incomplete database-only artifact is not restorable.
             try:
                 self._fsync_directory(parent)
             except OSError:
@@ -364,7 +365,6 @@ class SqliteLilaStore:
         finally:
             os.close(descriptor)
 
-        published_identity: tuple[int, int] | None = None
         try:
             cls._validate_private_regular_file(temporary_restore)
             restored_digest, restored_size = cls._sha256_file(temporary_restore)
@@ -372,19 +372,14 @@ class SqliteLilaStore:
                 raise LilaStoreIntegrityError("Restored Lila database failed digest validation")
             cls._verify_backup_database(temporary_restore, expected_key_check)
             verifier._verify_encrypted_records_sync(temporary_restore)
-            published_identity = cls._publish_file_no_replace(
-                temporary_restore, destination_path
-            )
-            temporary_restore.unlink()
-            cls._fsync_directory(parent)
-        except BaseException:
-            if published_identity is not None:
-                try:
-                    cls._unlink_if_same_file(destination_path, published_identity)
-                    cls._fsync_directory(parent)
-                except OSError:
-                    pass
-            raise
+            cls._publish_file_no_replace(temporary_restore, destination_path)
+            try:
+                temporary_restore.unlink()
+                cls._fsync_directory(parent)
+            except OSError as exc:
+                raise LilaStorePublicationUncertainError(
+                    "Lila restore may be published; inspect the destination before retrying"
+                ) from exc
         finally:
             try:
                 temporary_restore.unlink()
@@ -935,23 +930,10 @@ class SqliteLilaStore:
             os.close(descriptor)
         return digest.hexdigest(), size
 
-    @staticmethod
-    def _unlink_if_same_file(path: Path, identity: tuple[int, int]) -> None:
-        """Remove a published path only while it still names our inode."""
-        try:
-            current = path.lstat()
-        except FileNotFoundError:
-            return
-        if (
-            stat.S_ISREG(current.st_mode)
-            and (current.st_dev, current.st_ino) == identity
-        ):
-            path.unlink()
-
     @classmethod
     def _publish_file_no_replace(
         cls, source: Path, destination: Path
-    ) -> tuple[int, int]:
+    ) -> None:
         """Atomically publish a private regular file without replacing a target.
 
         Source and destination are deliberately kept in the same directory so
@@ -959,6 +941,11 @@ class SqliteLilaStore:
         fails with FileExistsError if any writer creates the destination after
         an earlier preflight check. Unsupported hard-link filesystems fail
         closed rather than falling back to a clobbering rename.
+
+        Once a destination may have been published, this method never tries to
+        remove it by pathname. A separate lstat/unlink cleanup would introduce
+        a TOCTOU window and could delete a competing file. Verification failure
+        therefore leaves the path for explicit operator inspection.
         """
         source_stat = source.lstat()
         if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_nlink != 1:
@@ -969,26 +956,17 @@ class SqliteLilaStore:
         os.link(source, destination, follow_symlinks=False)
         try:
             published_stat = destination.lstat()
-        except OSError:
-            try:
-                cls._unlink_if_same_file(destination, identity)
-            except OSError:
-                pass
-            raise LilaStoreIntegrityError(
-                "Lila published file could not be verified"
-            ) from None
+        except OSError as exc:
+            raise LilaStorePublicationUncertainError(
+                "Lila publication may have created the destination; inspect it before retrying"
+            ) from exc
         if (
             not stat.S_ISREG(published_stat.st_mode)
             or (published_stat.st_dev, published_stat.st_ino) != identity
         ):
-            try:
-                cls._unlink_if_same_file(destination, identity)
-            except OSError:
-                pass
-            raise LilaStoreIntegrityError(
-                "Lila publication did not preserve the source file"
+            raise LilaStorePublicationUncertainError(
+                "Lila publication destination changed during verification; inspect it before retrying"
             )
-        return identity
 
     @staticmethod
     def _fsync_file(path: Path) -> None:

@@ -22,6 +22,7 @@ from galaxy_backend.lila_core.memory import (
 from galaxy_backend.lila_core.sqlite_store import (
     IDEMPOTENT_TURN_UNKNOWN_AFTER_MS,
     LilaStoreIntegrityError,
+    LilaStorePublicationUncertainError,
     SqliteLilaStore,
 )
 
@@ -1385,7 +1386,86 @@ def test_backup_restore_publication_rejects_target_created_after_preflight(
     if publication_target == "backup-database":
         assert not Path(f"{backup_path}.manifest.json").exists()
     if publication_target == "backup-manifest":
-        assert not backup_path.exists()
+        # The database may have been published before the competing manifest
+        # appeared. Without a valid signed manifest it is an orphan, not a
+        # restorable backup; never delete it through a racy pathname rollback.
+        assert backup_path.is_file()
+        with pytest.raises(LilaStoreIntegrityError):
+            run(SqliteLilaStore.restore_backup(
+                backup_path, restored_path, KEY
+            ))
+    assert not tuple(tmp_path.glob(f".{backup_path.name}.*.tmp"))
+    assert not tuple(tmp_path.glob(f".{restored_path.name}.*.restore.tmp"))
+
+
+@pytest.mark.parametrize("publication_kind", ("backup", "restore"))
+def test_backup_restore_failure_never_unlinks_a_replaced_published_path(
+    tmp_path, monkeypatch, publication_kind
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="cleanup-race",
+        user_message="backup cleanup question",
+        assistant_message="backup cleanup answer",
+    ))
+
+    if publication_kind == "restore":
+        run(store.create_backup(backup_path))
+        target = restored_path
+    else:
+        target = backup_path
+
+    sentinel = b"replacement created after publication"
+    original_lstat = Path.lstat
+    captured_stat = None
+    race_started = False
+    post_race_lstat_calls = 0
+
+    def lstat_with_replacement(path):
+        nonlocal captured_stat, post_race_lstat_calls
+        if Path(path) != target:
+            return original_lstat(path)
+        if race_started:
+            post_race_lstat_calls += 1
+            return captured_stat
+        current = original_lstat(path)
+        captured_stat = current
+        return current
+
+    monkeypatch.setattr(Path, "lstat", lstat_with_replacement)
+    original_fsync_directory = SqliteLilaStore._fsync_directory
+    fsync_calls = 0
+
+    def replace_target_then_fail(directory):
+        nonlocal race_started, fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 1:
+            race_started = True
+            target.unlink()
+            target.write_bytes(sentinel)
+            raise OSError("injected directory fsync failure")
+        return original_fsync_directory(directory)
+
+    monkeypatch.setattr(
+        SqliteLilaStore,
+        "_fsync_directory",
+        staticmethod(replace_target_then_fail),
+    )
+
+    with pytest.raises(LilaStorePublicationUncertainError):
+        if publication_kind == "restore":
+            run(SqliteLilaStore.restore_backup(
+                backup_path, restored_path, KEY
+            ))
+        else:
+            run(store.create_backup(backup_path))
+
+    assert target.read_bytes() == sentinel
+    assert post_race_lstat_calls == 0
     assert not tuple(tmp_path.glob(f".{backup_path.name}.*.tmp"))
     assert not tuple(tmp_path.glob(f".{restored_path.name}.*.restore.tmp"))
 
