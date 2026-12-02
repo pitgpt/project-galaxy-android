@@ -483,3 +483,13 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 - Operational boundary: this is a backend recovery primitive, not a public route or scheduled/off-site backup service. The separate image/media database and Redis state are outside this snapshot. A production restore drill and retention/replication policy remain open.
 - Read exact-head Backend CI from the current #147 branch tip; results from superseded commits must not be transferred. PR #147 remains OPEN / Draft and is not merged into main.
 
+
+
+## Atomic no-replace Core backup/restore publication — 2026-12-02
+
+- The previous #147 HEAD `3be98ab9f9b2d9780bdf3f8e5790889bfc93a6b8` completed exact-head Backend CI successfully: PR run [#46918992052](https://github.com/pitgpt/project-galaxy-android/actions/runs/46918992052) and push run [#46918975986](https://github.com/pitgpt/project-galaxy-android/actions/runs/46918975986). The regression suite reported 420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio service-level E2E each passed in their dedicated runtime step.
+- The current slice removes the TOCTOU overwrite window in Core SQLite backup/restore. Same-directory hard-link publication atomically fails if a competing writer creates the final database or manifest after preflight. There is no fallback to `os.replace`.
+- Rollback removes only a path whose device/inode still matches the temporary file created by this operation. Temporary links are removed before the containing directory is fsynced.
+- Three regressions inject a competing writer at backup database, backup manifest and restore destination publication. They require `FileExistsError`, preserve the competing file byte-for-byte and verify temporary files are cleaned.
+- The new commit's exact-head Backend CI is pending at commit time; results from the previous SHA are not transferred. PR #147 remains OPEN / Draft and is not merged.
+- Android and Windows remain **DEFERRED / NOT TESTED**. Off-site retention, media/Redis backup and a production restore drill remain separate operational gaps.
