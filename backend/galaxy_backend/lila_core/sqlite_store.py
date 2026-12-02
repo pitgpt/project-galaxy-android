@@ -1556,20 +1556,6 @@ class SqliteLilaStore:
         for row in reversed(rows):
             sequence = int(row["sequence"])
             role = str(row["role"])
-            self._verify_turn_metadata_row(
-                owner_key=owner_key,
-                conversation_key=conversation_key,
-                assistant_sequence=sequence,
-                message_role=role,
-                metadata_present=row["metadata_sequence"] is not None,
-                message_metadata_mac=row["message_metadata_mac"],
-                provider_id=row["provider_id"],
-                model_id=row["model_id"],
-                fallback_from_provider_id=row["fallback_from_provider_id"],
-                fallback_from_model_id=row["fallback_from_model_id"],
-                fallback_reason=row["fallback_reason"],
-                identity_revision=row["identity_revision"],
-            )
             plaintext = self._decrypt(
                 row["nonce"],
                 row["ciphertext"],
@@ -1656,6 +1642,20 @@ class SqliteLilaStore:
         for row in reversed(page_rows):
             sequence = int(row["sequence"])
             role = str(row["role"])
+            self._verify_turn_metadata_row(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                assistant_sequence=sequence,
+                message_role=role,
+                metadata_present=row["metadata_sequence"] is not None,
+                message_metadata_mac=row["message_metadata_mac"],
+                provider_id=row["provider_id"],
+                model_id=row["model_id"],
+                fallback_from_provider_id=row["fallback_from_provider_id"],
+                fallback_from_model_id=row["fallback_from_model_id"],
+                fallback_reason=row["fallback_reason"],
+                identity_revision=row["identity_revision"],
+            )
             plaintext = self._decrypt(
                 row["nonce"],
                 row["ciphertext"],

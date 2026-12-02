@@ -195,7 +195,7 @@ def test_schema_v4_migration_preserves_history_and_adds_provider_catalog(tmp_pat
     ]
     assert memories[0].content == "memory survives"
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     assert database.execute(
         "SELECT COUNT(*) FROM lila_providers"
     ).fetchone()[0] == 1
@@ -719,7 +719,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
     assert providers[0]["provider_id"] == "cloud-main"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_conversation_models'"
     ).fetchone()[0] == 1
@@ -2240,11 +2240,11 @@ def test_schema_v6_migration_adds_fallback_history_columns_without_data_loss(tmp
     )
     database.execute(
         "INSERT INTO lila_messages VALUES(?, ?, ?, ?, ?, ?, ?)",
-        ("owner-key", "conversation-key", 2, "assistant", bytes(12), b"ciphertext", 1000),
+        ("a" * 64, "b" * 64, 2, "assistant", bytes(12), b"ciphertext", 1000),
     )
     database.execute(
         "INSERT INTO lila_turn_metadata VALUES(?, ?, ?, ?, ?)",
-        ("owner-key", "conversation-key", 2, "primary-provider", "primary-model"),
+        ("a" * 64, "b" * 64, 2, "primary-provider", "primary-model"),
     )
     database.execute("PRAGMA user_version=6")
     database.commit()
@@ -2254,7 +2254,7 @@ def test_schema_v6_migration_adds_fallback_history_columns_without_data_loss(tmp
     run(migrated.initialize())
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 11
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert {
         "fallback_from_provider_id",

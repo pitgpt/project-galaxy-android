@@ -854,6 +854,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
 
     database = sqlite3.connect(path)
     database.execute("ALTER TABLE lila_turn_metadata DROP COLUMN identity_revision")
+    database.execute("ALTER TABLE lila_messages DROP COLUMN turn_metadata_mac")
     database.execute("PRAGMA user_version=7")
     database.commit()
     database.close()
