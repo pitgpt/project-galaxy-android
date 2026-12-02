@@ -1,3 +1,15 @@
+## Current Lila Core snapshot — 2026-12-03
+
+- Active implementation: Draft PR #147, branch `feature/lila-memory-consolidation-review-api`.
+- Transcript-integrity implementation commit: [`dc07dd4476b7`](https://github.com/pitgpt/project-galaxy-android/commit/dc07dd4476b7a91aec9ff1c5fa10682c395b90e2).
+- SQLite schema is now v12. Each stored conversation has an HMAC-linked message chain in `lila_messages.integrity_mac` and an authenticated head in `lila_conversation_seals`.
+- The chain binds owner key, conversation key, sequence, role, creation timestamp, nonce digest, ciphertext digest, and the preceding message MAC. The head binds message count, last sequence, and final MAC.
+- History reads, normal turn append, idempotent turn completion, backup verification, and restore verification check the transcript chain. Schema v11 migration backfills the chain without renumbering legacy messages; legacy sequence values must remain strictly increasing.
+- Regression suite on the current code HEAD passed; authenticated production-composition Ollama E2E passed. Exact-head Backend CI #46975672977 is still running its pinned llama.cpp build and then LM Studio E2E. Do not treat this as full CI PASS until the run completes.
+- Scope limitation: this per-conversation seal detects row deletion/truncation/reordering while the seal remains, but cannot detect deletion of an entire conversation together with its seal or rollback of the whole database to an earlier valid snapshot. It also does not yet provide deletion inventory for memory records. Those require an external monotonic checkpoint or a separately authenticated store-wide inventory.
+- Reads and appends currently verify the complete conversation chain (linear in conversation length); checkpointed segments are a future optimization.
+- Android and Windows remain **DEFERRED / NOT TESTED** until explicit user authorization after Core MVP acceptance.
+
 ## Current live snapshot — 2026-12-02 21:02 MSK
 
 **Latest completed Galaxy Dev Audit:** #24, completed 20:29:31–20:32:56 MSK. At its cutoff it listed 130 OPEN / Draft PRs, 130/130 exact-head workflow-level PASS, 0 current FAIL and 0 PENDING. Detailed job/step inspection for PR #147 covered 21/21 successful steps; the other 129 PRs reused earlier exact-head evidence and were not all re-inspected at step level. Mergeability was independently confirmed only for #147; 129 other mergeability values were NOT VERIFIED. The audit retained 30 stale BASE SHA values and did not synchronize branches.
