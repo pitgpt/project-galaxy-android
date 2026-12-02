@@ -2,16 +2,14 @@
 
 ## Latest exact-head update — 2026-12-02
 
-PR #145 HEAD `341f0142f68bed31bfd8ffe24e29774167ae305a` extends the existing authenticated memory-settings client into the live Android/Core E2E:
+PR #145 current HEAD 3a32dd4e74bf6210dae167822c84dcf81e2f1bbe refactors the live API 33 Android/Core instrumentation scenario after a compiler bytecode-size failure on the previous HEAD.
 
-- The test creates two unique memories using the existing `HttpLilaMemoryClient` and authenticated Core transport.
-- It reads the durable status, explicitly starts one batch (maximum 16), verifies two embeddings were saved and the Core checkpoint reaches COMPLETE, then verifies a repeated completed request reports zero new work.
-- It searches for one backfilled record through the same authenticated client.
-- The test server configures the existing Core `ManagedEmbeddingAdapter` against native Ollama `/api/embed` with the dedicated `nomic-embed-text` model (768 dimensions). The shell checks route-only diagnostics to prove the embedding endpoint was actually called.
-- Diagnostics retain method, port and path only. No memory text, request body, provider key, token or vector is captured. Test-owned memory records are deleted after the test.
-- The first exact-head compile exposed `MethodTooLargeException`; the backfill scenario has been extracted into a separate suspend helper. Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS.
-- Previous HEAD `616e7f3d` passed Backend CI and Android unit tests, but instrumentation failed at compile time. No current-head PASS is claimed.
-- PR #145 remains OPEN / Draft. CI/emulator evidence is not physical-device verification; the user's Windows machine is not verified.
+- The former large suspend test is now a small runBlocking orchestrator that delegates to separate suspend methods for primary Ollama chat, llama.cpp switching, explicit fallback, authenticated memory backfill, ComfyUI image persistence and independent encrypted Room reopen.
+- The memory scenario still uses the real authenticated HttpLilaMemoryClient, Core checkpoint and native Ollama /api/embed configured with nomic-embed-text (768 dimensions). No fake provider is used in this live scenario; diagnostics are route-only and test-owned memories are cleaned up.
+- The independent Room reopen test now includes GalaxyDatabaseFactory.MIGRATION_6_7, matching schema v7 and identity-revision persistence.
+- Previous Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) on 341f0142 failed at compile time with MethodTooLargeException; both instrumentation and live E2E were prevented from executing.
+- Current exact-head Android CI [#46781319166](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319166) and Backend CI [#46781319081](https://github.com/pitgpt/project-galaxy-android/actions/runs/46781319081) are PENDING on 3a32dd4e. No current-head PASS is claimed until all required jobs finish.
+- PR #145 remains OPEN / Draft. This is emulator/CI work, not physical-device verification; the user's Windows machine is not verified.
 
 ## Назначение
 
