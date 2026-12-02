@@ -625,3 +625,12 @@ The previous `lexists()` preflight followed by `os.replace()` allowed a concurre
 - Three regressions simulate a competing writer after the preflight check for the backup database, manifest and restore destination. They verify the competing bytes survive and no temporary files remain.
 - The filesystem must support hard links within the private destination directory. The operation fails closed if publication is unsupported.
 - Previous exact-head Backend CI on `3be98ab9…` passed (420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio E2E). New exact-head CI for this change is pending; no previous result is carried forward.
+
+
+## Transcript completeness and authenticated conversation seals
+
+SQLite schema v12 adds an HMAC chain for each owner-scoped conversation. Each message MAC binds owner/conversation indexes, sequence, role, creation timestamp, nonce and ciphertext digests, and the prior MAC. `lila_conversation_seals` stores an authenticated count/last-sequence/final-MAC head. Normal and idempotent turn writes extend the chain in the same transaction as the messages; history reads verify the complete chain in a consistent read snapshot. Backup/restore integrity sweeps verify every chain and seal.
+
+The v11→v12 migration backfills existing rows without renumbering legacy sequence values, requiring only strict monotonicity so valid legacy conversations whose first retained sequence is greater than one remain readable. A detected gap, missing seal, invalid MAC, or head mismatch fails closed.
+
+This does not detect deletion of an entire conversation together with its seal, rollback of the entire database to an earlier valid snapshot, or deletion of memory rows. Those need an external monotonic checkpoint/store-wide inventory. Full transcript verification is currently O(conversation length) on reads and appends.
