@@ -1626,7 +1626,7 @@ class SqliteLilaStore:
                 raise LilaStoreIntegrityError(
                     "Stored Lila conversation seal has no matching history"
                 )
-            return 0, bytes(32)
+            return 0, 0, bytes(32)
         if seal is None:
             raise LilaStoreIntegrityError(
                 "Stored Lila conversation history has no authenticated seal"
