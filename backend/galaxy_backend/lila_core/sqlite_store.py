@@ -1199,7 +1199,7 @@ class SqliteLilaStore:
                         last_sequence INTEGER NOT NULL CHECK(last_sequence > 0),
                         last_mac BLOB NOT NULL CHECK(length(last_mac)=32),
                         seal_mac BLOB NOT NULL CHECK(length(seal_mac)=32),
-                        PRIMARY KEY(owner_key, conversation_key),
+                        PRIMARY KEY(owner_key, conversation_key)
                     ) WITHOUT ROWID"""
                 )
 
