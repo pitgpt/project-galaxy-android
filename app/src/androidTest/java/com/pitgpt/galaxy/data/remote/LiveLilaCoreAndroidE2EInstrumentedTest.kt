@@ -903,7 +903,8 @@ class LiveLilaCoreAndroidE2EInstrumentedTest {
                 GalaxyDatabaseFactory.MIGRATION_2_3,
                 GalaxyDatabaseFactory.MIGRATION_3_4,
                 GalaxyDatabaseFactory.MIGRATION_4_5,
-                GalaxyDatabaseFactory.MIGRATION_5_6
+                GalaxyDatabaseFactory.MIGRATION_5_6,
+                GalaxyDatabaseFactory.MIGRATION_6_7
             )
             .build()
     }
