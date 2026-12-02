@@ -1,13 +1,14 @@
 # Component: Lila Core
 
-## Live LM Studio provider verification — 2026-12-02
+## LM Studio headless provider E2E harness — 2026-12-02 (not yet verified)
 
-- The existing provider-neutral Core path now has a dedicated LM Studio service-level E2E alongside the real Ollama and llama.cpp scenarios.
-- CI uses the official llmster headless daemon on Linux, a bounded 0.5B Q4_K_M model, CPU inference, and loopback-only binding. It tests the production composition root rather than a mock adapter.
-- The scenario authenticates through a local JWKS, registers/probes the provider, discovers and selects the model, sends two real turns, recreates the application against the same SQLite store with AES-GCM-protected message payloads, and proves another owner cannot read the conversation.
-- The workflow downloads the versioned official archive and verifies its SHA-512 sidecar before executing the bootstrap binary. No provider request body or credential is captured in diagnostics.
-- The exact-head Backend CI for the current PR #147 head is the acceptance gate; its terminal result is recorded in PR checks. Previous #147 HEAD `88cd43c` passed Backend CI [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639).
-- This verifies a Linux llmster runtime, not the user's Windows LM Studio desktop. Android/Windows client tests remain **DEFERRED / NOT TESTED**.
+- The existing provider-neutral Core scenario is parameterized for llama.cpp and LM Studio and exercises the production composition root, RS256 JWT/JWKS authentication, provider registration/probe, model discovery/selection, two chat turns, encrypted SQLite history after application recreation and cross-owner isolation.
+- Exact-head Backend CI [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) on HEAD `400afa120f515d10eeef9089359610c4a8eef3de` **FAILED** during LM Studio provisioning, before the LM Studio E2E ran. The llmster archive download, official SHA-512 validation, bootstrap and daemon startup succeeded.
+- The failing command used the unqualified search term `qwen2.5-0.5b-instruct@q4_k_m`; llmster returned `No staff picks found with the specified search criteria.` The model exists in the LM Studio Community Hub as `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF`, with a Q4_K_M file.
+- The workflow correction in this commit uses the explicit Hub model identifier `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m` and loads that repository under the stable API identifier `qwen2.5-0.5b-lmstudio`.
+- On the failed run, the complete backend regression suite and authenticated live Ollama and llama.cpp E2E steps passed. The LM Studio E2E step was skipped because provisioning failed; no live LM Studio success is claimed.
+- The new exact-head Backend CI must confirm model acquisition, loopback `/v1/models`, authenticated chat, restart persistence and owner isolation. Previous #147 HEAD `88cd43c` passed [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639), but that run predates this LM Studio harness.
+- This is a Linux llmster service check, not validation of the user's Windows LM Studio desktop. Android/Windows client tests remain **DEFERRED / NOT TESTED**.
 
 ## Review-only Memory Engine consolidation planner — 2026-12-02
 

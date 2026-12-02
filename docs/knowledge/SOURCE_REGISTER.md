@@ -1,14 +1,16 @@
 # Source Register
 
-## LM Studio headless provider verification — 2026-12-02
+## LM Studio headless provider E2E — first-run failure and correction — 2026-12-02
 
 - Core integration test: `backend/tests/test_lila_live_llama_cpp_e2e.py` (parameterized for llama.cpp and LM Studio).
-- Backend CI: `.github/workflows/lila-core-backend-ci.yml`.
-- Official LM Studio headless runtime guide: https://lmstudio.ai/docs/developer/core/headless
-- Official `lms get` model download reference: https://lmstudio.ai/docs/cli/local-models/get
-- Official `lms load` model loading reference: https://lmstudio.ai/docs/cli/local-models/load
-- Official `lms server start` reference: https://lmstudio.ai/docs/cli/serve/server-start
-- Official OpenAI-compatible API changelog: https://lmstudio.ai/docs/developer/api-changelog
+- Backend CI: `.github/workflows/lila-core-backend-ci.yml`; exact-head failed run [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434).
+- Official llmster headless runtime guide: https://lmstudio.ai/docs/developer/core/headless
+- Official `lms get` syntax: https://lmstudio.ai/docs/cli/local-models/get — a model may be supplied by its Hub repository name and quantization suffix.
+- Official `lms load` syntax: https://lmstudio.ai/docs/cli/local-models/load
+- Model source: https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF; the repository contains `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`.
+- First attempt failed before LM Studio E2E because the unqualified search `qwen2.5-0.5b-instruct@q4_k_m` returned `No staff picks found`. llmster installation and checksum verification passed; backend regression, Ollama and llama.cpp E2E passed.
+- Corrective workflow command uses `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m` and loads the same repository under a stable server model identifier. The corrected live provider scenario remains NOT VERIFIED until the new exact-head Backend CI passes.
+- Android/Windows client tests remain DEFERRED / NOT TESTED.
 
 ## Current canonical branch and CI snapshot — 2026-12-02 11:35 MSK
 

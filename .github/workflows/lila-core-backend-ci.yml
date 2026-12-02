@@ -238,8 +238,8 @@ jobs:
           echo "$HOME/.lmstudio/bin" >> "$GITHUB_PATH"
 
           "$lms_bin" daemon up
-          timeout 900 "$lms_bin" get qwen2.5-0.5b-instruct@q4_k_m
-          timeout 600 "$lms_bin" load qwen2.5-0.5b-instruct \
+          timeout 900 "$lms_bin" get lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m
+          timeout 600 "$lms_bin" load lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF \
             --gpu off --context-length 2048 --identifier qwen2.5-0.5b-lmstudio
           "$lms_bin" server start --bind 127.0.0.1 --port 1234 \
             > "$RUNNER_TEMP/lila-lmstudio-server.log" 2>&1 &

@@ -1,12 +1,13 @@
 # Knowledge Base Changelog
 
-## 2026-12-02 — add real LM Studio headless provider E2E to Lila Core
+## 2026-12-02 — correct LM Studio headless model acquisition
 
-- Reused the existing provider-neutral production composition root and parameterized the live local OpenAI-compatible provider scenario for llama.cpp and LM Studio.
-- Added a Linux CI service using the official llmster binary archive, a required official SHA-512 sidecar, a bounded Qwen 2.5 0.5B Q4_K_M model, CPU inference and loopback-only HTTP binding.
-- The scenario covers authenticated provider registration/probe, model discovery/selection, two live chat turns, durable AES-GCM-protected history after application recreation and cross-owner isolation.
-- Diagnostics capture only method/port/path/status; no prompt, body, authorization header or secret is recorded.
-- The exact-head Backend CI for the resulting commit must be checked at terminal status. Android and Windows remain DEFERRED / NOT TESTED.
+- The first exact-head LM Studio attempt [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) installed llmster 0.1.2-1, verified the official SHA-512 sidecar and started the daemon successfully.
+- Provisioning then failed at `lms get qwen2.5-0.5b-instruct@q4_k_m` with `No staff picks found with the specified search criteria.` The command used an unqualified search term rather than the Hub repository identifier.
+- The failed run still passed the complete backend regression suite and authenticated live Ollama and llama.cpp E2E. The LM Studio E2E was skipped; no live LM Studio pass is claimed.
+- The workflow now requests the explicit model `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m` and loads `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF` under the stable API identifier `qwen2.5-0.5b-lmstudio`.
+- The exact model repository and Q4_K_M file are present in the [LM Studio Community Hub](https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF); the command form follows the official [`lms get` reference](https://lmstudio.ai/docs/cli/local-models/get).
+- A new exact-head Backend CI run is required to verify acquisition, model discovery and the authenticated LM Studio chat/restart/owner-isolation scenario. Android and Windows remain DEFERRED / NOT TESTED.
 
 ## 2026-12-02 — add review-only Memory Engine consolidation planner
 

@@ -1,12 +1,11 @@
-## Live LM Studio local-provider E2E — 2026-12-02
+## LM Studio headless provider E2E provisioning correction — 2026-12-02
 
 - Implemented in the existing Draft PR #147 branch `feature/lila-memory-consolidation-review-api`; no second Core or provider adapter is introduced.
-- The live provider scenario is now parameterized for llama.cpp and LM Studio. Both run through `create_app` (the production composition root), RS256 JWT/JWKS authentication, provider registration and probe, model discovery/selection, two real chat turns, AES-GCM-protected history in the same SQLite store after application recreation, and cross-owner history isolation.
-- Backend CI installs the official headless LM Studio runtime (llmster), checks the expected archive version and verifies the official SHA-512 sidecar, downloads `qwen2.5-0.5b-instruct@q4_k_m`, loads it on CPU, and binds the API only to `127.0.0.1:1234`.
-- The E2E records only HTTP method, loopback port, path and status; it does not capture prompts, response bodies, authorization headers or secrets.
-- The feature branch has an explicit push trigger for Lila Core Backend CI, and changes to this backend workflow itself also trigger it; the new exact-head run must be inspected at terminal status. The previous PR #147 HEAD `88cd43c` had Backend CI [#46863884639](https://github.com/pitgpt/project-galaxy-android/actions/runs/46863884639) PASS.
-- This Linux headless service test is not a Windows desktop test and does not verify the user's local Windows installation. **Android and Windows remain DEFERRED / NOT TESTED.**
-- Main remains unchanged; PR #147 stays OPEN / Draft.
+- Exact-head Backend CI [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) failed on HEAD `400afa120f515d10eeef9089359610c4a8eef3de` at the LM Studio model-acquisition command. llmster installation, archive SHA-512 verification, daemon startup, backend regression suite, live Ollama and live llama.cpp E2E all passed; the LM Studio E2E was skipped.
+- Root cause: `lms get qwen2.5-0.5b-instruct@q4_k_m` is not a valid Hub repository identifier and returned `No staff picks found with the specified search criteria.`
+- This commit changes acquisition to the documented exact Hub model slug `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m` and loads the repository using the same qualified identifier. The API remains loopback-only at `127.0.0.1:1234`.
+- The new exact-head Backend CI must prove that the model is loaded and that the authenticated production-composition LM Studio scenario completes. No live LM Studio pass is claimed yet.
+- **Android and Windows remain DEFERRED / NOT TESTED** by explicit user decision.
 
 # Features Status
 
