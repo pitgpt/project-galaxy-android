@@ -413,6 +413,132 @@ def test_concurrent_turn_appends_keep_each_pair_atomic(tmp_path):
         assert user_id == assistant_id
 
 
+def test_history_rejects_middle_message_deletion_even_when_remaining_ciphertext_is_valid(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="first user message",
+        assistant_message="first assistant message",
+    ))
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="second user message",
+        assistant_message="second assistant message",
+    ))
+
+    owner_key = store._owner_key("owner")
+    conversation_key = store._resource_key("conversation", "chat", 128)
+    database = sqlite3.connect(path)
+    database.execute(
+        "DELETE FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=2",
+        (owner_key, conversation_key),
+    )
+    database.commit()
+    database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="history"):
+        run(store.load_recent_messages(
+            principal_id="owner", conversation_id="chat", limit=20
+        ))
+
+
+def test_backup_rejects_authenticated_conversation_tail_truncation(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="durable user message",
+        assistant_message="durable assistant message",
+    ))
+    owner_key = store._owner_key("owner")
+    conversation_key = store._resource_key("conversation", "chat", 128)
+    database = sqlite3.connect(path)
+    database.execute("PRAGMA foreign_keys=ON")
+    database.execute(
+        "DELETE FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=2",
+        (owner_key, conversation_key),
+    )
+    database.commit()
+    database.close()
+
+    backup = tmp_path / "backup.sqlite3"
+    with pytest.raises(LilaStoreIntegrityError, match="seal|history"):
+        run(store.create_backup(backup))
+    assert not backup.exists()
+    assert not Path(f"{backup}.manifest.json").exists()
+
+
+def test_history_rejects_missing_conversation_seal(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="user",
+        assistant_message="assistant",
+    ))
+    owner_key = store._owner_key("owner")
+    conversation_key = store._resource_key("conversation", "chat", 128)
+    database = sqlite3.connect(path)
+    database.execute(
+        "DELETE FROM lila_conversation_seals WHERE owner_key=? AND conversation_key=?",
+        (owner_key, conversation_key),
+    )
+    database.commit()
+    database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="seal"):
+        run(store.load_conversation_page(
+            principal_id="owner", conversation_id="chat", limit=20
+        ))
+
+
+def test_schema_v11_migration_backfills_authenticated_conversation_chains(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    run(original.append_turn(
+        principal_id="owner",
+        conversation_id="legacy-chat",
+        user_message="legacy user history",
+        assistant_message="legacy assistant history",
+        provider_id="local",
+        model_id="llama.cpp",
+        identity_revision="a" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    database.execute("ALTER TABLE lila_messages DROP COLUMN integrity_mac")
+    database.execute("DROP TABLE lila_conversation_seals")
+    database.execute("PRAGMA user_version=11")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    messages = run(migrated.load_conversation_page(
+        principal_id="owner", conversation_id="legacy-chat", limit=20
+    ))
+    assert [message.content for message in messages[0]] == [
+        "legacy user history",
+        "legacy assistant history",
+    ]
+
+    database = sqlite3.connect(path)
+    try:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert database.execute(
+            "SELECT COUNT(*) FROM lila_messages WHERE integrity_mac IS NOT NULL"
+        ).fetchone()[0] == 2
+        assert database.execute(
+            "SELECT COUNT(*) FROM lila_conversation_seals"
+        ).fetchone()[0] == 1
+    finally:
+        database.close()
+
+
 def test_database_uses_wal_and_private_file_mode(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
