@@ -466,3 +466,12 @@ Never advance a feature status just because a branch contains source code. Disti
 - Rollback is inode-scoped so it removes only files published by the current operation. Temporary hard links are removed before directory fsync.
 - Added three race-injection regressions covering backup database, backup manifest and restore destination. Exact-head Backend CI for the new commit is pending; prior successful SHA is not used as evidence for this change.
 - This remains an operator recovery primitive for Core SQLite only; media, Redis, off-site retention and production restore drill are not covered. Android/Windows remain DEFERRED / NOT TESTED.
+
+
+## Authenticated transcript completeness (SQLite schema v12)
+
+**Implemented in Draft PR #147.** Conversation messages now form an HMAC-linked chain bound to owner, conversation, sequence, role, timestamp, nonce digest, ciphertext digest, and previous MAC. A separate authenticated conversation head binds message count, last sequence, and final MAC. History reads, normal/idempotent appends, backup verification, and restore verification fail closed on missing, reordered, truncated, or modified transcript rows. Schema v11 migrates by backfilling the chain without renumbering strictly increasing legacy sequence values.
+
+Regression suite and authenticated Ollama E2E passed on the code slice; exact-head Backend CI is tracked separately in Actions. Android/Windows remain DEFERRED / NOT TESTED.
+
+**Known limits:** whole-conversation deletion together with its seal, whole-database rollback, and memory-record deletion inventory are not detected by this per-conversation mechanism. Full-chain verification is linear in conversation length.
