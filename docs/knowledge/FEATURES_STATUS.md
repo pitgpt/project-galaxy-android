@@ -1,3 +1,17 @@
+## Authenticated turn-provenance integrity — 2026-12-02
+
+- Implemented in the existing Draft PR #147 code HEAD 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2; not merged.
+- SQLite schema v11 adds a 32-byte turn_metadata_mac to each assistant message that has provider/model metadata. A domain-separated HMAC binds owner, conversation, assistant sequence, provider/model IDs, fallback source/reason and identity revision.
+- The MAC is written atomically with the metadata row, verified before paginated history returns provenance, and included in the encrypted-record sweep used by backup and restore. A missing metadata row with a remaining message MAC, or metadata without its message MAC, fails closed.
+- The v10→v11 migration backfills existing metadata rows once. It does not claim retrospective proof for pre-migration metadata; legacy values are authenticated as they exist at migration time.
+- Four new regressions cover metadata tampering on history read, metadata-row deletion, v10 migration backfill and restore rejection after a test re-signs the outer backup manifest.
+- The first implementation HEAD 01f38221… failed 22 regressions because verification was attached to the recent-context query rather than the provenance-returning history query, and two legacy migration fixtures still represented pre-v11 schemas incorrectly. The correction moved verification to the history page, repaired the v6/v7 fixtures and updated schema-version assertions.
+- Exact-head Backend CI [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) and [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117) both PASS on 063ebb08…: 420 passed, 4 skipped, 1 warning. Live authenticated production-composition E2E passed for Ollama, llama.cpp and LM Studio.
+- Live cloud OpenAI-compatible acceptance, off-site backup/retention, media/Redis backup and a production restore drill remain open. SQLite backup tests do not imply those operational capabilities.
+- **Android and Windows remain DEFERRED / NOT TESTED.** Core MVP is not declared ready.
+
+---
+
 ## LM Studio headless provider E2E — resolve the imported local model key — 2026-12-02
 
 - Implemented in the existing Draft PR #147 branch `feature/lila-memory-consolidation-review-api`; no second Core or provider adapter is introduced.

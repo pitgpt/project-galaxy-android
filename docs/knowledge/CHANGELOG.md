@@ -1,5 +1,16 @@
 # Knowledge Base Changelog
 
+## 2026-12-02 — authenticate persisted turn-provenance metadata
+
+- SQLite schema v11 adds lila_messages.turn_metadata_mac, a domain-separated HMAC binding the assistant message to its owner, conversation, sequence, provider/model selection, explicit fallback provenance and identity revision.
+- The MAC is written atomically with the provenance row, checked before paginated history returns metadata and included in the encrypted-record sweep used by backup/restore. Deleting the provenance row while leaving its message MAC is detected.
+- Schema v10→v11 migration adds the column and backfills existing metadata once. Legacy v10 rows had no authenticator; the migration authenticates their current values and cannot prove whether they were altered before the upgrade.
+- Four regressions cover history tampering, metadata-row deletion, v10 migration and restore rejection after a test recomputes the outer manifest.
+- Initial attempt [#46915957889](https://github.com/pitgpt/project-galaxy-android/actions/runs/46915957889) failed 22 regressions (398 passed, 4 skipped) due to a verifier attached to the recent-context query instead of the provenance-returning history query and incomplete pre-v11 migration fixtures. Commit [063ebb08](https://github.com/pitgpt/project-galaxy-android/commit/063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2) corrected the query placement and fixtures.
+- Exact-head Backend CI [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) and [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117) both PASS: 420 passed, 4 skipped, 1 warning. Authenticated live E2E passed against Ollama, llama.cpp and LM Studio.
+- This remains SQLite-level provenance integrity. It is not a tamper-evident append-only event chain and does not cover image/media storage, Redis state or off-site backup retention. Android/Windows remain DEFERRED / NOT TESTED.
+
+
 ## 2026-12-02 — authenticated Core SQLite backup and restore
 
 - Added operator-initiated, WAL-aware encrypted Core database snapshots using SQLite's online backup API. The snapshot is normalized to a self-contained DELETE-journal database and accompanied by a bounded HMAC-authenticated manifest with a SHA-256 digest and schema metadata.

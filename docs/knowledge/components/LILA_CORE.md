@@ -1,5 +1,15 @@
 # Component: Lila Core
 
+## Authenticated turn-provenance integrity — SQLite schema v11 — 2026-12-02
+
+- lila_messages.turn_metadata_mac stores a 32-byte HMAC for an assistant message with a corresponding lila_turn_metadata row. The HMAC uses the existing derived index key with a distinct lila-turn-metadata-v1 domain prefix.
+- The authenticated payload binds the HMAC-derived owner and conversation keys, assistant sequence, provider ID, model ID, fallback source/provider/model/reason and identity revision. No storage key or plaintext message is copied into the MAC field.
+- _insert_turn_metadata updates the assistant message MAC and inserts provenance in the same SQLite transaction. load_conversation_page verifies the MAC before returning provider/model/fallback/identity metadata. The backup/restore encrypted-record sweep verifies the same binding across all messages.
+- A missing metadata row while the message MAC remains, or a metadata row without a matching MAC, is an integrity failure. Tampered provider/model/fallback/identity values are rejected even when the outer backup manifest is recomputed in a test.
+- Schema v10→v11 migration adds the column and backfills existing metadata once. Because v10 had no authenticator for these fields, this migration authenticates the values present at upgrade time; it cannot establish their pre-upgrade history. The MAC does not detect deletion of an entire message plus its metadata; a separate append-only audit/checkpoint design would be needed for that threat.
+- Regression coverage: history tamper rejection, metadata deletion rejection, v10 migration and re-signed-manifest restore rejection. Exact-head Backend CI [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) and [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117) passed on code HEAD 063ebb08… (420 passed, 4 skipped, 1 warning).
+- The same exact-head backend job passed authenticated production-composition chat/history/owner-isolation E2E with real Ollama, llama.cpp and LM Studio. This is Linux service-level evidence, not user Windows LM Studio validation.
+
 ## LM Studio headless provider E2E — local model-key resolution — 2026-12-02
 
 - The existing provider-neutral Core scenario remains parameterized for llama.cpp and LM Studio. It exercises the production composition root, RS256 JWT/JWKS authentication, provider registration/probe, model discovery/selection, two real chat turns, encrypted SQLite history after application recreation and cross-owner isolation.

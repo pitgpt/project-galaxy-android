@@ -216,3 +216,15 @@ The existing encrypted SqliteLilaStore exposes explicit operator-side create_bac
 
 This is a backend recovery primitive, not a public HTTP route or scheduled backup service. It covers the Core SQLite database only; image/media storage and Redis operational state require separate backup policies. Off-site retention and a production restore drill remain unverified.
 
+
+## Durable turn-provenance integrity — SQLite schema v11
+
+Assistant-turn provider/model provenance is now cryptographically bound to its retained assistant message:
+
+- lila_messages.turn_metadata_mac stores a 32-byte HMAC derived from the existing storage index key, with the separate lila-turn-metadata-v1 domain prefix.
+- The canonical HMAC payload includes the owner HMAC key, conversation HMAC key, assistant sequence, provider ID, model ID, fallback source provider/model/reason and identity revision.
+- The write path stores the message MAC and lila_turn_metadata row in the same SQLite transaction. The paginated history path verifies the MAC before exposing provenance. Backup/restore's full record-integrity sweep checks the same binding.
+- The v10→v11 migration adds the message column and backfills existing provenance once. Older rows had no authenticator, so the migration authenticates the values present at upgrade time; it cannot establish pre-migration authenticity.
+- A metadata row without a matching message MAC, or a message MAC without its metadata row, fails closed. This binds retained provenance but is not a full append-only audit chain and cannot independently detect deletion of the entire message plus metadata.
+- Backend exact-head CI on code HEAD 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2 passed [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) and [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117): 420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio E2E passed.
+

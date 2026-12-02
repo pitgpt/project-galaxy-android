@@ -1,5 +1,26 @@
 # Source Register
 
+## Current exact-head Lila Core verification — 2026-12-02 18:24 MSK
+
+| PR / branch | Verified code HEAD | Live compare | Exact-head Backend CI |
+|---|---|---:|---|
+| #145 Lila Core / Memory Engine | 571e19f814e35d606ab7698dc089a1aa55e3f398 | 74/0 over #132 f0fb9f74a7cc64759e54190c272946d3ad795e21 | Backend [#46856792961](https://github.com/pitgpt/project-galaxy-android/actions/runs/46856792961) PASS |
+| #146 canonical Knowledge Base | 691c7021d89f1c7c5c44cc9b911821072cf8ec4d | 82/1 over current main | Existing docs branch remains OPEN / Draft |
+| #147 Core integrity follow-up | 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2 | 13/0 over #145; merge base equals #145 HEAD | Backend PR [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) PASS; push [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117) PASS |
+
+Current main: 76d826d78bb0fa081bbb6aec015d6b3c3087e97a. PR #145/#146/#147 remain OPEN / Draft; none is merged. #146 metadata BASE SHA is stale relative to current main; the live compare is authoritative. The latest completed Galaxy Dev Audit #23 predates the current #147 code commit and reported an older #147 HEAD; the refs and runs above were checked directly.
+
+### Turn-provenance integrity (schema v11)
+
+- Code commit [063ebb08](https://github.com/pitgpt/project-galaxy-android/commit/063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2) adds a message-bound HMAC for provider/model/fallback/identity provenance. It is verified on history reads and in backup/restore.
+- New regressions cover tampering, deletion of the metadata row, v10 migration and restore rejection even after the test recomputes the outer backup manifest.
+- The first attempt [01f38221](https://github.com/pitgpt/project-galaxy-android/commit/01f38221b7d61a4646caa9c47ab145b93e5f3e2e) failed 22 tests (398 passed, 4 skipped) because the verifier was attached to the wrong read path and legacy fixtures were not modeled as pre-v11 schemas. Commit 063ebb08 corrects those failures.
+- Final exact-head regression suite: **420 passed, 4 skipped, 1 warning**. Ollama, llama.cpp and LM Studio authenticated service-level E2E each passed.
+- The local provider tests do not establish live cloud OpenAI-compatible acceptance. SQLite backup does not include media or Redis, and no off-site retention or production restore drill is claimed.
+
+**Verification boundary:** Android and Windows remain **DEFERRED / NOT TESTED** by explicit user decision. No client build, emulator/device test, instrumentation, Windows self-test or Desktop validation was started.
+
+
 ## LM Studio headless provider E2E — local model-key resolution — 2026-12-02
 
 - Core integration scenario: `backend/tests/test_lila_live_llama_cpp_e2e.py` (parameterized for llama.cpp and LM Studio).

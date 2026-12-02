@@ -1,3 +1,22 @@
+## Current live snapshot — 2026-12-02 18:24 MSK
+
+**Latest completed Galaxy Dev Audit:** #23, completed 16:04:43–16:14:17 MSK. Its PR #147 snapshot predates the current Core commits and recorded the previous HEAD a1cd8d9… as pending. The retrieved audit text was truncated after its security-review section; the live PR/compare/workflow checks below were independently rechecked and supersede its older #147 status.
+
+- **main:** 76d826d78bb0fa081bbb6aec015d6b3c3087e97a, unchanged.
+- **PR #145:** OPEN / Draft, HEAD 571e19f814e35d606ab7698dc089a1aa55e3f398; live compare with #132 HEAD f0fb9f74a7cc64759e54190c272946d3ad795e21: **74 ahead / 0 behind**, merge base equals #132 HEAD.
+- **PR #146:** OPEN / Draft, canonical Knowledge Base branch docs/galaxy-knowledge-base, HEAD 691c7021d89f1c7c5c44cc9b911821072cf8ec4d; live compare with current main: **82 ahead / 1 behind**. Its metadata BASE SHA is stale; live compare is authoritative.
+- **PR #147:** OPEN / Draft, branch feature/lila-memory-consolidation-review-api, base #145 HEAD 571e19f814e35d606ab7698dc089a1aa55e3f398. Verified Core code HEAD: 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2; live compare **13 ahead / 0 behind**, merge base equals #145 HEAD. GitHub reports mergeable=true.
+- **Exact-head Backend CI:** pull-request run [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) PASS; push run [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117) PASS. Both match code HEAD 063ebb08…. Regression suite: **420 passed, 4 skipped, 1 warning**. Authenticated production-composition E2E passed against real Ollama, pinned llama.cpp and LM Studio llmster.
+- **Turn-provenance integrity:** SQLite schema v11 adds lila_messages.turn_metadata_mac. A domain-separated HMAC binds owner key, conversation key, assistant sequence, provider/model, fallback provenance and identity revision. Writes persist the MAC; paginated history reads and the full backup/restore integrity sweep verify it. Schema v10→v11 migration backfills legacy metadata once and fails closed on missing/invalid authentication after v11.
+- **Migration limitation:** v10 rows had no metadata MAC. The v10→v11 migration authenticates the values present at migration time; it cannot prove that legacy metadata was never altered before the upgrade. The MAC protects retained assistant-message provenance after migration; it is not a full append-only event chain and cannot independently detect deletion of an entire message row.
+- **P0 acceptance remains OPEN:** live cloud OpenAI-compatible provider acceptance is not proven. SQLite backup/restore covers the Core database only; image/media storage, Redis operational state, off-site retention and a production restore drill remain outside that slice.
+- **Android and Windows:** **DEFERRED / NOT TESTED** by explicit user decision. No client builds, instrumentation, emulator/device tests, Windows self-tests or desktop validation were initiated or used as acceptance gates.
+- No PR was merged or closed, no base branch changed, and no deployment, release, account, permission, branch-protection or secret setting changed.
+
+The canonical Knowledge Base remains Draft PR #146. This branch updates only the existing carried Knowledge Base and architecture files; no duplicate Core or new documentation set was created.
+
+---
+
 ## Current live snapshot — 2026-12-02 15:46 MSK
 
 **Latest completed Galaxy Dev Audit:** Audit #23 completed 02.12.2026 14:44:04–14:58:33 MSK (14m29.967s). It recorded 130 OPEN / Draft PRs, 129 exact-head workflow PASS and one FAIL (#147), 30 stale BASE SHA values, and detailed job/step inspection for 7 PRs; 123 other PRs had job-level detail marked NOT VERIFIED.

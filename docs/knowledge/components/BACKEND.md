@@ -1,5 +1,15 @@
 # Component: Galaxy Backend
 
+## Current Lila Core service-level verification — 2026-12-02
+
+- Production-composition authenticated chat and durable owner-scoped history were exercised against real Ollama, pinned llama.cpp and LM Studio llmster services. The live scenarios register/probe providers, discover/select a model, perform two real turns, recreate the application, verify persisted history/model selection and assert cross-owner isolation.
+- Exact code HEAD 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2: Backend CI pull-request run [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) PASS and push run [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117) PASS. Regression suite: 420 passed, 4 skipped, 1 warning. Each live provider E2E passed.
+- SQLite schema v11 authenticates assistant-turn provenance with a message-bound HMAC. History reads and backup/restore verify the provider/model/fallback/identity metadata against the owning assistant message. The v10→v11 migration backfills legacy rows once; pre-migration authenticity cannot be reconstructed.
+- The existing operator backup/restore remains limited to the Core SQLite store. It does not include image/media files or Redis state and does not provide off-site replication, rotation or a production restore drill.
+- A live cloud OpenAI-compatible provider has not yet been accepted. The local OpenAI-compatible llama.cpp and LM Studio endpoints are verified in Linux CI; this does not verify the user's Windows desktop.
+- **Android and Windows client verification: DEFERRED / NOT TESTED** by explicit user decision.
+
+
 ## LM Studio headless provider E2E — local model-key resolution — 2026-12-02
 
 - Backend CI uses the same production FastAPI composition root with real local inference services: Ollama, pinned llama.cpp and the official LM Studio llmster runtime.

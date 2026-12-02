@@ -71,6 +71,13 @@ Create `.env` from the required configuration above. Never commit it. The image 
 
 ## Lila Core encrypted SQLite backup and restore
 
+### Turn-provenance integrity (SQLite schema v11)
+
+Each assistant message with provider/model provenance now stores a 32-byte HMAC in lila_messages.turn_metadata_mac. It binds the authenticated owner key, conversation key, assistant sequence, provider/model IDs, explicit fallback provenance and identity revision. The write path updates the MAC and inserts lila_turn_metadata in one transaction. Paginated history verifies it before returning provenance; backup and restore verify the same binding during the full record-integrity sweep.
+
+The v10→v11 migration adds the column and backfills existing metadata once. Since v10 rows had no authenticator, this establishes integrity from the migration point forward but cannot prove that legacy metadata was not changed earlier. This mechanism does not detect deletion of an entire message and its metadata; it is not a replacement for an append-only audit log or external backup checkpoint.
+
+
 The existing encrypted Core database supports operator-initiated, authenticated snapshots through SqliteLilaStore.create_backup() and restoration to a new path through SqliteLilaStore.restore_backup().
 
 The supported call shape from an operator maintenance task is:
