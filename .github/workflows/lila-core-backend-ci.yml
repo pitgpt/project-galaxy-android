@@ -238,8 +238,19 @@ jobs:
           echo "$HOME/.lmstudio/bin" >> "$GITHUB_PATH"
 
           "$lms_bin" daemon up
-          timeout 900 "$lms_bin" get lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m
-          timeout 600 "$lms_bin" load lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF \
+          model_file="$RUNNER_TEMP/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 600 \
+            "https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/resolve/d8dc53377e0d212b0f11bcdd11a887f2d5a441f7/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" \
+            --output "$model_file"
+          printf '%s  %s\n' \
+            "4ab6ab538aa4b9c9e4acab5795eb3c0c9e4453a775af740f57b985c79a5ed95f" \
+            "$model_file" | sha256sum --check -
+
+          timeout 600 "$lms_bin" import "$model_file" \
+            --user-repo "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF" \
+            --copy --yes
+          timeout 600 "$lms_bin" load "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF" \
             --gpu off --context-length 2048 --identifier qwen2.5-0.5b-lmstudio
           "$lms_bin" server start --bind 127.0.0.1 --port 1234 \
             > "$RUNNER_TEMP/lila-lmstudio-server.log" 2>&1 &

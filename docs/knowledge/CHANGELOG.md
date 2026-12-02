@@ -1,13 +1,13 @@
 # Knowledge Base Changelog
 
-## 2026-12-02 — correct LM Studio headless model acquisition
+## 2026-12-02 — switch LM Studio E2E provisioning to pinned GGUF import
 
-- The first exact-head LM Studio attempt [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) installed llmster 0.1.2-1, verified the official SHA-512 sidecar and started the daemon successfully.
-- Provisioning then failed at `lms get qwen2.5-0.5b-instruct@q4_k_m` with `No staff picks found with the specified search criteria.` The command used an unqualified search term rather than the Hub repository identifier.
-- The failed run still passed the complete backend regression suite and authenticated live Ollama and llama.cpp E2E. The LM Studio E2E was skipped; no live LM Studio pass is claimed.
-- The workflow now requests the explicit model `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m` and loads `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF` under the stable API identifier `qwen2.5-0.5b-lmstudio`.
-- The exact model repository and Q4_K_M file are present in the [LM Studio Community Hub](https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF); the command form follows the official [`lms get` reference](https://lmstudio.ai/docs/cli/local-models/get).
-- A new exact-head Backend CI run is required to verify acquisition, model discovery and the authenticated LM Studio chat/restart/owner-isolation scenario. Android and Windows remain DEFERRED / NOT TESTED.
+- The first exact-head attempt [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434) failed because an unqualified `lms get` search returned `No staff picks found`.
+- The second attempt [#46871214343](https://github.com/pitgpt/project-galaxy-android/actions/runs/46871214343) used a qualified Hub slug but llmster could not resolve it as an LM Studio Hub artifact. The LM Studio E2E was skipped in both attempts.
+- Both exact-head runs passed the complete backend regression suite and authenticated live Ollama and llama.cpp E2E. Neither is evidence of live LM Studio chat.
+- The workflow now downloads `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` from pinned Hugging Face revision `d8dc53377e0d212b0f11bcdd11a887f2d5a441f7`, checks SHA-256 `4ab6ab538aa4b9c9e4acab5795eb3c0c9e4453a775af740f57b985c79a5ed95f`, imports it with the documented `lms import --user-repo ... --copy --yes` flow and loads the repository under the stable API identifier.
+- References: [LM Studio `lms import`](https://lmstudio.ai/docs/cli/local-models/import), [LM Studio `lms load`](https://lmstudio.ai/docs/cli/local-models/load), [pinned GGUF file and SHA-256](https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/blob/d8dc53377e0d212b0f11bcdd11a887f2d5a441f7/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf).
+- The corrected exact-head Backend CI must still prove model discovery, authenticated chat, restart persistence and owner isolation. Android and Windows remain DEFERRED / NOT TESTED.
 
 ## 2026-12-02 — add review-only Memory Engine consolidation planner
 

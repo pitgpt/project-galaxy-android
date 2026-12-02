@@ -1,15 +1,16 @@
 # Source Register
 
-## LM Studio headless provider E2E — first-run failure and correction — 2026-12-02
+## LM Studio headless provider E2E — deterministic model import and current verification boundary — 2026-12-02
 
 - Core integration test: `backend/tests/test_lila_live_llama_cpp_e2e.py` (parameterized for llama.cpp and LM Studio).
-- Backend CI: `.github/workflows/lila-core-backend-ci.yml`; exact-head failed run [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434).
+- Backend CI: `.github/workflows/lila-core-backend-ci.yml`; first provisioning failure [#46868559434](https://github.com/pitgpt/project-galaxy-android/actions/runs/46868559434), second provisioning failure [#46871214343](https://github.com/pitgpt/project-galaxy-android/actions/runs/46871214343).
 - Official llmster headless runtime guide: https://lmstudio.ai/docs/developer/core/headless
-- Official `lms get` syntax: https://lmstudio.ai/docs/cli/local-models/get — a model may be supplied by its Hub repository name and quantization suffix.
-- Official `lms load` syntax: https://lmstudio.ai/docs/cli/local-models/load
-- Model source: https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF; the repository contains `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`.
-- First attempt failed before LM Studio E2E because the unqualified search `qwen2.5-0.5b-instruct@q4_k_m` returned `No staff picks found`. llmster installation and checksum verification passed; backend regression, Ollama and llama.cpp E2E passed.
-- Corrective workflow command uses `lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF@q4_k_m` and loads the same repository under a stable server model identifier. The corrected live provider scenario remains NOT VERIFIED until the new exact-head Backend CI passes.
+- Official `lms import` reference: https://lmstudio.ai/docs/cli/local-models/import — `--user-repo` selects a non-interactive target namespace; `--copy` retains the source file.
+- Official `lms load` reference: https://lmstudio.ai/docs/cli/local-models/load
+- Pinned model file: https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/blob/d8dc53377e0d212b0f11bcdd11a887f2d5a441f7/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+- Published SHA-256: `4ab6ab538aa4b9c9e4acab5795eb3c0c9e4453a775af740f57b985c79a5ed95f`.
+- The first attempt failed on an unqualified `lms get` search. The second failed because the qualified name was not resolvable as an LM Studio Hub artifact. Both runs passed backend regression, authenticated Ollama and llama.cpp E2E; LM Studio E2E was skipped.
+- Current workflow downloads the pinned GGUF directly, verifies its SHA-256, imports it with `lms import` and loads the local model under a stable server identifier. This approach remains NOT VERIFIED until the new exact-head Backend CI passes.
 - Android/Windows client tests remain DEFERRED / NOT TESTED.
 
 ## Current canonical branch and CI snapshot — 2026-12-02 11:35 MSK
