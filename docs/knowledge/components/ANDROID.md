@@ -211,3 +211,17 @@ The cited identity-screen instrumentation and API 33 E2E are historical Draft-st
 - Android CI [#46326872679](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679) passed 7/7 jobs, including instrumentation, live Android/Core E2E, ComfyUI CPU lifecycle and APK build. Backend CI [#46326872686](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872686) passed on the same HEAD.
 - Debug APK artifact [#15337176281](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679/artifacts/15337176281): 40,294,188 bytes; GitHub archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`; expires 2026-12-14 00:28:30 UTC.
 - This remains Draft-stack emulator CI, not a physical Android verification. SQLCipher migration/recovery, hardware Keystore, backup/restore, live LM Studio on user Windows, cloud provider, SDXL GPU and Desktop executable acceptance remain open.
+
+
+## Installed-APK backup policy verification — 2026-12-02
+
+Draft PR #145 adds `MediaBackupExclusionsInstrumentedTest` to validate the installed app's public `FLAG_ALLOW_BACKUP` and the packaged legacy/cloud/device-transfer exclusion XML resources. The test deliberately does not access `ApplicationInfo.fullBackupContent` or `dataExtractionRules`: those resource-ID fields are hidden from the public Android SDK and caused the first instrumentation compile failure.
+
+The merged-manifest attributes are verified by `scripts/verify-android-backup-manifest.py`, run after the emulator instrumentation task. Its regression tests cover valid wiring, missing legacy rules, missing Android 12+ rules and backup disabled without the expected policy.
+
+Exact-head evidence:
+- #145 HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`.
+- Backend CI #46824898258 PASS (387 passed, 2 skipped, 1 existing warning).
+- Android CI #46824898213 IN PROGRESS at the snapshot: verifier self-tests, backend, Windows and ComfyUI CPU jobs PASS; Android unit tests, instrumentation and live E2E pending.
+
+This is packaged-configuration evidence only. No real Android Backup Transport restore, physical-device migration, hardware Keystore invalidation or user-device verification is claimed.

@@ -524,3 +524,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - The first exact-head Android run exposed `MethodTooLargeException` in the generated suspend method. The backfill scenario was extracted into a separate suspend helper in commit `341f0142f68bed31bfd8ffe24e29774167ae305a`.
 - Current exact-head Backend CI [#46773460216](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460216) and Android CI [#46773460138](https://github.com/pitgpt/project-galaxy-android/actions/runs/46773460138) are IN PROGRESS; implementation is not yet CI-verified.
 - PR #145 and Knowledge Base PR #146 remain OPEN / Draft. Main remains unchanged; no merge, base change, deployment, release, secret/permission change, force-push or user-data operation occurred.
+
+
+## 2026-12-02 — installed APK backup-policy verification
+
+- PR #145 commit `dc4594229e0edc261c8d3fb2f72359183a71c512` removes compile-time references to hidden Android `ApplicationInfo` backup resource fields.
+- Instrumentation now verifies the installed APK's public backup flag and packaged legacy/cloud/device-transfer exclusion resources.
+- Added a build-time merged-manifest verifier and four Python regression tests; its self-test passed in exact-head Android CI.
+- Exact-head Backend CI #46824898258 PASS (387 passed, 2 skipped, 1 existing warning). Android CI #46824898213 remains IN PROGRESS at the snapshot; instrumentation and Live Android/Core E2E are not yet claimed as passing.
+- No actual Android Backup Transport restore, physical device, main integration or user-data migration is claimed.

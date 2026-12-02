@@ -1,6 +1,6 @@
 # ADR-0001: Canonical Lila identity owned by Lila Core
 
-**Status:** accepted; identity implementation was exact-head CI-tested at HEAD `ea0859f61892ebee09c9e92176888434d49616bb`. Current Draft PR #145 HEAD is `341f0142f68bed31bfd8ffe24e29774167ae305a`; the memory-backfill E2E slice leaves identity code unchanged, and current exact-head Backend/Android CI is pending. Not merged into main.  
+**Status:** accepted; canonical identity implementation remains unchanged by the backup-policy test slice. Current Draft PR #145 HEAD is `dc4594229e0edc261c8d3fb2f72359183a71c512`; exact-head Backend CI #46824898258 PASS, Android CI #46824898213 IN PROGRESS. Not merged into main.  
 **Date:** 2026-11-28  
 **Related:** docs/architecture/LILA_CORE_ARCHITECTURE.md, Draft PR #143, Draft PR #145
 
@@ -84,3 +84,11 @@ Acceptance still requires physical-device validation, user-Windows LM Studio and
 - Superseded exact-head Android CI [#46792389928](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389928) failed in the memory-screen live E2E because cleanup called Compose setContent twice; backend CI [#46792389817](https://github.com/pitgpt/project-galaxy-android/actions/runs/46792389817) passed 387 tests, 2 skipped and one existing warning.
 - Commit [`069da4e`](https://github.com/pitgpt/project-galaxy-android/commit/069da4e14dd9adac9a4900c92e6697eaa50527e3) retains one Compose root and hides the screen through the existing state in finally. New exact-head Android CI [#46808059861](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059861) and Backend CI [#46808059947](https://github.com/pitgpt/project-galaxy-android/actions/runs/46808059947) are IN PROGRESS; no new-head PASS is claimed.
 - PR #145 remains OPEN / Draft, not merged into main and not physical-device verified. The accepted identity ADR is unchanged; no identity contract or fallback behavior was modified.
+
+
+## Latest verification — 2026-12-02
+
+- Current Draft PR #145 HEAD: `dc4594229e0edc261c8d3fb2f72359183a71c512`, 68 ahead / 0 behind current #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`.
+- Canonical identity code and its provider-neutral prompt envelope are unchanged by the P0-A backup-policy verification slice.
+- Backend CI #46824898258 PASS; Android CI #46824898213 IN PROGRESS at this snapshot. Do not transfer a PASS from earlier HEADs to this commit.
+- PR #145 remains OPEN / Draft and is not merged into main. Physical-device identity, backup/restore and Keystore recovery are not verified.

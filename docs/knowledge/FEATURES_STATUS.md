@@ -1,3 +1,14 @@
+## Live verification update — 2026-12-02 09:31 MSK
+
+- PR #145 HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`, OPEN / Draft, 68 ahead / 0 behind #132.
+- P0-A backup-policy verification: implemented in the existing #145 branch. Android instrumentation no longer references hidden `ApplicationInfo.fullBackupContent` or `dataExtractionRules` fields. It checks the public backup flag and packaged exclusion resources; a separate build-time verifier checks the merged manifest.
+- Exact-head Backend CI #46824898258: PASS, 387 passed, 2 skipped, 1 existing warning.
+- Exact-head Android CI #46824898213: IN PROGRESS. Backend-test, Windows self-tests and production ComfyUI CPU lifecycle PASS; Android unit tests, instrumentation and Live Android/Core E2E are running. The Python verifier's four regression tests PASS.
+- PR #146 HEAD `0a8873c2cf7a3b11b4222e1cbd7fff0444be07e5`: exact-head Android CI #46808412163 PASS, 3/3.
+- Physical Android backup/restore, real platform transport execution, hardware Keystore invalidation and main integration remain NOT VERIFIED.
+
+---
+
 # Features Status
 
 

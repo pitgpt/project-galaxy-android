@@ -540,3 +540,14 @@ Status: PR #129 Implemented + exact-head Backend CI-tested in OPEN / Draft; not 
 - Live API 33 E2E is CI/emulator evidence only. It is not physical Android, user-Windows LM Studio, live cloud-provider, SDXL GPU or Desktop executable verification.
 - Ambiguous provider outcomes remain at-most-once: the status API exposes `outcome_unknown`, the reservation is not automatically released, and Android surfaces the warning instead of retrying a potentially billable generation.
 - PR #145 remains OPEN / Draft, not merged. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+
+
+## P0-A backup-policy evidence — 2026-12-02
+
+The active Draft stack contains SQLCipher/Keystore-backed persistence and explicit legacy/cloud/device-transfer exclusions; main remains on the older unencrypted Room v2 baseline. PR #145 adds installed-APK resource checks and a merged-manifest verifier so source XML presence alone is not treated as proof of packaged policy.
+
+Current exact-head evidence at HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`:
+- Backend CI #46824898258 PASS: 387 passed, 2 skipped, 1 existing warning.
+- Android CI #46824898213 IN PROGRESS; the verifier's own regression tests have passed, while instrumentation and Live Android/Core E2E are still running.
+
+This does not close P0-A acceptance: physical-device SQLCipher migration/recovery, hardware Keystore invalidation and actual backup/restore remain unverified. No user database was accessed or modified.

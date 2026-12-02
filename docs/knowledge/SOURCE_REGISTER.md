@@ -416,3 +416,10 @@ When adding a new subsystem:
 - APK artifact [#15337176281](https://github.com/pitgpt/project-galaxy-android/actions/runs/46326872679/artifacts/15337176281): 40,294,188 bytes; archive digest `sha256:94c60eb0b2d6fdfd700e8603e5183b2c335b9086a2c96487cfde7b98d7940492`; expires 2026-12-14 00:28:30 UTC.
 - Current stack edges: #130→#129 80/0; #132→#130 164/0; #145→#132 24/0. PR #146 before this refresh was HEAD `28aec0e7c75ab6fec684b175538eea237aa60cc2`, 38/0 over main, with exact-head Android CI #46310601661 PASS 3/3.
 - Evidence boundary: Draft/emulator CI only. No physical Android, user-Windows LM Studio, live cloud provider, SDXL GPU or Desktop executable verification. Main remains `fa790c1cfb30111463d469b00d056f107b448db2`.
+
+
+## Live source update — 2026-12-02 09:31 MSK
+
+- PR #145, branch `feature/lila-core-identity-snapshot`, HEAD `dc4594229e0edc261c8d3fb2f72359183a71c512`, OPEN / Draft, 68 ahead / 0 behind #132. Exact-head Backend CI #46824898258 PASS (387 passed, 2 skipped, 1 existing warning); Android CI #46824898213 IN PROGRESS. The current code slice adds installed-APK backup exclusion instrumentation and a merged-manifest verifier with regression tests.
+- PR #146, branch `docs/galaxy-knowledge-base`, HEAD `0a8873c2cf7a3b11b4222e1cbd7fff0444be07e5`, OPEN / Draft, 76 ahead / 0 behind main. Exact-head Android CI #46808412163 PASS, 3/3 jobs.
+- Audit source: Galaxy Dev Audit #23 (2026-12-02 08:35:24–08:41:06 MSK), 129 OPEN/Draft PRs, 133/133 exact-head workflow PASS at its cutoff; it predates #145 HEAD `dc459422`.
