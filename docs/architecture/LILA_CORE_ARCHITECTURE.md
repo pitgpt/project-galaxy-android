@@ -233,3 +233,12 @@ Assistant-turn provider/model provenance is now cryptographically bound to its r
 ## P0 storage recovery — atomic no-replace publication
 
 The existing Core SQLite backup and restore paths publish their completed files with same-directory hard links. This closes the time-of-check/time-of-use window between an existence preflight and final publication: a competing destination causes an atomic `FileExistsError`, never an overwrite. Rollback is device/inode-scoped, temporary links are removed before directory fsync, and filesystems without hard-link support fail closed. The backend regression suite injects competing writers at the backup database, signed manifest and restore destination.
+
+
+## SQLite backup publication and recovery semantics
+
+The Core SQLite backup adapter publishes a database and signed manifest as separate same-directory hard links with create-if-absent semantics. The manifest is the restore commit marker. A database-only artifact left by a manifest collision is not a valid backup and restore rejects it.
+
+After a destination may have been published, the adapter must not attempt pathname-based rollback with a separate inode check and unlink: that sequence is not atomic and can delete a replacement. Post-link verification and directory-fsync failures surface as `LilaStorePublicationUncertainError`; the destination is preserved and must be inspected before retrying. This deliberately prefers a visible orphan/uncertain result over destructive cleanup.
+
+This contract covers the Core SQLite file only. It does not imply off-site replication, media/Redis backup or a production restore drill.

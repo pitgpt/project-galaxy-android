@@ -88,3 +88,8 @@ Knowledge Base объединяет подтверждённое состоян�
 ## Границы этой версии
 
 Эта редакция создана на базе main commit fa790c1cfb30111463d469b00d056f107b448db2 и выборочно исследованных открытых PR на 2026-11-28. Она не утверждает, что все описанные в Draft PR возможности уже есть в main. При дальнейшей интеграции документы необходимо обновлять по фактическим SHA и результатам CI.
+
+
+## Recent architecture decision
+
+- [ADR-0004 — No pathname rollback after SQLite backup publication](decisions/ADR-0004-core-backup-publication.md): preserve published destinations after uncertain outcomes rather than risk deleting a competing file.

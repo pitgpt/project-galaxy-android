@@ -1,3 +1,13 @@
+## SQLite backup/restore publication cleanup — 2026-12-02
+
+- Draft PR #147 code commit `53344d37a9110bea9fe9eacd8a16c5f5d2741680` removes pathname-based rollback deletion after a hard-link publication.
+- A separate `lstat()` followed by `unlink()` is not an atomic compare-and-delete operation. If another writer replaces the destination between the calls, cleanup can remove the replacement.
+- Published paths are now preserved after verification/fsync errors. `LilaStorePublicationUncertainError` tells the operator to inspect the destination before retrying.
+- Backup database and signed manifest are still separate publications; the manifest is the restore commit marker. If manifest publication loses a race after the database link succeeds, the database-only orphan is not restorable and is not automatically removed.
+- Restore validates the source and all encrypted records before publication. If the final directory fsync fails, the restored destination may already be visible; it is preserved and the caller receives an explicit uncertain-publication error.
+- Regression tests inject a destination replacement between publication and fsync failure for both backup and restore, and prove that cleanup performs no subsequent pathname lookup/unlink. The competing-manifest test verifies that an orphan without a valid manifest is rejected by restore.
+- Parent SHA `da29d5a757d21470d0072518816f44e54306b97e` passed Backend CI [#46929745744](https://github.com/pitgpt/project-galaxy-android/actions/runs/46929745744), including 420 backend tests and authenticated Ollama/llama.cpp/LM Studio E2E. New code commit requires exact-head Backend CI; no new-head pass is claimed.
+
 # Component: Lila Core
 
 ## Authenticated turn-provenance integrity — SQLite schema v11 — 2026-12-02

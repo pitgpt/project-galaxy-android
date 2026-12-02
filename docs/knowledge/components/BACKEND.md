@@ -1,3 +1,12 @@
+## SQLite backup publication and recovery failure semantics — 2026-12-02
+
+- PR #147 code commit `53344d37a9110bea9fe9eacd8a16c5f5d2741680` removes pathname-based rollback deletion from the Core SQLite backup/restore adapter.
+- Atomic hard-link publication still rejects an existing destination. Once a destination may have been published, the adapter does not attempt an `lstat()` → `unlink()` rollback because a competing same-directory replacement could be deleted.
+- A failed manifest publication can leave a database-only orphan. Restore requires a valid signed manifest and therefore rejects the orphan. Operators must inspect before explicit cleanup.
+- A directory-fsync or post-link verification failure raises `LilaStorePublicationUncertainError`; the destination may already be visible, so retry must follow inspection rather than blind overwrite.
+- Parent exact-head Backend CI [#46929745744](https://github.com/pitgpt/project-galaxy-android/actions/runs/46929745744) passed on `da29d5a757d21470d0072518816f44e54306b97e`; the new code commit is not yet exact-head CI-verified.
+- This adapter still covers only Core SQLite. It does not back up image/media files, Redis operational state or off-site replicas.
+
 # Component: Galaxy Backend
 
 ## Current Lila Core service-level verification — 2026-12-02

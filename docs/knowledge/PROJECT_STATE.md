@@ -1,3 +1,20 @@
+## Current live snapshot — 2026-12-02 21:02 MSK
+
+**Latest completed Galaxy Dev Audit:** #24, completed 20:29:31–20:32:56 MSK. At its cutoff it listed 130 OPEN / Draft PRs, 130/130 exact-head workflow-level PASS, 0 current FAIL and 0 PENDING. Detailed job/step inspection for PR #147 covered 21/21 successful steps; the other 129 PRs reused earlier exact-head evidence and were not all re-inspected at step level. Mergeability was independently confirmed only for #147; 129 other mergeability values were NOT VERIFIED. The audit retained 30 stale BASE SHA values and did not synchronize branches.
+
+- **main:** `76d826d78bb0fa081bbb6aec015d6b3c3087e97a`, unchanged.
+- **PR #145:** OPEN / Draft, HEAD `571e19f814e35d606ab7698dc089a1aa55e3f398`; base PR #132 HEAD `f0fb9f74a7cc64759e54190c272946d3ad795e21`; live compare 74 ahead / 0 behind, merge base equals #132 HEAD.
+- **PR #146:** OPEN / Draft, canonical Knowledge Base branch `docs/galaxy-knowledge-base`, HEAD `691c7021d89f1c7c5c44cc9b911821072cf8ec4d`; live compare with current main 82 ahead / 1 behind. Its metadata BASE SHA is stale; no branch synchronization was performed.
+- **PR #147:** OPEN / Draft, branch `feature/lila-memory-consolidation-review-api`, base PR #145. Audit HEAD `da29d5a757d21470d0072518816f44e54306b97e`; live compare at that snapshot 22 ahead / 0 behind, merge base equals #145 HEAD. Current code follow-up commit: `53344d37a9110bea9fe9eacd8a16c5f5d2741680`.
+- **Parent exact-head Backend CI:** [run #46929745744](https://github.com/pitgpt/project-galaxy-android/actions/runs/46929745744) PASS on `da29d5a757d21470d0072518816f44e54306b97e`; job `143634698525`, 21/21 steps PASS. Backend regression suite: 420 passed, 4 skipped, 1 warning. Authenticated production-composition E2E passed against real Ollama, pinned llama.cpp and LM Studio llmster.
+- **Current code follow-up:** commit `53344d37a9110bea9fe9eacd8a16c5f5d2741680` removes pathname-based rollback deletion from SQLite backup/restore publication and adds race-injection regressions. No exact-head Backend CI run was visible for this new commit at the time of this documentation update; it is NOT VERIFIED until a run on the exact final PR HEAD completes.
+- **P0 acceptance remains OPEN:** live cloud OpenAI-compatible provider acceptance, media/Redis backup, off-site retention and a production restore drill are not proven by local-provider E2E or SQLite unit tests.
+- **Android and Windows:** DEFERRED / NOT TESTED by explicit user decision. No client build, instrumentation, emulator/device test, Windows self-test or Desktop validation was initiated or used as an acceptance gate.
+
+The canonical Knowledge Base remains Draft PR #146. This branch carries the existing docs/knowledge paths for feature-local status; no second Core or separate documentation set was created. PRs remain OPEN / Draft; no merge, base change, deployment, release, permission or secret-setting change was made.
+
+---
+
 ## Current live snapshot — 2026-12-02 18:24 MSK
 
 **Latest completed Galaxy Dev Audit:** #23, completed 16:04:43–16:14:17 MSK. Its PR #147 snapshot predates the current Core commits and recorded the previous HEAD a1cd8d9… as pending. The retrieved audit text was truncated after its security-review section; the live PR/compare/workflow checks below were independently rechecked and supersede its older #147 status.

@@ -102,6 +102,10 @@ Request logs include only request ID, method, path, status and duration. Authori
 Run tests with `pytest`.
 
 
-### Atomic no-replace publication
+### Atomic no-replace publication and failure handling
 
-The backup database, signed manifest and restored database are published with same-directory hard links. This is an atomic create-if-absent operation: a destination created after preflight is never replaced, and unsupported hard-link filesystems fail closed. Rollback checks device/inode identity before removing a path. Temporary links are removed before the destination directory is fsynced. Three backend regressions cover a competing writer at each final path.
+The backup database, signed manifest and restored database are published with same-directory hard links. This is an atomic create-if-absent operation: a destination created after preflight is never replaced, and unsupported hard-link filesystems fail closed.
+
+After a destination may have been published, the adapter never performs pathname-based rollback deletion. A separate device/inode lookup followed by unlink is not atomic and can delete a competing replacement. Post-link verification or directory-fsync uncertainty raises `LilaStorePublicationUncertainError`; the destination is preserved for inspection before retry.
+
+The signed manifest is the backup commit marker. If a database link succeeds but a competing manifest prevents publication, the database-only orphan is not restorable and is deliberately not auto-deleted. Temporary files are cleaned through their private temporary names. Backend regressions cover competing final destinations and replacement during backup/restore failure handling.

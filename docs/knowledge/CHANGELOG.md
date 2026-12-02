@@ -591,3 +591,12 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Added a build-time merged-manifest verifier and four Python regression tests; its self-test passed in exact-head Android CI.
 - Exact-head Backend CI #46824898258 PASS (387 passed, 2 skipped, 1 existing warning). Android CI #46824898213 remains IN PROGRESS at the snapshot; instrumentation and Live Android/Core E2E are not yet claimed as passing.
 - No actual Android Backup Transport restore, physical device, main integration or user-data migration is claimed.
+
+
+## 2026-12-02 — SQLite backup/restore publication cleanup hardening
+
+- Removed pathname-based rollback deletion after backup/restore hard-link publication to close the `lstat()` → `unlink()` TOCTOU window.
+- Added explicit uncertain-publication errors when post-link verification or directory fsync cannot confirm the outcome; destinations are preserved for inspection.
+- Documented the signed manifest as the backup commit marker and the deliberate retention of non-restorable database-only orphans after a manifest collision.
+- Added backup/restore race-injection regression coverage. Parent exact-head Backend CI passed; the new code HEAD still requires its own Backend CI.
+- Android/Windows remain DEFERRED / NOT TESTED.

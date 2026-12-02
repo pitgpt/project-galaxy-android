@@ -1,3 +1,15 @@
+## SQLite backup/restore cleanup TOCTOU hardening — 2026-12-02
+
+- Code commit [`53344d37`](https://github.com/pitgpt/project-galaxy-android/commit/53344d37a9110bea9fe9eacd8a16c5f5d2741680) in Draft PR #147 removes `_unlink_if_same_file` and all rollback deletion of published destination paths.
+- The previous `lstat()` then `unlink()` sequence was not atomic. A same-directory replacement between the check and unlink could cause cleanup to delete a different file.
+- The new behavior preserves any destination that may have been published. It raises `LilaStorePublicationUncertainError` when post-link verification or directory fsync cannot confirm the outcome. The caller must inspect the path before retrying.
+- A database published without its signed manifest is an orphan and is not accepted by restore. The code deliberately does not auto-delete it; operator cleanup must be explicit after inspection.
+- `backend/tests/test_lila_core_sqlite_store.py` adds a backup/restore race regression for replacement between publication and an injected directory-fsync failure, and updates the competing-manifest case.
+- Parent exact-head Backend CI [#46929745744](https://github.com/pitgpt/project-galaxy-android/actions/runs/46929745744) PASS on parent SHA `da29d5a757d21470d0072518816f44e54306b97e`; this does not validate the new code commit. Exact-head Backend CI for the new final PR HEAD remains pending/not verified.
+- No Android or Windows client tests were run. Both remain **DEFERRED / NOT TESTED**.
+
+---
+
 # Source Register
 
 ## Core SQLite backup/restore no-clobber publication — 2026-12-02

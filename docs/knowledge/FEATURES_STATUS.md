@@ -1,3 +1,16 @@
+## SQLite backup/restore publication cleanup hardening — 2026-12-02
+
+- Implemented in Draft PR #147 code commit `53344d37a9110bea9fe9eacd8a16c5f5d2741680`; not merged.
+- Removed `_unlink_if_same_file` and every pathname-based rollback of a published database/manifest/restore destination. A prior `lstat()` → `unlink()` sequence could delete a competing file swapped into the path between those operations.
+- `_publish_file_no_replace` now fails with `LilaStorePublicationUncertainError` when post-link verification cannot establish the expected inode; it preserves the destination for inspection instead of attempting unsafe cleanup.
+- Directory-fsync failure after successful publication raises the same explicit uncertainty error. Callers must inspect the destination before retrying.
+- The backup manifest remains the commit marker. If the database link is published but a competing manifest prevents publication, the database-only artifact is intentionally left as an orphan; restore rejects it because no valid signed manifest is available. Automatic cleanup is deliberately not attempted.
+- Added a parametrized backup/restore race regression that replaces the just-published destination before injected directory-fsync failure and proves no subsequent pathname lookup/unlink removes the replacement. Updated the competing-manifest regression to verify that the orphan is not restorable.
+- Parent exact-head Backend CI [#46929745744](https://github.com/pitgpt/project-galaxy-android/actions/runs/46929745744) passed on parent SHA `da29d5a757d21470d0072518816f44e54306b97e` (420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio E2E). New code HEAD requires its own Backend CI; no new-head PASS is claimed.
+- Android and Windows remain **DEFERRED / NOT TESTED**. Off-site backup, media/Redis recovery and production restore drill remain separate P0 operational gaps.
+
+---
+
 ## Authenticated turn-provenance integrity — 2026-12-02
 
 - Implemented in the existing Draft PR #147 code HEAD 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2; not merged.
