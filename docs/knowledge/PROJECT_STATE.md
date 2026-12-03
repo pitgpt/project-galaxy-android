@@ -548,3 +548,13 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 Draft PR #147 adds authenticated restore-time migration for schema-v11 backup artifacts. The original signed manifest, digest/size, SQLite integrity, schema shape and storage-key check are verified first. Only an exclusive private temporary copy is migrated by the existing v11→v12 store initialization; the source backup is left unchanged. The migrated destination is fully rechecked for v12 schema, encrypted record authentication, transcript chain and seals, then published through the existing atomic no-replace path.
 
 Regression added: `test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12`, covering source immutability, readable restored history, v12 schema/seals and temporary-file cleanup. Exact-head Backend CI is pending; no pass is claimed yet. This does not close store-wide anti-rollback, media/Redis backup or operational restore-drill requirements.
+
+
+## Live backend restore fix — 2026-12-03
+
+- Latest available completed Galaxy Dev Audit in this Knowledge Base is #24 (2026-12-02 20:29–20:32 MSK); this run rechecked current PR refs and CI directly.
+- PR #147 remains OPEN / Draft, base PR #145 exact SHA `571e19f814e35d606ab7698dc089a1aa55e3f398`. Current code HEAD for this run: `1e21ed326590ad5fb211e534328ea308b2d3c0c4`.
+- Previous exact-head Backend CI [#47048698769](https://github.com/pitgpt/project-galaxy-android/actions/runs/47048698769) failed in the full backend regression suite: 430 passed, 4 skipped, 1 failed. The sole failure was authenticated v11 backup restore; `_restore_backup_sync` invoked async `initialize()` without awaiting it, leaving the temporary migration copy at schema 11. CI also emitted the coroutine-not-awaited RuntimeWarning.
+- Fix `1e21ed3` uses the existing `_ensure_initialized_sync()` from the restore worker thread, then verifies schema v12, encrypted records and transcript seals before publication. The existing v11 restore regression covers preservation of source backup/manifest and restored conversation history.
+- New exact-head Backend CI for `1e21ed3` has not been surfaced yet; Backend/Core tested and exact-head CI are therefore PENDING, not PASS.
+- No merge, main/base update, deployment, release, permission, protection or secret changes. Android and Windows remain DEFERRED / NOT TESTED.
