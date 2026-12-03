@@ -344,7 +344,8 @@ class SqliteLilaStore:
         source_schema = int(manifest["schema_version"])
         cls._verify_backup_database(backup_path, expected_key_check, schema_version=source_schema)
         verifier = cls(backup_path, master)
-        verifier._verify_encrypted_records_sync(backup_path)
+        if source_schema == cls._SCHEMA_VERSION:
+            verifier._verify_encrypted_records_sync(backup_path)
 
         # Authenticate the original v11 artifact first, then migrate only an
         # isolated private copy. The signed backup remains immutable.
@@ -364,6 +365,7 @@ class SqliteLilaStore:
                 migrated.initialize()
                 cls._verify_backup_database(migration_copy, expected_key_check)
                 migrated._verify_encrypted_records_sync(migration_copy)
+                verifier = migrated
                 restore_source = migration_copy
             except BaseException:
                 try:
