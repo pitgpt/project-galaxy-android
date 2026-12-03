@@ -1,3 +1,7 @@
+## Legacy restore migration journal-mode fix — 2026-12-03
+
+The v11→v12 restore migration uses the normal store initializer, which enables WAL for live stores. Before restore validation/publication, the isolated migration copy is now checkpointed and switched to SQLite DELETE journal mode; checkpoint/journal conversion failures fail closed, and residual WAL/SHM sidecars are rejected. The original signed v11 backup remains immutable. Regression asserts the restored v12 database is self-contained and retains its conversation seal/history. Code: `4b96b780df382c8090d72df99e41f4cf12a026e7`; test: `fbdfb914c0f8a3fd5157d695426d23f2b72cf5d4`. Exact-head Backend CI pending.
+
 ## Recent-history provenance integrity — 2026-12-03
 
 - Code commit `ac20e07a9d87e2e51623775a538e9850f4bf3fbd` restores verification of the schema-v11 assistant turn-metadata HMAC in `load_recent_messages`, the bounded recent-history path used independently of paginated history.
