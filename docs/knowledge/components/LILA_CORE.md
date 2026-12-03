@@ -705,3 +705,11 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - Exact-head Backend CI [#47095832732](https://github.com/pitgpt/project-galaxy-android/actions/runs/47095832732) completed FAIL on `cdc3ed0bcc6c2204d314012662a0ebe04dbafe1d`. Backend suite: 433 passed, 4 skipped, 1 failed. The sole regression was `test_accepts_wrapped_listing_and_absolute_model_path`: Windows-style path normalization converted each backslash to a separator but left doubled separators, so full-path suffix matching failed. Live provider steps were skipped after regression failure.
 - Implemented in existing resolver: collapse repeated slash separators after backslash conversion, then retain the current full-path casefold matching and fail-closed ambiguity behavior. No short-alias fallback added.
 - Fix commit: `b7199c69ba40b63b2ede6c791252f2bd028980e9`. Exact-head Backend CI must run on the resulting branch HEAD; no test PASS is claimed until it completes. PR remains OPEN / Draft; Android and Windows DEFERRED / NOT TESTED.
+
+
+## 2026-12-03 — finalize isolated v11 restore WAL
+
+- Exact-head Backend CI [#47059400048](https://github.com/pitgpt/project-galaxy-android/actions/runs/47059400048) failed on `1e21ed3`: 430 passed, 4 skipped, 1 failed. The legacy-v11 migration correctly reached schema 12, but the subsequent single-file verifier observed WAL mode after migration initialization.
+- Added a second, fresh SQLite connection to checkpoint the isolated migration copy and reassert `journal_mode=DELETE` after the migration connection closes; sidecars are removed before authenticated verification and publication.
+- Extended the existing v11 restore regression to assert that the published restored database has no `-wal` or `-shm` sidecars. Signed source backup and manifest remain immutable.
+- Fix commits: `e9e19659` (restore finalization), `73d1cc6b` (sidecar regression). New exact-head Backend CI required; no PASS is claimed yet. Android/Windows remain DEFERRED / NOT TESTED.
