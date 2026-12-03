@@ -1957,8 +1957,16 @@ class SqliteLilaStore:
                 connection, owner_key, conversation_key
             )
             rows = connection.execute(
-                "SELECT sequence, role, nonce, ciphertext FROM lila_messages "
-                "WHERE owner_key=? AND conversation_key=? ORDER BY sequence DESC LIMIT ?",
+                "SELECT m.sequence, m.role, m.nonce, m.ciphertext, "
+                "m.turn_metadata_mac AS message_metadata_mac, "
+                "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                "t.fallback_reason, t.identity_revision FROM lila_messages AS m "
+                "LEFT JOIN lila_turn_metadata AS t ON "
+                "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
+                "AND t.assistant_sequence=m.sequence "
+                "WHERE m.owner_key=? AND m.conversation_key=? "
+                "ORDER BY m.sequence DESC LIMIT ?",
                 (owner_key, conversation_key, limit),
             ).fetchall()
             connection.execute("COMMIT")
@@ -1972,6 +1980,20 @@ class SqliteLilaStore:
         for row in reversed(rows):
             sequence = int(row["sequence"])
             role = str(row["role"])
+            self._verify_turn_metadata_row(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                assistant_sequence=sequence,
+                message_role=role,
+                metadata_present=row["metadata_sequence"] is not None,
+                message_metadata_mac=row["message_metadata_mac"],
+                provider_id=row["provider_id"],
+                model_id=row["model_id"],
+                fallback_from_provider_id=row["fallback_from_provider_id"],
+                fallback_from_model_id=row["fallback_from_model_id"],
+                fallback_reason=row["fallback_reason"],
+                identity_revision=row["identity_revision"],
+            )
             plaintext = self._decrypt(
                 row["nonce"],
                 row["ciphertext"],
