@@ -32,6 +32,8 @@ def _normalize_path(value: object) -> str:
     if not isinstance(value, str):
         return ""
     normalized = value.strip().replace("\\", "/")
+    while "//" in normalized:
+        normalized = normalized.replace("//", "/")
     while normalized.startswith("./"):
         normalized = normalized[2:]
     return normalized.lstrip("/")
