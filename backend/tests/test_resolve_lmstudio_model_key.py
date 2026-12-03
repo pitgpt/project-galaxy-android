@@ -33,7 +33,7 @@ def test_accepts_wrapped_listing_and_absolute_model_path():
         "models": [
             model(
                 path="/home/runner/.lmstudio/models/"
-                + EXPECTED_PATH.replace("/", "\\")
+                + EXPECTED_PATH.replace("/", "\\\\")
             )
         ]
     }
@@ -62,8 +62,6 @@ def test_rejects_parent_relative_expected_path():
 
 
 def test_resolves_current_lmstudio_listing_when_model_key_holds_import_path():
-    # llmster listing uses modelKey as the local import identity and need not
-    # include a separate filesystem path field.
     payload = {
         "models": [
             {
@@ -83,3 +81,25 @@ def test_does_not_match_short_alias_to_avoid_ambiguous_model_selection():
 
     with pytest.raises(ValueError, match="found 0"):
         resolve_model_key(payload, EXPECTED_PATH)
+
+
+def test_resolves_lmstudio_normalized_lowercase_gguf_filename():
+    # The current llmster listing returns a lowercase model key and may
+    # normalize the imported GGUF filename while preserving full path identity.
+    normalized_path = (
+        "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/"
+        "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+    )
+    payload = {
+        "models": [
+            {
+                "type": "llm",
+                "modelKey": "qwen2.5-0.5b-instruct",
+                "path": normalized_path,
+                "sizeBytes": 515000000,
+                "architecture": "qwen2",
+            }
+        ]
+    }
+
+    assert resolve_model_key(payload, EXPECTED_PATH) == "qwen2.5-0.5b-instruct"
