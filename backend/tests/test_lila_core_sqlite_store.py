@@ -1428,6 +1428,35 @@ def test_backup_restore_rejects_wrong_key_and_manifest_tampering(tmp_path):
     assert not restored_path.exists()
 
 
+def test_backup_restore_rejects_snapshot_older_than_external_checkpoint(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="checkpoint test", assistant_message="stored safely",
+    ))
+    run(SqliteLilaStore(source_path, KEY).create_backup(backup_path))
+    manifest_path = Path(f"{backup_path}.manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    restored_path = tmp_path / "restored.sqlite3"
+
+    # The checkpoint is supplied by a trusted source external to the backup.
+    # A perfectly valid but older signed snapshot must still be rejected.
+    with pytest.raises(LilaStoreIntegrityError, match="trusted restore checkpoint"):
+        run(SqliteLilaStore.restore_backup(
+            backup_path, restored_path, KEY,
+            minimum_backup_created_at_ms=int(manifest["created_at_ms"]) + 1,
+        ))
+    assert not restored_path.exists()
+
+    # The exact trusted floor remains compatible with ordinary verified restore.
+    restored = run(SqliteLilaStore.restore_backup(
+        backup_path, restored_path, KEY,
+        minimum_backup_created_at_ms=int(manifest["created_at_ms"]),
+    ))
+    assert restored["database_sha256"] == manifest["database_sha256"]
+
+
 def test_backup_restore_rejects_database_tampering_and_never_overwrites(tmp_path):
     source_path = tmp_path / "source.sqlite3"
     backup_path = tmp_path / "backup.sqlite3"
