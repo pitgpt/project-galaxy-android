@@ -5,6 +5,7 @@ import com.pitgpt.galaxy.core.repository.CharacterRepository
 import com.pitgpt.galaxy.core.repository.ConversationRepository
 import com.pitgpt.galaxy.core.repository.MemoryRepository
 import com.pitgpt.galaxy.core.repository.ImageGenerationRequestStore
+import com.pitgpt.galaxy.core.repository.ImagePromptPresetStore
 import com.pitgpt.galaxy.core.usecase.InitializeGalaxy
 import com.pitgpt.galaxy.data.auth.EncryptedGalaxyBackendConfigStore
 import com.pitgpt.galaxy.data.auth.GalaxyBackendConfiguration
@@ -23,6 +24,7 @@ import com.pitgpt.galaxy.data.repository.RoomConversationRepository
 import com.pitgpt.galaxy.data.repository.RoomMemoryRepository
 import com.pitgpt.galaxy.data.repository.RoomGeneratedImageRepository
 import com.pitgpt.galaxy.data.repository.RoomImageGenerationRequestStore
+import com.pitgpt.galaxy.data.repository.RoomImagePromptPresetStore
 import com.pitgpt.galaxy.data.providers.comfyui.ComfyUiJobStore
 import com.pitgpt.galaxy.data.providers.comfyui.RoomComfyUiJobStore
 
@@ -39,6 +41,7 @@ class GalaxyApplication : Application() {
     val mediaStore: EncryptedMediaStore by lazy { EncryptedMediaStore.fromContext(this) }
     val generatedImages by lazy { RoomGeneratedImageRepository(database.generatedImageDao(), mediaStore) }
     val imageGenerationRequests: ImageGenerationRequestStore by lazy { RoomImageGenerationRequestStore(database.imageGenerationRequestDao()) }
+    val imagePromptPresets: ImagePromptPresetStore by lazy { RoomImagePromptPresetStore(database.imagePromptPresetDao()) }
     val comfyUiJobStore: ComfyUiJobStore by lazy { RoomComfyUiJobStore(database.comfyUiJobDao()) }
     private lateinit var backendConfigStore: EncryptedGalaxyBackendConfigStore
     private var activeBackendConfiguration: GalaxyBackendConfiguration? = null
