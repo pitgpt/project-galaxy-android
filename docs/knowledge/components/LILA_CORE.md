@@ -749,3 +749,8 @@ The optional external restore age floor accepts only a non-negative integer time
 The encrypted SQLite provider registry now validates the complete provider payload before store initialization, encryption, or database writes. Required fields, identifier grammar, provider type, endpoint/model string bounds, API-key type and maximum length, timeout range (excluding booleans), chat-only capability shape, and enabled flag are checked at the storage boundary. This complements API-layer validation and prevents direct Core callers from persisting records that later fail authenticated decode/list operations. Invalid input raises a generic validation error without persisting provider data or exposing credential contents. Regression tests cover missing required fields, boolean timeout values, and oversized API keys.
 
 No new dependency or provider protocol was introduced. The validation is a defensive storage-boundary improvement within the existing encrypted owner-scoped provider catalog.
+
+
+## Provider registry strict read validation — 2026-12-04
+
+The encrypted provider registry now rejects boolean `timeout_seconds` values during both pre-persistence validation and authenticated record decoding. Python's bool/int relationship must not allow a malformed encrypted payload to pass the read-side numeric bounds check. Regression coverage injects a correctly authenticated but semantically invalid payload into the test SQLite store and verifies that listing providers fails closed with a sanitized integrity error. This does not alter provider schema, dependencies, owner scoping or endpoint policy.
