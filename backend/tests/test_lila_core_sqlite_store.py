@@ -2094,3 +2094,5 @@ def test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12(tmp_path
         "legacy backup question", "legacy backup answer"
     ]
     assert not list(tmp_path.glob(".*.v12-migrate.tmp"))
+    assert not Path(f"{restored_path}-wal").exists()
+    assert not Path(f"{restored_path}-shm").exists()
