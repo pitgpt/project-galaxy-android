@@ -682,3 +682,10 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - Regression adds the observed lowercased GGUF filename with unchanged repo path and local model key. Existing ambiguous, short-alias, missing-key and path-traversal tests remain.
 - Resolver commit `b73538cf87bfa230c80d8eeaf2ecb225905550af`; test commit `cdc3ed0bcc6c2204d314012662a0ebe04dbafe1d`. New exact-head Backend CI pending. No LM Studio live inference pass is claimed until CI reruns.
 - PR #147 remains OPEN / Draft; main/base unchanged. Android and Windows DEFERRED / NOT TESTED.
+
+
+## LM Studio resolver regression follow-up — 2026-12-03
+
+- Exact-head Backend CI [#47095832732](https://github.com/pitgpt/project-galaxy-android/actions/runs/47095832732) completed FAIL on `cdc3ed0bcc6c2204d314012662a0ebe04dbafe1d`. Backend suite: 433 passed, 4 skipped, 1 failed. The sole regression was `test_accepts_wrapped_listing_and_absolute_model_path`: Windows-style path normalization converted each backslash to a separator but left doubled separators, so full-path suffix matching failed. Live provider steps were skipped after regression failure.
+- Implemented in existing resolver: collapse repeated slash separators after backslash conversion, then retain the current full-path casefold matching and fail-closed ambiguity behavior. No short-alias fallback added.
+- Fix commit: `b7199c69ba40b63b2ede6c791252f2bd028980e9`. Exact-head Backend CI must run on the resulting branch HEAD; no test PASS is claimed until it completes. PR remains OPEN / Draft; Android and Windows DEFERRED / NOT TESTED.
