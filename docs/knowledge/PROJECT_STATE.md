@@ -1,3 +1,12 @@
+## Restore v11 migration follow-up — 2026-12-03 10:45 MSK
+
+- Prior Backend CI run [#47059400048](https://github.com/pitgpt/project-galaxy-android/actions/runs/47059400048) failed on the legacy restore regression: the isolated v11 copy was migrated by the normal store initializer into WAL mode, then rejected by the restore validator which requires a self-contained DELETE-journal artifact.
+- Code repair on the existing PR #147 branch: after synchronous v11→v12 migration, checkpoint the private copy, switch its journal mode back to DELETE, close the connection, and reject migration if WAL checkpoint or journal conversion fails. Check for remaining SQLite WAL/SHM sidecars before validating and publishing.
+- Regression strengthened to assert schema v12, DELETE journal mode, authenticated conversation seal, preserved source backup/manifest, readable restored history, and temporary-copy cleanup.
+- Code commit: `4b96b780df382c8090d72df99e41f4cf12a026e7`; test commit: `fbdfb914c0f8a3fd5157d695426d23f2b72cf5d4`.
+- New exact-head Backend CI has been triggered by the code/test commits. No PASS is claimed until it completes.
+- PR #147 remains OPEN / Draft; main/base unchanged. Android and Windows remain DEFERRED / NOT TESTED.
+
 ## Current live snapshot — 2026-12-03 08:18 MSK
 
 **Latest completed Galaxy Dev Audit available in the repository:** #24 (2026-12-02 20:29–20:32 MSK). A newer completed audit entry was not found. Live refs and current Backend CI were rechecked separately.
