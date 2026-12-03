@@ -2150,7 +2150,7 @@ def test_backup_restore_rejects_invalid_external_checkpoint_values(tmp_path, che
             backup_path, destination_path, KEY,
             minimum_backup_created_at_ms=checkpoint,
         ))
-        assert restored["backup_path"] == str(backup_path)
+        assert restored["restored_path"] == str(destination_path)
         assert destination_path.is_file()
         return
 
