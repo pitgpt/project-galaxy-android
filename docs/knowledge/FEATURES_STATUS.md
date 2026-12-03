@@ -475,3 +475,12 @@ Never advance a feature status just because a branch contains source code. Disti
 Regression suite and authenticated Ollama E2E passed on the code slice; exact-head Backend CI is tracked separately in Actions. Android/Windows remain DEFERRED / NOT TESTED.
 
 **Known limits:** whole-conversation deletion together with its seal, whole-database rollback, and memory-record deletion inventory are not detected by this per-conversation mechanism. Full-chain verification is linear in conversation length.
+
+
+### Lila Core LM Studio provider CI — 2026-12-03
+
+- **Implemented:** Backend CI now loads the verified imported GGUF from its exact LM Studio local file path; it retains the stable OpenAI-compatible API model identifier used by authenticated service E2E.
+- **Backend/Core tested:** the previous run's regression suite, authenticated Ollama and llama.cpp E2E passed; LM Studio install/import/checksum passed, but its listing-based resolver step failed.
+- **Exact-head CI:** pending on the repair workflow/docs commits; previous run #47124407443 is not valid for the new HEAD.
+- **Integrated:** not merged; PR #147 remains OPEN / Draft.
+- **Android / Windows:** DEFERRED / NOT TESTED by user instruction.
