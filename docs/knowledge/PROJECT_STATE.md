@@ -541,3 +541,10 @@ Main remains `fa790c1cfb30111463d469b00d056f107b448db2`; no product PR has been 
 
 
 **Backup compatibility caveat (schema v12):** live SQLite databases at schema v11 migrate to v12, but the current signed-manifest validator still requires `schema_version == 12`. Existing v11 backup artifacts are therefore not yet restore-compatible. The next P0 recovery slice must add authenticated v11 backup migration before publication, preserving no-overwrite semantics.
+
+
+## P0 backup compatibility implementation — 2026-12-03
+
+Draft PR #147 adds authenticated restore-time migration for schema-v11 backup artifacts. The original signed manifest, digest/size, SQLite integrity, schema shape and storage-key check are verified first. Only an exclusive private temporary copy is migrated by the existing v11→v12 store initialization; the source backup is left unchanged. The migrated destination is fully rechecked for v12 schema, encrypted record authentication, transcript chain and seals, then published through the existing atomic no-replace path.
+
+Regression added: `test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12`, covering source immutability, readable restored history, v12 schema/seals and temporary-file cleanup. Exact-head Backend CI is pending; no pass is claimed yet. This does not close store-wide anti-rollback, media/Redis backup or operational restore-drill requirements.
