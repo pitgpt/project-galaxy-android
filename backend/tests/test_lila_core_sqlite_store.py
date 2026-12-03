@@ -2069,6 +2069,7 @@ def test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12(tmp_path
     restored = sqlite3.connect(restored_path)
     try:
         assert restored.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert restored.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
         assert restored.execute(
             "SELECT COUNT(*) FROM lila_conversation_seals"
         ).fetchone()[0] == 1
