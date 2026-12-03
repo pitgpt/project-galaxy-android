@@ -103,6 +103,28 @@ object GalaxyDatabaseFactory {
         }
     }
 
+    internal val MIGRATION_6_7 = object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS image_prompt_presets (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    conversationId TEXT NOT NULL,
+                    characterId TEXT,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    negativePrompt TEXT NOT NULL,
+                    tagsJson TEXT NOT NULL,
+                    favorite INTEGER NOT NULL,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_image_prompt_presets_conversationId_updatedAtEpochMillis ON image_prompt_presets(conversationId, updatedAtEpochMillis)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_image_prompt_presets_characterId_updatedAtEpochMillis ON image_prompt_presets(characterId, updatedAtEpochMillis)")
+        }
+    }
+
     private val encryptor = PlaintextDatabaseEncryptor()
 
     @Volatile
@@ -164,7 +186,7 @@ object GalaxyDatabaseFactory {
                     )
                         .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                         .openHelperFactory(ZeroizingSqlCipherOpenHelperFactory(passphraseProvider))
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                         .build()
                 },
                 openDatabase = { database -> database.openHelper.writableDatabase },

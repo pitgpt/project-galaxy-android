@@ -7,12 +7,14 @@ import com.pitgpt.galaxy.data.local.dao.ComfyUiJobDao
 import com.pitgpt.galaxy.data.local.dao.ConversationMessageDao
 import com.pitgpt.galaxy.data.local.dao.GeneratedImageDao
 import com.pitgpt.galaxy.data.local.dao.ImageGenerationRequestDao
+import com.pitgpt.galaxy.data.local.dao.ImagePromptPresetDao
 import com.pitgpt.galaxy.data.local.dao.MemoryDao
 import com.pitgpt.galaxy.data.local.entity.CharacterEntity
 import com.pitgpt.galaxy.data.local.entity.ComfyUiJobEntity
 import com.pitgpt.galaxy.data.local.entity.ConversationMessageEntity
 import com.pitgpt.galaxy.data.local.entity.GeneratedImageEntity
 import com.pitgpt.galaxy.data.local.entity.ImageGenerationRequestEntity
+import com.pitgpt.galaxy.data.local.entity.ImagePromptPresetEntity
 import com.pitgpt.galaxy.data.local.entity.MemoryEntity
 
 @Database(
@@ -22,9 +24,10 @@ import com.pitgpt.galaxy.data.local.entity.MemoryEntity
         MemoryEntity::class,
         ComfyUiJobEntity::class,
         GeneratedImageEntity::class,
-        ImageGenerationRequestEntity::class
+        ImageGenerationRequestEntity::class,
+        ImagePromptPresetEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class GalaxyDatabase : RoomDatabase() {
@@ -34,4 +37,5 @@ abstract class GalaxyDatabase : RoomDatabase() {
     abstract fun comfyUiJobDao(): ComfyUiJobDao
     abstract fun generatedImageDao(): GeneratedImageDao
     abstract fun imageGenerationRequestDao(): ImageGenerationRequestDao
+    abstract fun imagePromptPresetDao(): ImagePromptPresetDao
 }

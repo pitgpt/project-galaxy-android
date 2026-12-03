@@ -4,12 +4,15 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,6 +31,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pitgpt.galaxy.GalaxyApplication
+import com.pitgpt.galaxy.core.model.ImagePromptPreset
 import com.pitgpt.galaxy.core.model.ImageGenerationRequest
 import com.pitgpt.galaxy.core.model.ImageGenerationState
 import com.pitgpt.galaxy.core.model.ImageGenerationStatus
@@ -333,6 +337,13 @@ internal fun ImageGenerationPanel(
     var statusRetryKey by remember { mutableStateOf(0) }
     var statusNeedsRetry by remember { mutableStateOf(false) }
     var prompt by remember { mutableStateOf("") }
+    var negativePrompt by remember { mutableStateOf("") }
+    var presetTitle by remember { mutableStateOf("") }
+    var presetTags by remember { mutableStateOf("") }
+    var presetSearch by remember { mutableStateOf("") }
+    var promptPresets by remember { mutableStateOf<List<ImagePromptPreset>>(emptyList()) }
+    var presetError by remember { mutableStateOf<String?>(null) }
+    var presetToDelete by remember { mutableStateOf<ImagePromptPreset?>(null) }
     var request by remember { mutableStateOf<ImageGenerationRequest?>(null) }
     var jobId by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<ImageGenerationStatus?>(null) }
@@ -344,6 +355,12 @@ internal fun ImageGenerationPanel(
     var isCancelling by remember { mutableStateOf(false) }
     var isPersisting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(app, conversationId) {
+        try { promptPresets = app.imagePromptPresets.listForConversation(conversationId) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { presetError = "Не удалось загрузить библиотеку промптов." }
+    }
 
     LaunchedEffect(app, provider, characterId, conversationId, retryKey, imageHistoryReady) {
         isRestoring = true
@@ -372,6 +389,7 @@ internal fun ImageGenerationPanel(
                     if (restored != null) {
                         request = restored.request
                         prompt = restored.request.prompt
+                        negativePrompt = restored.request.negativePrompt.orEmpty()
                         if (restored.canResumeSafely) {
                             isPreparedRecovery = true
                             panelError = "Найден сохранённый запрос с устойчивым ID. Его можно безопасно продолжить без создания дубликата."
@@ -438,6 +456,27 @@ internal fun ImageGenerationPanel(
         }
     }
 
+    presetToDelete?.let { selected ->
+        AlertDialog(
+            onDismissRequest = { presetToDelete = null },
+            title = { Text("Удалить пресет?") },
+            text = { Text("Пресет «${selected.title}» будет удалён из этой библиотеки.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        try {
+                            app.imagePromptPresets.delete(selected.id, conversationId)
+                            promptPresets = app.imagePromptPresets.listForConversation(conversationId)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { presetError = "Не удалось удалить пресет." }
+                        finally { presetToDelete = null }
+                    }
+                }) { Text("Удалить") }
+            },
+            dismissButton = { TextButton(onClick = { presetToDelete = null }) { Text("Отмена") } }
+        )
+    }
+
     Column(
         modifier = modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -458,15 +497,86 @@ internal fun ImageGenerationPanel(
         }
         OutlinedTextField(
             value = prompt,
-            onValueChange = { value ->
-                if (value.length <= ImageGenerationRequest.MAX_PROMPT_LENGTH) prompt = value
-            },
+            onValueChange = { value -> if (value.length <= ImageGenerationRequest.MAX_PROMPT_LENGTH) prompt = value },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Описание изображения") },
             minLines = 3,
             maxLines = 5,
             enabled = providerConfigured && request == null && !isSubmitting && !isRestoring
         )
+        OutlinedTextField(
+            value = negativePrompt,
+            onValueChange = { value -> if (value.length <= ImageGenerationRequest.MAX_PROMPT_LENGTH) negativePrompt = value },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Negative prompt (необязательно)") },
+            minLines = 2,
+            maxLines = 4,
+            enabled = providerConfigured && request == null && !isSubmitting && !isRestoring
+        )
+        Text("БИБЛИОТЕКА ПРОМПТОВ", fontSize = 13.sp)
+        OutlinedTextField(
+            value = presetTitle,
+            onValueChange = { if (it.length <= ImagePromptPreset.MAX_TITLE_LENGTH) presetTitle = it },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("Название пресета") }, enabled = request == null && !isSubmitting
+        )
+        OutlinedTextField(
+            value = presetTags, onValueChange = { presetTags = it.take(640) },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("Теги через запятую (необязательно)") }, enabled = request == null && !isSubmitting
+        )
+        Button(
+            enabled = prompt.isNotBlank() && presetTitle.isNotBlank() && request == null && !isSubmitting,
+            onClick = {
+                val now = System.currentTimeMillis()
+                val tags = presetTags.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() }
+                try {
+                    val preset = ImagePromptPreset(
+                        id = UUID.randomUUID().toString(), conversationId = conversationId, characterId = characterId,
+                        title = presetTitle.trim(), prompt = prompt.trim(), negativePrompt = negativePrompt.trim(),
+                        tags = tags, createdAtEpochMillis = now, updatedAtEpochMillis = now
+                    )
+                    scope.launch {
+                        try {
+                            app.imagePromptPresets.save(preset)
+                            promptPresets = app.imagePromptPresets.listForConversation(conversationId)
+                            presetTitle = ""; presetError = "Пресет сохранён."
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { presetError = "Не удалось сохранить пресет. Проверь название, длину промптов и теги." }
+                    }
+                } catch (_: IllegalArgumentException) {
+                    presetError = "Проверь название, длину промптов и теги (не более 20)."
+                }
+            }
+        ) { Text("СОХРАНИТЬ ПРОМПТЫ") }
+        OutlinedTextField(
+            value = presetSearch, onValueChange = { presetSearch = it.take(100) },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("Поиск по названию и тегам") }
+        )
+        promptPresets.filter { preset ->
+            val query = presetSearch.trim()
+            query.isEmpty() || preset.title.contains(query, ignoreCase = true) || preset.tags.any { it.contains(query, ignoreCase = true) }
+        }.forEach { preset ->
+            Text("${preset.title}${if (preset.favorite) " ★" else ""}", fontSize = 12.sp)
+            if (preset.tags.isNotEmpty()) Text(preset.tags.joinToString(" · "), fontSize = 10.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(enabled = request == null && !isSubmitting, onClick = {
+                    prompt = preset.prompt; negativePrompt = preset.negativePrompt; presetError = "Пресет применён."
+                }) { Text("ПРИМЕНИТЬ") }
+                TextButton(enabled = request == null && !isSubmitting, onClick = {
+                    scope.launch {
+                        try {
+                            app.imagePromptPresets.save(preset.copy(favorite = !preset.favorite, updatedAtEpochMillis = System.currentTimeMillis()))
+                            promptPresets = app.imagePromptPresets.listForConversation(conversationId)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { presetError = "Не удалось обновить избранное." }
+                    }
+                }) { Text(if (preset.favorite) "УБРАТЬ ИЗ ИЗБРАННОГО" else "В ИЗБРАННОЕ") }
+                TextButton(enabled = request == null && !isSubmitting, onClick = { presetToDelete = preset }) { Text("УДАЛИТЬ") }
+            }
+        }
+        presetError?.let { Text(it, fontSize = 11.sp) }
         Button(
             enabled = providerConfigured && prompt.isNotBlank() && request == null && !isSubmitting && !isRestoring,
             onClick = {
@@ -477,6 +587,7 @@ internal fun ImageGenerationPanel(
                         conversationId = conversationId,
                         characterId = characterId,
                         prompt = prompt.trim(),
+                        negativePrompt = negativePrompt.trim().takeIf { it.isNotEmpty() },
                         preferredMimeType = "image/png",
                         width = 1024,
                         height = 1024,
