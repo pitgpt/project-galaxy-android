@@ -250,14 +250,25 @@ jobs:
           timeout 600 "$lms_bin" import "$model_file" \
             --user-repo "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF" \
             --copy --yes
-          # llmster 0.1.2 copies the verified GGUF to the documented model
-          # directory, but its `lms ls --json` listing may omit the full path
-          # identity consumed by our resolver. Load the exact imported file
-          # directly instead of guessing a model key from an incomplete listing.
-          imported_model="$HOME/.lmstudio/models/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
-          test -s "$imported_model"
-          timeout 600 "$lms_bin" load "$imported_model" \
-            --gpu off --context-length 2048 --identifier qwen2.5-0.5b-lmstudio
+          # llmster 0.1.2 imports the verified GGUF but exposes a normalized
+          # local model key (qwen2.5-0.5b-instruct), not its absolute path.
+          # Passing the path to lms load opens an interactive selector; use the
+          # exact key observed in the listing and fail if it is not present.
+          model_key="qwen2.5-0.5b-instruct"
+          "$lms_bin" ls --json > "$RUNNER_TEMP/lila-lmstudio-list.json"
+          python - "$RUNNER_TEMP/lila-lmstudio-list.json" "$model_key" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          listing = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          entries = listing if isinstance(listing, list) else listing.get("models", listing.get("data", []))
+          keys = [item.get("modelKey") or item.get("key") or item.get("displayName") for item in entries if isinstance(item, dict)]
+          if keys.count(sys.argv[2]) != 1:
+              print(f"Expected exactly one LM Studio model key {sys.argv[2]!r}; got {keys!r}", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+          timeout 600 "$lms_bin" load "$model_key" \
+            --gpu off --context-length 2048 --identifier qwen2.5-0.5b-lmstudio --yes
           "$lms_bin" server start --bind 127.0.0.1 --port 1234 \
             > "$RUNNER_TEMP/lila-lmstudio-server.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/lila-lmstudio-server.pid"
