@@ -713,3 +713,12 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - Added a second, fresh SQLite connection to checkpoint the isolated migration copy and reassert `journal_mode=DELETE` after the migration connection closes; sidecars are removed before authenticated verification and publication.
 - Extended the existing v11 restore regression to assert that the published restored database has no `-wal` or `-shm` sidecars. Signed source backup and manifest remain immutable.
 - Fix commits: `e9e19659` (restore finalization), `73d1cc6b` (sidecar regression). New exact-head Backend CI required; no PASS is claimed yet. Android/Windows remain DEFERRED / NOT TESTED.
+
+
+## LM Studio headless CI model loading — 2026-12-03
+
+- Exact-head Backend CI [#47124407443](https://github.com/pitgpt/project-galaxy-android/actions/runs/47124407443) failed only in the LM Studio setup step after the pinned llmster install, GGUF download, SHA-256 verification and import all succeeded. The resolver saw zero entries matching the imported repository-relative path in `lms ls --json`; Ollama, llama.cpp and the full regression suite had already passed in that run.
+- LM Studio's documented CLI supports loading a local model by its file path. The CI now validates the exact copied file under the LM Studio models directory and passes that absolute path to `lms load`, assigning the same stable API identifier for the authenticated E2E. This avoids inferring a loadable key from a listing format that did not expose the expected path identity.
+- The standalone resolver remains strict and regression-tested: full-path matching is case-insensitive, short aliases do not match, and duplicate matches fail closed. The change is confined to the headless CI harness, not provider selection or Core runtime behavior.
+- New code/workflow HEAD requires exact-head Backend CI. No result from run #47124407443 is transferred to the repair commit.
+- Android and Windows remain **DEFERRED / NOT TESTED**.
