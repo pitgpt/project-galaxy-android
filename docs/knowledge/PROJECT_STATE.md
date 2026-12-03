@@ -567,3 +567,11 @@ Regression added: `test_restore_authenticated_v11_backup_migrates_isolated_copy_
 - Fix `1e21ed3` uses the existing `_ensure_initialized_sync()` from the restore worker thread, then verifies schema v12, encrypted records and transcript seals before publication. The existing v11 restore regression covers preservation of source backup/manifest and restored conversation history.
 - New exact-head Backend CI for `1e21ed3` has not been surfaced yet; Backend/Core tested and exact-head CI are therefore PENDING, not PASS.
 - No merge, main/base update, deployment, release, permission, protection or secret changes. Android and Windows remain DEFERRED / NOT TESTED.
+
+
+## LM Studio CI repair — 2026-12-03
+
+- Latest relevant Backend CI run [#47084597811](https://github.com/pitgpt/project-galaxy-android/actions/runs/47084597811) is terminal failure. Regression suite and authenticated Ollama/llama.cpp E2E passed; LM Studio import succeeded but resolver failed because llmster normalized GGUF filename casing.
+- Implemented exact full-path casefold matching in existing LM Studio resolver and added a regression fixture with lowercase GGUF filename. Short aliases and ambiguous matches still fail closed.
+- Code `b73538cf87bfa230c80d8eeaf2ecb225905550af`; test `cdc3ed0bcc6c2204d314012662a0ebe04dbafe1d`; component KB `7bfc0d939b874a9c5454150068971c0b41964537`. Exact-head Backend CI pending.
+- PR #147 remains OPEN / Draft. Main/base unchanged. Android and Windows DEFERRED / NOT TESTED.
