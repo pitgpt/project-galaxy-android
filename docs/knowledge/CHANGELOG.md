@@ -638,3 +638,10 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Added a second, fresh SQLite connection to checkpoint the isolated migration copy and reassert `journal_mode=DELETE` after the migration connection closes; sidecars are removed before authenticated verification and publication.
 - Extended the existing v11 restore regression to assert that the published restored database has no `-wal` or `-shm` sidecars. Signed source backup and manifest remain immutable.
 - Fix commits: `e9e19659` (restore finalization), `73d1cc6b` (sidecar regression). New exact-head Backend CI required; no PASS is claimed yet. Android/Windows remain DEFERRED / NOT TESTED.
+
+
+## 2026-12-03 — LM Studio headless CI repair
+
+- Updated the Lila Core Backend CI setup to load the already-imported, checksum-verified GGUF by its exact LM Studio models-directory path, rather than deriving a CLI load key from a JSON listing that omitted the expected full path.
+- Root cause and evidence recorded in `docs/knowledge/components/LILA_CORE.md`. Regression suite, Ollama and llama.cpp passed in failed run #47124407443; the LM Studio setup step alone failed. Exact-head CI for the repair is pending.
+- No Core runtime/provider contract changed; Android/Windows remain DEFERRED / NOT TESTED.
