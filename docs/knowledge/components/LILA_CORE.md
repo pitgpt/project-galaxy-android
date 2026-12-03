@@ -662,3 +662,14 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - Existing `backend/scripts/resolve_lmstudio_model_key.py` now checks exact repository-relative identity in `path`, `modelKey`, `model_key`, `key`, or `id`, while still requiring one unique match and never guessing from a short model alias.
 - Regression adds current-style wrapped `models` JSON with `modelKey` as the imported path and a negative short-alias-only case. This is a focused resolver/test slice; live LM Studio inference remains unverified until exact-head CI reruns.
 - Commits: resolver `e43db30d471c386d473ac82d131478087b0f5203`; tests `5d064238ae70fe47f2ac4ab3df885509927ef5ff`. No Android/Windows tests, merge or main change.
+
+
+## LM Studio model-key resolver repair — exact-head Backend CI PASS — 2026-12-03
+
+- The resolver regression commit `5d064238ae70fe47f2ac4ab3df885509927ef5ff` is validated by Backend CI run [#47077911091](https://github.com/pitgpt/project-galaxy-android/actions/runs/47077911091), terminal **success**.
+- GitHub job `144153889755` completed all 19 functional steps successfully: pinned Python dependencies, Compose validation/backend image build, Compose secret-file contract, persistent volume recreation, complete backend regression suite, ephemeral Redis, authenticated Ollama production-composition E2E, pinned llama.cpp build/authenticated E2E, verified LM Studio llmster install/model load, and authenticated LM Studio production-composition E2E.
+- LM Studio logs confirm imported model key resolution to the local key, model loaded successfully, then authenticated Core E2E passed. The test reports **1 passed, 1 skipped** for the provider-parameterized file (llama.cpp case is skipped in that LM Studio-specific invocation; its separate job passes).
+- This run validates code/test HEAD `5d064238...`; the branch Knowledge Base blob currently includes later docs-only commits. No claim is made that every subsequent branch commit was itself the CI checkout SHA.
+- The resolver now rejects short aliases, missing keys and ambiguous imported path matches; regression coverage includes current llmster JSON where `modelKey` itself carries import identity.
+- P0 acceptance remains OPEN: live cloud OpenAI-compatible provider acceptance, store-wide anti-rollback/authenticated inventory, and operational full recovery remain unproven. Local provider E2E is not cloud acceptance.
+- PR #147 stays OPEN / Draft; main/base unchanged. Android and Windows remain **DEFERRED / NOT TESTED**.
