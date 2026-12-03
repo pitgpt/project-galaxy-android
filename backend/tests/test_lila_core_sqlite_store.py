@@ -2073,6 +2073,17 @@ def test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12(tmp_path
         assert restored.execute(
             "SELECT COUNT(*) FROM lila_conversation_seals"
         ).fetchone()[0] == 1
+        # Schema v12 restore must preserve v11 authenticated provider/model
+        # provenance while rebuilding the transcript chain.
+        assert restored.execute(
+            "SELECT COUNT(*) FROM lila_turn_metadata"
+        ).fetchone()[0] == 1
+        metadata_mac = restored.execute(
+            "SELECT turn_metadata_mac FROM lila_messages "
+            "WHERE role='assistant' AND turn_metadata_mac IS NOT NULL"
+        ).fetchone()
+        assert metadata_mac is not None
+        assert len(bytes(metadata_mac[0])) == 32
     finally:
         restored.close()
     page, cursor = run(SqliteLilaStore(restored_path, KEY).load_conversation_page(
