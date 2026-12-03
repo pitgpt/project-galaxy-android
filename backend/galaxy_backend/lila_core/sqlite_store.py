@@ -372,6 +372,7 @@ class SqliteLilaStore:
                     pass
                 raise
 
+        restore_digest, restore_size = cls._sha256_file(restore_source)
         parent = destination_path.parent
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         cls._validate_private_directory(parent)
@@ -386,7 +387,7 @@ class SqliteLilaStore:
             0o600,
         )
         try:
-            cls._copy_file_to_descriptor(backup_path, descriptor)
+            cls._copy_file_to_descriptor(restore_source, descriptor)
             os.fchmod(descriptor, 0o600)
             os.fsync(descriptor)
         finally:
@@ -395,7 +396,7 @@ class SqliteLilaStore:
         try:
             cls._validate_private_regular_file(temporary_restore)
             restored_digest, restored_size = cls._sha256_file(temporary_restore)
-            if restored_size != size or not hmac.compare_digest(restored_digest, digest):
+            if restored_size != restore_size or not hmac.compare_digest(restored_digest, restore_digest):
                 raise LilaStoreIntegrityError("Restored Lila database failed digest validation")
             cls._verify_backup_database(temporary_restore, expected_key_check)
             verifier._verify_encrypted_records_sync(temporary_restore)
@@ -412,6 +413,11 @@ class SqliteLilaStore:
                 temporary_restore.unlink()
             except FileNotFoundError:
                 pass
+            if migration_copy is not None:
+                try:
+                    migration_copy.unlink()
+                except FileNotFoundError:
+                    pass
 
         return {
             "format": str(manifest["format"]),
