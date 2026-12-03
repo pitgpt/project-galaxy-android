@@ -630,3 +630,11 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 - Fix commit [`1e21ed3`](https://github.com/pitgpt/project-galaxy-android/commit/1e21ed326590ad5fb211e534328ea308b2d3c0c4) invokes the existing synchronous `_ensure_initialized_sync()` on the isolated migration copy. This preserves the async public API, keeps migration work off the event loop, and lets the existing verification prove schema v12 before restore publication.
 - The existing regression `test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12` directly exercises this path, asserts the original signed artifact remains unchanged, checks v12 seals and readable history, and checks temporary migration cleanup.
 - New exact-head Backend CI on `1e21ed3` is not yet available at this update. No test PASS is claimed for this fix commit. Android/Windows remain DEFERRED / NOT TESTED.
+
+
+## 2026-12-03 — finalize isolated v11 restore WAL
+
+- Exact-head Backend CI [#47059400048](https://github.com/pitgpt/project-galaxy-android/actions/runs/47059400048) failed on `1e21ed3`: 430 passed, 4 skipped, 1 failed. The legacy-v11 migration correctly reached schema 12, but the subsequent single-file verifier observed WAL mode after migration initialization.
+- Added a second, fresh SQLite connection to checkpoint the isolated migration copy and reassert `journal_mode=DELETE` after the migration connection closes; sidecars are removed before authenticated verification and publication.
+- Extended the existing v11 restore regression to assert that the published restored database has no `-wal` or `-shm` sidecars. Signed source backup and manifest remain immutable.
+- Fix commits: `e9e19659` (restore finalization), `73d1cc6b` (sidecar regression). New exact-head Backend CI required; no PASS is claimed yet. Android/Windows remain DEFERRED / NOT TESTED.
