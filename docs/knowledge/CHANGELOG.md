@@ -614,3 +614,11 @@ Initial snapshot base: main commit fa790c1cfb30111463d469b00d056f107b448db2.
 
 - Corrected the root README so SQLCipher/Keystore, Gradle Wrapper and Redis-backed Lila Core turn limiting are described as present in the Draft integration chain but not merged into main.
 - Replaced the stale architecture claim that rollback is device/inode-scoped; published backup/restore destinations are now preserved after uncertain publication rather than removed through a pathname check/unlink sequence.
+
+
+## 2026-12-03 — fix legacy v11 backup restore migration invocation
+
+- Exact-head Backend CI [#47048698769](https://github.com/pitgpt/project-galaxy-android/actions/runs/47048698769) exposed that `_restore_backup_sync()` called async `initialize()` without awaiting it while running in a worker thread. The coroutine never ran, so the copied v11 database remained schema 11 and the subsequent v12 verifier correctly rejected it. Suite result: 430 passed, 4 skipped, 1 failed; warning also reported the un-awaited coroutine.
+- Fix commit [`1e21ed3`](https://github.com/pitgpt/project-galaxy-android/commit/1e21ed326590ad5fb211e534328ea308b2d3c0c4) invokes the existing synchronous `_ensure_initialized_sync()` on the isolated migration copy. This preserves the async public API, keeps migration work off the event loop, and lets the existing verification prove schema v12 before restore publication.
+- The existing regression `test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12` directly exercises this path, asserts the original signed artifact remains unchanged, checks v12 seals and readable history, and checks temporary migration cleanup.
+- New exact-head Backend CI on `1e21ed3` is not yet available at this update. No test PASS is claimed for this fix commit. Android/Windows remain DEFERRED / NOT TESTED.
