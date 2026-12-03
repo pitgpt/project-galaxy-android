@@ -250,14 +250,13 @@ jobs:
           timeout 600 "$lms_bin" import "$model_file" \
             --user-repo "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF" \
             --copy --yes
-          model_listing="$RUNNER_TEMP/lila-lmstudio-local-models.json"
-          "$lms_bin" ls --json > "$model_listing"
-          test -s "$model_listing"
-          model_key="$(python scripts/resolve_lmstudio_model_key.py \
-            "$model_listing" \
-            "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")"
-          printf 'Resolved imported LM Studio local model key: %s\\n' "$model_key"
-          timeout 600 "$lms_bin" load "$model_key" \
+          # llmster 0.1.2 copies the verified GGUF to the documented model
+          # directory, but its `lms ls --json` listing may omit the full path
+          # identity consumed by our resolver. Load the exact imported file
+          # directly instead of guessing a model key from an incomplete listing.
+          imported_model="$HOME/.lmstudio/models/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+          test -s "$imported_model"
+          timeout 600 "$lms_bin" load "$imported_model" \
             --gpu off --context-length 2048 --identifier qwen2.5-0.5b-lmstudio
           "$lms_bin" server start --bind 127.0.0.1 --port 1234 \
             > "$RUNNER_TEMP/lila-lmstudio-server.log" 2>&1 &
