@@ -1,3 +1,11 @@
+## 2026-12-03 — preserve authenticated provenance across legacy restore
+
+- Extended the existing schema-v11-to-v12 backup/restore regression to assert the restored assistant turn retains its provider/model metadata row and the 32-byte turn-metadata HMAC, alongside the rebuilt transcript seal and original conversation messages.
+- This guards against a migration that restores readable history but silently drops authenticated model-selection provenance.
+- Test commit: [fe41cb52](https://github.com/pitgpt/project-galaxy-android/commit/fe41cb52d1e59da4c4ab28ff80d3727ae6313978).
+- Exact-head Backend CI on the new test commit is pending; prior runs on the preceding code/test SHAs are not transferred.
+- PR #147 remains OPEN / Draft. Android and Windows remain DEFERRED / NOT TESTED.
+
 ## 2026-12-03 — Authenticated transcript completeness
 
 - Added SQLite schema v12 per-conversation HMAC chains and authenticated transcript heads.
