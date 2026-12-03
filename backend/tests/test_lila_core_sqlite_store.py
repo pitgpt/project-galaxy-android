@@ -2160,3 +2160,42 @@ def test_backup_restore_rejects_invalid_external_checkpoint_values(tmp_path, che
             minimum_backup_created_at_ms=checkpoint,
         ))
     assert not destination_path.exists()
+
+
+@pytest.mark.parametrize(
+    "invalid_provider",
+    [
+        {"provider_id": "bad-provider", "provider_type": "local"},
+        {
+            "provider_id": "bad-provider",
+            "provider_type": "local",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model_id": "model-a",
+            "api_key": None,
+            "timeout_seconds": True,
+            "capabilities": ["chat"],
+            "enabled": True,
+        },
+        {
+            "provider_id": "bad-provider",
+            "provider_type": "local",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model_id": "model-a",
+            "api_key": "x" * 4097,
+            "timeout_seconds": 30,
+            "capabilities": ["chat"],
+            "enabled": True,
+        },
+    ],
+)
+def test_save_provider_rejects_malformed_payload_before_store_initialization(
+    tmp_path, invalid_provider
+):
+    path = tmp_path / "provider-validation.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+
+    with pytest.raises(ValueError, match="Provider configuration fields are invalid"):
+        run(store.save_provider(principal_id="owner-a", provider=invalid_provider))
+
+    # Validation must happen before DB initialization or a ciphertext record is written.
+    assert not path.exists()
