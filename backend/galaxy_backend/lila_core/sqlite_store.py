@@ -4291,6 +4291,7 @@ class SqliteLilaStore:
                     payload.get("api_key") is not None
                     and not isinstance(payload.get("api_key"), str)
                 )
+                or isinstance(payload.get("timeout_seconds"), bool)
                 or not isinstance(payload.get("timeout_seconds"), (int, float))
                 or not 1 <= float(payload["timeout_seconds"]) <= 120
                 or payload.get("capabilities") != ["chat"]
