@@ -4218,6 +4218,39 @@ class SqliteLilaStore:
 
     _MAX_PROVIDERS_PER_OWNER = 20
 
+    @staticmethod
+    def _validate_provider_for_storage(provider: dict[str, object]) -> str:
+        """Reject malformed provider records before encrypting or persisting them."""
+        required = {
+            "provider_id", "provider_type", "base_url", "model_id", "api_key",
+            "timeout_seconds", "capabilities", "enabled",
+        }
+        provider_id = provider.get("provider_id")
+        if (
+            not required.issubset(provider)
+            or not isinstance(provider_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", provider_id)
+            or provider.get("provider_type") not in {"cloud", "local"}
+            or not isinstance(provider.get("base_url"), str)
+            or not 1 <= len(provider["base_url"]) <= 2048
+            or not isinstance(provider.get("model_id"), str)
+            or not 1 <= len(provider["model_id"]) <= 256
+            or (
+                provider.get("api_key") is not None
+                and (
+                    not isinstance(provider.get("api_key"), str)
+                    or len(provider["api_key"]) > 4096
+                )
+            )
+            or not isinstance(provider.get("timeout_seconds"), (int, float))
+            or isinstance(provider.get("timeout_seconds"), bool)
+            or not 1 <= float(provider["timeout_seconds"]) <= 120
+            or provider.get("capabilities") != ["chat"]
+            or not isinstance(provider.get("enabled"), bool)
+        ):
+            raise ValueError("Provider configuration fields are invalid")
+        return provider_id
+
     def _decode_provider(
         self,
         owner_key: str,
@@ -4284,9 +4317,9 @@ class SqliteLilaStore:
         """Encrypt and save one provider. Return True when a new record was created."""
         if not isinstance(provider, dict):
             raise ValueError("provider configuration must be an object")
-        await self.initialize()
-        provider_id = provider.get("provider_id")
+        provider_id = self._validate_provider_for_storage(provider)
         provider_key = self._resource_key("provider", provider_id, 64)
+        await self.initialize()
         owner_key = self._owner_key(principal_id)
         payload = bytearray(
             json.dumps(provider, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
