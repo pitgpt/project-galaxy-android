@@ -730,3 +730,10 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - Updated the CI harness to parse the installed model listing, require exactly one occurrence of that exact normalized key, then load it headlessly and assign the stable Core E2E identifier. No runtime provider resolver or model selection behavior changed.
 - Workflow fix commit: `ec38f02de2530368809bb8ca83e69088b9b30df1`. The resulting branch HEAD needs a new exact-head Backend CI run; no PASS is claimed until it finishes.
 - PR #147 remains OPEN / Draft; main/base unchanged. Android and Windows remain **DEFERRED / NOT TESTED**.
+
+
+## Trusted restore age floor — 2026-12-03
+
+The existing SQLite restore API now accepts optional `minimum_backup_created_at_ms`. When supplied by a trusted monotonic checkpoint external to the backup artifact, restore rejects a correctly signed snapshot whose manifest creation time predates that floor, before any destination is published. Invalid checkpoint values fail closed. The option is intentionally optional for backward compatibility; a timestamp kept only inside the same SQLite database/manifest is not an independent anti-rollback authority. Regression test `test_backup_restore_rejects_snapshot_older_than_external_checkpoint` verifies rejection of an older valid snapshot, no destination publication on rejection, and successful restore at the exact trusted floor. This is a restore-policy primitive, not a complete checkpoint service or whole-store rollback guarantee until the production composition root supplies and durably advances an external trusted checkpoint.
+
+Implemented in Draft PR #147; exact-head Backend CI pending. Android and Windows remain DEFERRED / NOT TESTED.
