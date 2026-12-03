@@ -54,8 +54,21 @@ def resolve_model_key(payload: object, expected_path: str) -> str:
         if item.get("isEmbedding") is True or item.get("is_embedding") is True:
             continue
 
-        model_path = _normalize_path(item.get("path"))
-        if model_path != expected and not model_path.endswith("/" + expected):
+        # Current llmster JSON listings expose import identity in modelKey;
+        # older/mock listings may instead provide a filesystem path. Either may
+        # be absent, so match the exact repository-relative path across fields.
+        identity_values = (
+            item.get("path"),
+            item.get("modelKey"),
+            item.get("model_key"),
+            item.get("key"),
+            item.get("id"),
+        )
+        identities = tuple(_normalize_path(value) for value in identity_values)
+        if not any(
+            identity == expected or identity.endswith("/" + expected)
+            for identity in identities
+        ):
             continue
 
         model_key = item.get("modelKey") or item.get("model_key") or item.get("key")
