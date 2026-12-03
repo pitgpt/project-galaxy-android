@@ -742,3 +742,10 @@ Implemented in Draft PR #147; exact-head Backend CI pending. Android and Windows
 ### Restore checkpoint input validation
 
 The optional external restore age floor accepts only a non-negative integer timestamp; booleans, negative values, floats and string coercions are rejected before restore work begins. Omitting the floor (None) remains the backward-compatible path and does not provide rollback protection. Regression coverage validates these type/range boundaries and asserts invalid values never publish a restore destination. The floor is still only as trustworthy as the external checkpoint source supplied by the caller; this API does not create or persist that source.
+
+
+## Provider registry input validation — 2026-12-04
+
+The encrypted SQLite provider registry now validates the complete provider payload before store initialization, encryption, or database writes. Required fields, identifier grammar, provider type, endpoint/model string bounds, API-key type and maximum length, timeout range (excluding booleans), chat-only capability shape, and enabled flag are checked at the storage boundary. This complements API-layer validation and prevents direct Core callers from persisting records that later fail authenticated decode/list operations. Invalid input raises a generic validation error without persisting provider data or exposing credential contents. Regression tests cover missing required fields, boolean timeout values, and oversized API keys.
+
+No new dependency or provider protocol was introduced. The validation is a defensive storage-boundary improvement within the existing encrypted owner-scoped provider catalog.
