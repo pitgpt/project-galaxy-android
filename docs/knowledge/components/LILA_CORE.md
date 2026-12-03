@@ -1,3 +1,11 @@
+## Recent-history provenance integrity — 2026-12-03
+
+- Code commit `ac20e07a9d87e2e51623775a538e9850f4bf3fbd` restores verification of the schema-v11 assistant turn-metadata HMAC in `load_recent_messages`, the bounded recent-history path used independently of paginated history.
+- The query now joins `lila_messages` with `lila_turn_metadata` and validates presence, owner/conversation/assistant-sequence binding, provider/model, fallback provenance and identity revision before decrypting/returning the message.
+- Regression commit `f3293656d150264e0b1fff76b4394e65eb154bd5` adds a test that tampers the persisted model ID while leaving message ciphertext intact, then asserts recent-history retrieval fails closed with `LilaStoreIntegrityError`.
+- This closes a read-path gap: paginated history already verified the MAC, but recent history previously checked only the transcript chain and AEAD message payload, allowing unauthenticated turn metadata to pass through that route.
+- The test and code are implemented in the existing OPEN / Draft PR #147. Exact-head Backend CI on `f3293656d150264e0b1fff76b4394e65eb154bd5` has not yet been observed; no test pass is claimed.
+
 ## SQLite backup/restore publication cleanup — 2026-12-02
 
 - Draft PR #147 code commit `53344d37a9110bea9fe9eacd8a16c5f5d2741680` removes pathname-based rollback deletion after a hard-link publication.
