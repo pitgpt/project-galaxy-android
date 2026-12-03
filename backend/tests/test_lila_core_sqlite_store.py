@@ -2125,3 +2125,38 @@ def test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12(tmp_path
     assert not list(tmp_path.glob(".*.v12-migrate.tmp"))
     assert not Path(f"{restored_path}-wal").exists()
     assert not Path(f"{restored_path}-shm").exists()
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    (True, False, -1, 1.5, "123", None),
+)
+def test_backup_restore_rejects_invalid_external_checkpoint_values(tmp_path, checkpoint):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    destination_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="checkpoint-owner",
+        conversation_id="checkpoint-chat",
+        user_message="checkpoint validation",
+        assistant_message="checkpoint is typed",
+    ))
+    run(store.create_backup(backup_path))
+
+    if checkpoint is None:
+        # None is the documented compatibility mode: no trusted floor supplied.
+        restored = run(SqliteLilaStore.restore_backup(
+            backup_path, destination_path, KEY,
+            minimum_backup_created_at_ms=checkpoint,
+        ))
+        assert restored["backup_path"] == str(backup_path)
+        assert destination_path.is_file()
+        return
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        run(SqliteLilaStore.restore_backup(
+            backup_path, destination_path, KEY,
+            minimum_backup_created_at_ms=checkpoint,
+        ))
+    assert not destination_path.exists()
