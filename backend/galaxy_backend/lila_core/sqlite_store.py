@@ -366,6 +366,36 @@ class SqliteLilaStore:
                 # initializer here; the async wrapper would create an un-awaited
                 # coroutine and leave the legacy schema unmigrated.
                 migrated._ensure_initialized_sync()
+                # Initialization uses WAL for live stores. A restored artifact
+                # must remain a self-contained single-file database, so checkpoint
+                # the isolated migration copy and switch it back to DELETE mode
+                # before validating or publishing it.
+                migration_connection = sqlite3.connect(
+                    str(migration_copy), timeout=5.0, isolation_level=None
+                )
+                try:
+                    checkpoint = migration_connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if checkpoint is not None and int(checkpoint[0]) != 0:
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration could not checkpoint its database"
+                        )
+                    journal_mode = str(
+                        migration_connection.execute(
+                            "PRAGMA journal_mode=DELETE"
+                        ).fetchone()[0]
+                    ).lower()
+                    if journal_mode != "delete":
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration is not a single-file database"
+                        )
+                finally:
+                    migration_connection.close()
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{migration_copy}{suffix}")
+                    if os.path.lexists(sidecar):
+                        sidecar.unlink()
                 cls._verify_backup_database(migration_copy, expected_key_check)
                 migrated._verify_encrypted_records_sync(migration_copy)
                 verifier = migrated
