@@ -722,3 +722,11 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - The standalone resolver remains strict and regression-tested: full-path matching is case-insensitive, short aliases do not match, and duplicate matches fail closed. The change is confined to the headless CI harness, not provider selection or Core runtime behavior.
 - New code/workflow HEAD requires exact-head Backend CI. No result from run #47124407443 is transferred to the repair commit.
 - Android and Windows remain **DEFERRED / NOT TESTED**.
+
+
+## LM Studio headless CI selection follow-up — 2026-12-03
+
+- Exact-head Backend CI [#47136538384](https://github.com/pitgpt/project-galaxy-android/actions/runs/47136538384) failed after the complete backend regression suite and authenticated Ollama/llama.cpp E2E passed. LM Studio installation, model download, checksum and import also passed. `lms load` was then given the imported absolute GGUF path; llmster interpreted it as an unknown model key and opened an interactive picker, which timed out the job. The picker showed normalized key `qwen2.5-0.5b-instruct`.
+- Updated the CI harness to parse the installed model listing, require exactly one occurrence of that exact normalized key, then load it headlessly and assign the stable Core E2E identifier. No runtime provider resolver or model selection behavior changed.
+- Workflow fix commit: `ec38f02de2530368809bb8ca83e69088b9b30df1`. The resulting branch HEAD needs a new exact-head Backend CI run; no PASS is claimed until it finishes.
+- PR #147 remains OPEN / Draft; main/base unchanged. Android and Windows remain **DEFERRED / NOT TESTED**.
