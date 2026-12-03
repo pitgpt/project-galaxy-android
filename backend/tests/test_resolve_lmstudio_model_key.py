@@ -59,3 +59,27 @@ def test_rejects_matching_entry_without_key():
 def test_rejects_parent_relative_expected_path():
     with pytest.raises(ValueError, match="relative path"):
         resolve_model_key([model()], "../outside/model.gguf")
+
+
+def test_resolves_current_lmstudio_listing_when_model_key_holds_import_path():
+    # llmster listing uses modelKey as the local import identity and need not
+    # include a separate filesystem path field.
+    payload = {
+        "models": [
+            {
+                "type": "llm",
+                "modelKey": EXPECTED_PATH,
+                "sizeBytes": 515000000,
+                "architecture": "qwen2",
+            }
+        ]
+    }
+
+    assert resolve_model_key(payload, EXPECTED_PATH) == EXPECTED_PATH
+
+
+def test_does_not_match_short_alias_to_avoid_ambiguous_model_selection():
+    payload = [{"type": "llm", "modelKey": "qwen2.5-0.5b-instruct"}]
+
+    with pytest.raises(ValueError, match="found 0"):
+        resolve_model_key(payload, EXPECTED_PATH)
