@@ -1,3 +1,19 @@
+## Legacy restore provenance regression — 2026-12-03
+
+- Existing v11→v12 restore test now verifies that migration preserves the assistant's lila_turn_metadata row and its 32-byte turn_metadata_mac, in addition to the rebuilt transcript seal, DELETE journal mode, and readable legacy conversation.
+- This is a targeted regression for authenticated provider/model-selection provenance across recovery; it does not claim store-wide anti-rollback or deletion inventory.
+- Test commit: [fe41cb52](https://github.com/pitgpt/project-galaxy-android/commit/fe41cb52d1e59da4c4ab28ff80d3727ae6313978).
+- Prior exact-head CI evidence is confirmed below for the preceding code/test SHAs, but the new test commit requires its own Backend CI. No PASS is transferred to the new HEAD.
+- Android and Windows remain **DEFERRED / NOT TESTED**.
+
+## Restore migration CI closure — 2026-12-03
+
+- Backend CI [#47069418529](https://github.com/pitgpt/project-galaxy-android/actions/runs/47069418529) completed PASS on code commit 4b96b780df382c8090d72df99e41f4cf12a026e7.
+- Backend CI [#47069445312](https://github.com/pitgpt/project-galaxy-android/actions/runs/47069445312) completed PASS on regression commit fbdfb914c0f8a3fd5157d695426d23f2b72cf5d4.
+- PR-triggered Backend CI [#47069454358](https://github.com/pitgpt/project-galaxy-android/actions/runs/47069454358) completed PASS on that regression SHA. All 19 job steps passed, including full backend regression, persistent named-volume recreation, authenticated production-composition Ollama, llama.cpp and LM Studio live E2E.
+- This closes the previous pending status for the v11→v12 isolated migration-copy journal conversion. It does not validate the subsequently added provenance assertion at fe41cb52.
+- No main merge or base change. PR #147 remains OPEN / Draft.
+
 ## Legacy restore migration journal-mode fix — 2026-12-03
 
 The v11→v12 restore migration uses the normal store initializer, which enables WAL for live stores. Before restore validation/publication, the isolated migration copy is now checkpointed and switched to SQLite DELETE journal mode; checkpoint/journal conversion failures fail closed, and residual WAL/SHM sidecars are rejected. The original signed v11 backup remains immutable. Regression asserts the restored v12 database is self-contained and retains its conversation seal/history. Code: `4b96b780df382c8090d72df99e41f4cf12a026e7`; test: `fbdfb914c0f8a3fd5157d695426d23f2b72cf5d4`. Exact-head Backend CI pending.
