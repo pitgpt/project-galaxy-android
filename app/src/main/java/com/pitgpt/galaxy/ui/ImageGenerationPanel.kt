@@ -389,6 +389,7 @@ internal fun ImageGenerationPanel(
                     if (restored != null) {
                         request = restored.request
                         prompt = restored.request.prompt
+                        negativePrompt = restored.request.negativePrompt.orEmpty()
                         if (restored.canResumeSafely) {
                             isPreparedRecovery = true
                             panelError = "Найден сохранённый запрос с устойчивым ID. Его можно безопасно продолжить без создания дубликата."
@@ -466,7 +467,9 @@ internal fun ImageGenerationPanel(
                         try {
                             app.imagePromptPresets.delete(selected.id, conversationId)
                             promptPresets = app.imagePromptPresets.listForConversation(conversationId)
-                        } finally { presetToDelete = null }
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { presetError = "Не удалось удалить пресет." }
+                        finally { presetToDelete = null }
                     }
                 }) { Text("Удалить") }
             },
