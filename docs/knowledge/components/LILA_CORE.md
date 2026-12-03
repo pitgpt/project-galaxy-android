@@ -737,3 +737,8 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 The existing SQLite restore API now accepts optional `minimum_backup_created_at_ms`. When supplied by a trusted monotonic checkpoint external to the backup artifact, restore rejects a correctly signed snapshot whose manifest creation time predates that floor, before any destination is published. Invalid checkpoint values fail closed. The option is intentionally optional for backward compatibility; a timestamp kept only inside the same SQLite database/manifest is not an independent anti-rollback authority. Regression test `test_backup_restore_rejects_snapshot_older_than_external_checkpoint` verifies rejection of an older valid snapshot, no destination publication on rejection, and successful restore at the exact trusted floor. This is a restore-policy primitive, not a complete checkpoint service or whole-store rollback guarantee until the production composition root supplies and durably advances an external trusted checkpoint.
 
 Implemented in Draft PR #147; exact-head Backend CI pending. Android and Windows remain DEFERRED / NOT TESTED.
+
+
+### Restore checkpoint input validation
+
+The optional external restore age floor accepts only a non-negative integer timestamp; booleans, negative values, floats and string coercions are rejected before restore work begins. Omitting the floor (None) remains the backward-compatible path and does not provide rollback protection. Regression coverage validates these type/range boundaries and asserts invalid values never publish a restore destination. The floor is still only as trustworthy as the external checkpoint source supplied by the caller; this API does not create or persist that source.
