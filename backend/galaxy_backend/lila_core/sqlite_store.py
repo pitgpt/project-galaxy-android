@@ -362,7 +362,10 @@ class SqliteLilaStore:
                 os.close(descriptor)
             try:
                 migrated = cls(migration_copy, master)
-                migrated.initialize()
+                # Restore already runs in a worker thread. Use the synchronous
+                # initializer here; the async wrapper would create an un-awaited
+                # coroutine and leave the legacy schema unmigrated.
+                migrated._ensure_initialized_sync()
                 cls._verify_backup_database(migration_copy, expected_key_check)
                 migrated._verify_encrypted_records_sync(migration_copy)
                 verifier = migrated
