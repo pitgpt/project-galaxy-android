@@ -644,6 +644,10 @@ The v11→v12 migration backfills existing rows without renumbering legacy seque
 This does not detect deletion of an entire conversation together with its seal, rollback of the entire database to an earlier valid snapshot, or deletion of memory rows. Those need an external monotonic checkpoint/store-wide inventory. Full transcript verification is currently O(conversation length) on reads and appends.
 
 
-### Backup compatibility caveat — schema v12
+### Authenticated v11 backup restore migration
 
-The live database migrator supports v11→v12, but signed backup-manifest validation currently accepts only schema v12. Previously created v11 backup artifacts are not yet restorable through the new verifier. Backward-compatible restore-time migration is a required next P0 slice; it must verify the original v11 manifest and encrypted records, migrate only an isolated temporary copy, then publish using the existing no-replace semantics.
+Restore now accepts a signed schema-v11 backup manifest as a legacy source format. It authenticates the original manifest, database digest/size, SQLite integrity, schema shape, and storage-key check before any migration. The v11 artifact is copied into an exclusive private temporary file; the existing SQLite v11→v12 migration runs only against that copy. The migrated v12 database is then rechecked for schema, integrity, key check, AEAD records, transcript HMAC chains, and conversation seals before existing atomic no-replace publication to the new restore destination. The source backup and manifest are never rewritten.
+
+Regression coverage downgrades a valid v12 backup fixture to the v11 shape, re-signs its test manifest with the test key, restores it, verifies the destination is v12 and readable, confirms source artifact bytes remain unchanged, and checks migration temporary cleanup. The returned manifest metadata describes the authenticated source artifact (schema 11); the published restored database is schema 12.
+
+This is backend code/test evidence only until the exact feature-branch Backend CI completes. It does not provide external anti-rollback protection, media/Redis recovery, off-site retention, or a production restore drill.
