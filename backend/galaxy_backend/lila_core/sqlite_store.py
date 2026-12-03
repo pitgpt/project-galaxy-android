@@ -158,13 +158,21 @@ class SqliteLilaStore:
         backup_path: str | Path,
         destination_path: str | Path,
         encryption_key: bytes,
+        minimum_backup_created_at_ms: int | None = None,
     ) -> dict[str, int | str]:
-        """Restore a verified backup to a new path without replacing live data."""
+        """Restore a verified backup, optionally enforcing a trusted external age floor.
+
+        The minimum timestamp must come from a monotonic trust source outside
+        this backup artifact (for example, an operator-controlled recovery
+        checkpoint). A timestamp stored only in the SQLite database or its
+        manifest cannot independently prevent whole-store rollback.
+        """
         return await asyncio.to_thread(
             cls._restore_backup_sync,
             Path(backup_path),
             Path(destination_path),
             encryption_key,
+            minimum_backup_created_at_ms,
         )
 
     def _create_backup_sync(self, destination: Path) -> dict[str, int | str]:
@@ -314,7 +322,14 @@ class SqliteLilaStore:
         backup_path: Path,
         destination_path: Path,
         encryption_key: bytes,
+        minimum_backup_created_at_ms: int | None = None,
     ) -> dict[str, int | str]:
+        if minimum_backup_created_at_ms is not None and (
+            isinstance(minimum_backup_created_at_ms, bool)
+            or not isinstance(minimum_backup_created_at_ms, int)
+            or minimum_backup_created_at_ms < 0
+        ):
+            raise ValueError("Lila trusted backup timestamp must be a non-negative integer")
         if not isinstance(encryption_key, (bytes, bytearray)) or len(encryption_key) != 32:
             raise ValueError("Lila storage encryption key must contain exactly 32 bytes")
         master = bytes(encryption_key)
@@ -331,6 +346,12 @@ class SqliteLilaStore:
             if os.path.lexists(Path(f"{backup_path}{suffix}")):
                 raise LilaStoreIntegrityError("Lila backup is not a self-contained snapshot")
         manifest = cls._read_backup_manifest(manifest_path, master)
+        if minimum_backup_created_at_ms is not None and int(
+            manifest["created_at_ms"]
+        ) < minimum_backup_created_at_ms:
+            raise LilaStoreIntegrityError(
+                "Lila backup predates the trusted restore checkpoint"
+            )
         digest, size = cls._sha256_file(backup_path)
         if size != manifest["database_size"] or not hmac.compare_digest(
             digest, str(manifest["database_sha256"])
