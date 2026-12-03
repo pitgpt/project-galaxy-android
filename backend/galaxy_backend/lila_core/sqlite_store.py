@@ -376,18 +376,26 @@ class SqliteLilaStore:
 
         restore_digest, restore_size = cls._sha256_file(restore_source)
         parent = destination_path.parent
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        cls._validate_private_directory(parent)
-        if os.path.lexists(destination_path):
-            raise FileExistsError("Lila restore destination already exists")
-        temporary_restore = parent / (
-            f".{destination_path.name}.{secrets.token_hex(12)}.restore.tmp"
-        )
-        descriptor = os.open(
-            temporary_restore,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
+        try:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            cls._validate_private_directory(parent)
+            if os.path.lexists(destination_path):
+                raise FileExistsError("Lila restore destination already exists")
+            temporary_restore = parent / (
+                f".{destination_path.name}.{secrets.token_hex(12)}.restore.tmp"
+            )
+            descriptor = os.open(
+                temporary_restore,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except BaseException:
+            if migration_copy is not None:
+                try:
+                    migration_copy.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
         try:
             cls._copy_file_to_descriptor(restore_source, descriptor)
             os.fchmod(descriptor, 0o600)
