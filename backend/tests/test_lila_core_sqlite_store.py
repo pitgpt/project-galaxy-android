@@ -2024,3 +2024,61 @@ def test_restore_rejects_tampered_turn_metadata_even_with_resigned_manifest(tmp_
     with pytest.raises(LilaStoreIntegrityError):
         run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
     assert not restored_path.exists()
+
+
+
+def test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup-v11.sqlite3"
+    restored_path = tmp_path / "restored-v12.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner-v11",
+        conversation_id="legacy-backup-chat",
+        user_message="legacy backup question",
+        assistant_message="legacy backup answer",
+        provider_id="legacy-provider",
+        model_id="legacy-model",
+        identity_revision="f" * 64,
+    ))
+    run(store.create_backup(backup_path))
+
+    database = sqlite3.connect(backup_path)
+    try:
+        database.execute("ALTER TABLE lila_messages DROP COLUMN integrity_mac")
+        database.execute("DROP TABLE lila_conversation_seals")
+        database.execute("PRAGMA user_version=11")
+        database.commit()
+    finally:
+        database.close()
+    manifest_path = Path(str(backup_path) + ".manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    manifest["schema_version"] = 11
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="ascii"
+    )
+    resign_backup_manifest_for_test(backup_path)
+    original_backup = backup_path.read_bytes()
+    original_manifest = manifest_path.read_bytes()
+
+    result = run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+
+    assert result["schema_version"] == 11  # signed source artifact provenance
+    assert backup_path.read_bytes() == original_backup
+    assert manifest_path.read_bytes() == original_manifest
+    restored = sqlite3.connect(restored_path)
+    try:
+        assert restored.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert restored.execute(
+            "SELECT COUNT(*) FROM lila_conversation_seals"
+        ).fetchone()[0] == 1
+    finally:
+        restored.close()
+    page, cursor = run(SqliteLilaStore(restored_path, KEY).load_conversation_page(
+        principal_id="owner-v11", conversation_id="legacy-backup-chat", limit=20
+    ))
+    assert cursor is None
+    assert [message.content for message in page] == [
+        "legacy backup question", "legacy backup answer"
+    ]
+    assert not list(tmp_path.glob(".*.v12-migrate.tmp"))
