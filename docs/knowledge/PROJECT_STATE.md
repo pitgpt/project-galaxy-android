@@ -1,3 +1,18 @@
+## Current live snapshot — 2026-12-03 08:18 MSK
+
+**Latest completed Galaxy Dev Audit available in the repository:** #24 (2026-12-02 20:29–20:32 MSK). A newer completed audit entry was not found. Live refs and current Backend CI were rechecked separately.
+
+- **main:** `76d826d78bb0fa081bbb6aec015d6b3c3087e97a`, unchanged.
+- **PR #145:** OPEN / Draft, HEAD `571e19f814e35d606ab7698dc089a1aa55e3f398`.
+- **PR #146:** OPEN / Draft, canonical Knowledge Base branch `docs/galaxy-knowledge-base`, HEAD `691c7021d89f1c7c5c44cc9b911821072cf8ec4d`; live compare with main 82 ahead / 1 behind; no branch sync performed.
+- **PR #147:** OPEN / Draft, branch `feature/lila-memory-consolidation-review-api`, base #145. Current code+regression-test commit `f3293656d150264e0b1fff76b4394e65eb154bd5`; follow-up Knowledge Base commit `3f5b39b035104efbb7b30032acbe3885ebdebfd3`. Live compare to #145: 46 ahead / 0 behind, merge base equals #145 HEAD.
+- **Security regression closed in code:** `load_recent_messages` previously checked the HMAC transcript chain and AEAD message ciphertext but did not authenticate joined turn-provenance metadata. It now fetches the metadata row and validates the message MAC, owner/conversation/sequence binding, provider/model, fallback fields and identity revision before returning recent history. A new regression tampers model metadata while preserving ciphertext and requires fail-closed `LilaStoreIntegrityError`.
+- **Commits:** code `ac20e07a9d87e2e51623775a538e9850f4bf3fbd`; regression `f3293656d150264e0b1fff76b4394e65eb154bd5`; Knowledge Base `3f5b39b035104efbb7b30032acbe3885ebdebfd3`.
+- **Backend CI:** run [#47041749781](https://github.com/pitgpt/project-galaxy-android/actions/runs/47041749781) started for regression-test commit `f3293656...` and was IN PROGRESS at this snapshot. No PASS is claimed. A workflow run for the final docs-only HEAD `3f5b39b...` was not present when checked; exact final-head backend acceptance remains pending.
+- **P0 acceptance remains OPEN:** cloud OpenAI-compatible live acceptance, backup/restore compatibility and full-store anti-rollback/inventory protections remain unproven. Local Ollama, llama.cpp and LM Studio CI E2E evidence does not substitute for cloud endpoint acceptance or operational recovery.
+- **Android and Windows:** DEFERRED / NOT TESTED by explicit user decision. No client build, instrumentation, emulator/device test, Windows self-test or Desktop validation was initiated or used as an acceptance gate.
+- No PR merged; no main/base change, deployment, release, secret, permission or branch-protection change.
+
 ## Current Lila Core snapshot — 2026-12-03
 
 - Active implementation: Draft PR #147, branch `feature/lila-memory-consolidation-review-api`.
