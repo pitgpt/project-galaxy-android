@@ -392,6 +392,31 @@ class SqliteLilaStore:
                         )
                 finally:
                     migration_connection.close()
+                # Reassert DELETE mode from a fresh connection after the migration
+                # connection has fully closed. SQLite may leave a WAL sidecar
+                # after schema writes; the restore artifact must be self-contained.
+                finalization_connection = sqlite3.connect(
+                    str(migration_copy), timeout=5.0, isolation_level=None
+                )
+                try:
+                    final_checkpoint = finalization_connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if final_checkpoint is not None and int(final_checkpoint[0]) != 0:
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration could not finalize its WAL"
+                        )
+                    final_mode = str(
+                        finalization_connection.execute(
+                            "PRAGMA journal_mode=DELETE"
+                        ).fetchone()[0]
+                    ).lower()
+                    if final_mode != "delete":
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration could not finalize single-file mode"
+                        )
+                finally:
+                    finalization_connection.close()
                 for suffix in ("-wal", "-shm"):
                     sidecar = Path(f"{migration_copy}{suffix}")
                     if os.path.lexists(sidecar):
