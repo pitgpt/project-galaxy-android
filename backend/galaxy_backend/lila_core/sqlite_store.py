@@ -341,9 +341,36 @@ class SqliteLilaStore:
         expected_key_check = hmac.new(
             index_key, b"lila-store-key-check-v1", hashlib.sha256
         ).digest()
-        cls._verify_backup_database(backup_path, expected_key_check)
+        source_schema = int(manifest["schema_version"])
+        cls._verify_backup_database(backup_path, expected_key_check, schema_version=source_schema)
         verifier = cls(backup_path, master)
         verifier._verify_encrypted_records_sync(backup_path)
+
+        # Authenticate the original v11 artifact first, then migrate only an
+        # isolated private copy. The signed backup remains immutable.
+        migration_copy: Path | None = None
+        restore_source = backup_path
+        if source_schema == 11:
+            migration_copy = backup_path.parent / f".{backup_path.name}.{secrets.token_hex(12)}.v12-migrate.tmp"
+            descriptor = os.open(migration_copy, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(descriptor, 0o600)
+                cls._copy_file_to_descriptor(restore_source, descriptor)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                migrated = cls(migration_copy, master)
+                migrated.initialize()
+                cls._verify_backup_database(migration_copy, expected_key_check)
+                migrated._verify_encrypted_records_sync(migration_copy)
+                restore_source = migration_copy
+            except BaseException:
+                try:
+                    migration_copy.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
 
         parent = destination_path.parent
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -434,7 +461,7 @@ class SqliteLilaStore:
             or type(manifest["version"]) is not int
             or manifest["version"] != cls._BACKUP_MANIFEST_VERSION
             or type(manifest["schema_version"]) is not int
-            or manifest["schema_version"] != cls._SCHEMA_VERSION
+            or manifest["schema_version"] not in {11, cls._SCHEMA_VERSION}
             or type(manifest["created_at_ms"]) is not int
             or manifest["created_at_ms"] <= 0
             or type(manifest["database_size"]) is not int
@@ -463,7 +490,9 @@ class SqliteLilaStore:
         return fields
 
     @classmethod
-    def _verify_backup_database(cls, path: Path, expected_key_check: bytes) -> None:
+    def _verify_backup_database(
+        cls, path: Path, expected_key_check: bytes, *, schema_version: int | None = None
+    ) -> None:
         connection: sqlite3.Connection | None = None
         try:
             connection = sqlite3.connect(
@@ -475,7 +504,9 @@ class SqliteLilaStore:
             )
             if integrity != ("ok",):
                 raise LilaStoreIntegrityError("Lila backup database failed integrity validation")
-            if int(connection.execute("PRAGMA user_version").fetchone()[0]) != cls._SCHEMA_VERSION:
+            actual_schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            accepted_schema = cls._SCHEMA_VERSION if schema_version is None else schema_version
+            if actual_schema != accepted_schema or accepted_schema not in {11, cls._SCHEMA_VERSION}:
                 raise LilaStoreIntegrityError("Lila backup schema version is unsupported")
             if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "delete":
                 raise LilaStoreIntegrityError("Lila backup is not a single-file database")
@@ -487,13 +518,18 @@ class SqliteLilaStore:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            if not {"lila_messages", "lila_memories", "lila_meta", "lila_conversation_seals"}.issubset(tables):
+            required_tables = {"lila_messages", "lila_memories", "lila_meta"}
+            if accepted_schema == cls._SCHEMA_VERSION:
+                required_tables.add("lila_conversation_seals")
+            if not required_tables.issubset(tables):
                 raise LilaStoreIntegrityError("Lila backup database schema is incomplete")
             message_columns = {
                 str(row[1]) for row in connection.execute("PRAGMA table_info(lila_messages)")
             }
-            if "integrity_mac" not in message_columns:
+            if accepted_schema == cls._SCHEMA_VERSION and "integrity_mac" not in message_columns:
                 raise LilaStoreIntegrityError("Lila backup transcript integrity schema is incomplete")
+            if accepted_schema == 11 and "turn_metadata_mac" not in message_columns:
+                raise LilaStoreIntegrityError("Lila backup provenance integrity schema is incomplete")
             row = connection.execute(
                 "SELECT key_check FROM lila_meta WHERE singleton=1"
             ).fetchone()
