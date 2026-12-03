@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -574,6 +575,7 @@ internal fun ImageGenerationPanel(
                         conversationId = conversationId,
                         characterId = characterId,
                         prompt = prompt.trim(),
+                        negativePrompt = negativePrompt.trim().takeIf { it.isNotEmpty() },
                         preferredMimeType = "image/png",
                         width = 1024,
                         height = 1024,
