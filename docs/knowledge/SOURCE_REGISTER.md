@@ -505,3 +505,11 @@ When adding a new subsystem:
 - `backend/tests/test_lila_core_sqlite_store.py` — deletion/truncation, missing-seal, and v11 migration regression coverage.
 - Implementation commit: [`dc07dd4476b7`](https://github.com/pitgpt/project-galaxy-android/commit/dc07dd4476b7a91aec9ff1c5fa10682c395b90e2).
 - Exact-head Backend CI: [run #46975672977](https://github.com/pitgpt/project-galaxy-android/actions/runs/46975672977) — in progress at the time of this source-register update; inspect the run before claiming full acceptance.
+
+
+## Legacy v11 backup restore migration invocation fix — 2026-12-03
+
+- Draft PR #147: `backend/galaxy_backend/lila_core/sqlite_store.py`, commit [`1e21ed3`](https://github.com/pitgpt/project-galaxy-android/commit/1e21ed326590ad5fb211e534328ea308b2d3c0c4).
+- Exact-head regression failure evidence: Backend CI [#47048698769](https://github.com/pitgpt/project-galaxy-android/actions/runs/47048698769), 430 passed / 4 skipped / 1 failed. Failure was `test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12`: async `initialize()` was called synchronously, so migration never executed.
+- Fix calls `_ensure_initialized_sync()` within the existing restore worker, avoiding an un-awaited coroutine and preserving the fail-closed post-migration schema, AEAD and transcript-seal checks.
+- New exact-head CI must run before this fix is accepted. No Android or Windows tests.
