@@ -1890,6 +1890,39 @@ def test_history_rejects_tampered_turn_metadata_even_when_message_ciphertext_is_
         ))
 
 
+def test_recent_history_rejects_tampered_turn_metadata_even_when_ciphertext_is_intact(
+    tmp_path,
+):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="recent-metadata-chat",
+        user_message="metadata question",
+        assistant_message="metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="e" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute(
+            "UPDATE lila_turn_metadata SET model_id='model-tampered' "
+            "WHERE provider_id='provider-a'"
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_recent_messages(
+            principal_id="owner-a",
+            conversation_id="recent-metadata-chat",
+            limit=20,
+        ))
+
+
 def test_history_rejects_deleted_turn_metadata_when_message_mac_remains(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
