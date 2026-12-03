@@ -655,3 +655,10 @@ Restore now accepts a signed schema-v11 backup manifest as a legacy source forma
 Regression coverage downgrades a valid v12 backup fixture to the v11 shape, re-signs its test manifest with the test key, restores it, verifies the destination is v12 and readable, confirms source artifact bytes remain unchanged, and checks migration temporary cleanup. The returned manifest metadata describes the authenticated source artifact (schema 11); the published restored database is schema 12.
 
 This is backend code/test evidence only until the exact feature-branch Backend CI completes. It does not provide external anti-rollback protection, media/Redis recovery, off-site retention, or a production restore drill.
+
+## LM Studio CI model import resolver repair — 2026-12-03
+
+- Exact-head Backend CI run [#47069494169](https://github.com/pitgpt/project-galaxy-android/actions/runs/47069494169) passed the full backend regression suite and authenticated Ollama + llama.cpp E2E, but the LM Studio setup step failed before live inference. The downloaded GGUF checksum and llmster install succeeded; resolver found zero entries because the listing did not expose the expected path field.
+- Existing `backend/scripts/resolve_lmstudio_model_key.py` now checks exact repository-relative identity in `path`, `modelKey`, `model_key`, `key`, or `id`, while still requiring one unique match and never guessing from a short model alias.
+- Regression adds current-style wrapped `models` JSON with `modelKey` as the imported path and a negative short-alias-only case. This is a focused resolver/test slice; live LM Studio inference remains unverified until exact-head CI reruns.
+- Commits: resolver `e43db30d471c386d473ac82d131478087b0f5203`; tests `5d064238ae70fe47f2ac4ab3df885509927ef5ff`. No Android/Windows tests, merge or main change.
