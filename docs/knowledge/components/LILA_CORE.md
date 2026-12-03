@@ -673,3 +673,12 @@ This is backend code/test evidence only until the exact feature-branch Backend C
 - The resolver now rejects short aliases, missing keys and ambiguous imported path matches; regression coverage includes current llmster JSON where `modelKey` itself carries import identity.
 - P0 acceptance remains OPEN: live cloud OpenAI-compatible provider acceptance, store-wide anti-rollback/authenticated inventory, and operational full recovery remain unproven. Local provider E2E is not cloud acceptance.
 - PR #147 stays OPEN / Draft; main/base unchanged. Android and Windows remain **DEFERRED / NOT TESTED**.
+
+
+## LM Studio imported GGUF path normalization regression — 2026-12-03
+
+- Backend CI run [#47084597811](https://github.com/pitgpt/project-galaxy-android/actions/runs/47084597811) completed with failure after backend regression suite and authenticated Ollama/llama.cpp E2E passed. LM Studio installation, checksum, daemon startup and GGUF import succeeded; resolver found zero entries because llmster normalized the imported GGUF filename casing in the listing.
+- Existing `resolve_lmstudio_model_key.py` now compares the complete repository-relative import path using Unicode-safe `casefold()` normalization while retaining exact full-path/suffix matching. A short local alias alone still cannot select a model; duplicate matches and missing keys fail closed.
+- Regression adds the observed lowercased GGUF filename with unchanged repo path and local model key. Existing ambiguous, short-alias, missing-key and path-traversal tests remain.
+- Resolver commit `b73538cf87bfa230c80d8eeaf2ecb225905550af`; test commit `cdc3ed0bcc6c2204d314012662a0ebe04dbafe1d`. New exact-head Backend CI pending. No LM Studio live inference pass is claimed until CI reruns.
+- PR #147 remains OPEN / Draft; main/base unchanged. Android and Windows DEFERRED / NOT TESTED.
