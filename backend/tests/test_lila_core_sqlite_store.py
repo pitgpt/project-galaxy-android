@@ -940,6 +940,41 @@ def test_invalid_identity_revision_rolls_back_the_entire_turn(tmp_path):
     )) == ()
 
 
+def test_provider_read_rejects_boolean_timeout_in_authenticated_stored_payload(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.initialize())
+    provider = {
+        "provider_id": "tampered-provider",
+        "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "model-a",
+        "api_key": None,
+        "timeout_seconds": True,
+        "capabilities": ["chat"],
+        "enabled": True,
+    }
+    owner_key = store._owner_key("owner-a")
+    provider_key = store._resource_key("provider", provider["provider_id"], 64)
+    encoded = json.dumps(provider, separators=(",", ":")).encode("utf-8")
+    nonce, ciphertext = store._encrypt(
+        encoded, store._aad("provider", owner_key, provider_key)
+    )
+    database = sqlite3.connect(path)
+    try:
+        database.execute(
+            "INSERT INTO lila_providers(owner_key, provider_key, nonce, ciphertext, created_at_ms, updated_at_ms) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (owner_key, provider_key, nonce, ciphertext, 1, 1),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="failed validation"):
+        run(store.list_providers(principal_id="owner-a"))
+
+
 def test_provider_model_identity_is_persisted_with_assistant_history_after_restart(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
