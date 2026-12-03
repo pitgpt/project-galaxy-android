@@ -575,3 +575,11 @@ Regression added: `test_restore_authenticated_v11_backup_migrates_isolated_copy_
 - Implemented exact full-path casefold matching in existing LM Studio resolver and added a regression fixture with lowercase GGUF filename. Short aliases and ambiguous matches still fail closed.
 - Code `b73538cf87bfa230c80d8eeaf2ecb225905550af`; test `cdc3ed0bcc6c2204d314012662a0ebe04dbafe1d`; component KB `7bfc0d939b874a9c5454150068971c0b41964537`. Exact-head Backend CI pending.
 - PR #147 remains OPEN / Draft. Main/base unchanged. Android and Windows DEFERRED / NOT TESTED.
+
+
+## Current backend/Core blocker — LM Studio headless CI repair (2026-12-03)
+
+- PR #147 remains OPEN / Draft, base PR #145. The last observed code HEAD before this repair was `fec93cc32ca2e9b234d422c3ca0215fde9757520`; exact-head Backend CI [#47124407443](https://github.com/pitgpt/project-galaxy-android/actions/runs/47124407443) failed only at LM Studio setup after model import/checksum succeeded. Regression suite, authenticated Ollama and llama.cpp E2E passed.
+- Root cause: `lms ls --json` returned no entry matching the expected full GGUF path, so strict path resolver found zero. CI harness now verifies and loads the imported model by its absolute path under the LM Studio models directory, preserving the stable API identifier for E2E.
+- Workflow and Knowledge Base updates are in the same PR branch. Exact-head Backend CI for the resulting commit chain is required; no pass is claimed yet.
+- Android/Windows remain **DEFERRED / NOT TESTED**. Main/base unchanged; no merge or deployment.
