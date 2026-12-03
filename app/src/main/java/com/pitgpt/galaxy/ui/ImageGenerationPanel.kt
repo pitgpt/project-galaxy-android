@@ -340,6 +340,7 @@ internal fun ImageGenerationPanel(
     var negativePrompt by remember { mutableStateOf("") }
     var presetTitle by remember { mutableStateOf("") }
     var presetTags by remember { mutableStateOf("") }
+    var presetSearch by remember { mutableStateOf("") }
     var promptPresets by remember { mutableStateOf<List<ImagePromptPreset>>(emptyList()) }
     var presetError by remember { mutableStateOf<String?>(null) }
     var presetToDelete by remember { mutableStateOf<ImagePromptPreset?>(null) }
@@ -545,7 +546,15 @@ internal fun ImageGenerationPanel(
                 }
             }
         ) { Text("СОХРАНИТЬ ПРОМПТЫ") }
-        promptPresets.forEach { preset ->
+        OutlinedTextField(
+            value = presetSearch, onValueChange = { presetSearch = it.take(100) },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("Поиск по названию и тегам") }
+        )
+        promptPresets.filter { preset ->
+            val query = presetSearch.trim()
+            query.isEmpty() || preset.title.contains(query, ignoreCase = true) || preset.tags.any { it.contains(query, ignoreCase = true) }
+        }.forEach { preset ->
             Text("${preset.title}${if (preset.favorite) " ★" else ""}", fontSize = 12.sp)
             if (preset.tags.isNotEmpty()) Text(preset.tags.joinToString(" · "), fontSize = 10.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
