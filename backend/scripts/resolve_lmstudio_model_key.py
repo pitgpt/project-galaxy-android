@@ -37,6 +37,16 @@ def _normalize_path(value: object) -> str:
     return normalized.lstrip("/")
 
 
+def _matches_import_path(identity: str, expected: str) -> bool:
+    # LM Studio's documented listing preserves the Hub path but normalizes
+    # GGUF filenames to lowercase model keys on some llmster builds. Compare
+    # path identity case-insensitively while still requiring the full path;
+    # short aliases remain insufficient and duplicate matches fail closed.
+    candidate = identity.casefold()
+    target = expected.casefold()
+    return candidate == target or candidate.endswith("/" + target)
+
+
 def resolve_model_key(payload: object, expected_path: str) -> str:
     """Resolve one downloaded LLM by its exact repository-relative model path."""
     expected = _normalize_path(expected_path)
@@ -54,9 +64,6 @@ def resolve_model_key(payload: object, expected_path: str) -> str:
         if item.get("isEmbedding") is True or item.get("is_embedding") is True:
             continue
 
-        # Current llmster JSON listings expose import identity in modelKey;
-        # older/mock listings may instead provide a filesystem path. Either may
-        # be absent, so match the exact repository-relative path across fields.
         identity_values = (
             item.get("path"),
             item.get("modelKey"),
@@ -65,10 +72,7 @@ def resolve_model_key(payload: object, expected_path: str) -> str:
             item.get("id"),
         )
         identities = tuple(_normalize_path(value) for value in identity_values)
-        if not any(
-            identity == expected or identity.endswith("/" + expected)
-            for identity in identities
-        ):
+        if not any(_matches_import_path(identity, expected) for identity in identities):
             continue
 
         model_key = item.get("modelKey") or item.get("model_key") or item.get("key")
@@ -95,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.loads(args.listing_file.read_text(encoding="utf-8"))
         model_key = resolve_model_key(payload, args.expected_path)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        parser.exit(2, f"Unable to resolve the imported LM Studio model: {exc}\n")
+        parser.exit(2, f"Unable to resolve the imported LM Studio model: {exc}\\n")
 
     print(model_key)
     return 0
