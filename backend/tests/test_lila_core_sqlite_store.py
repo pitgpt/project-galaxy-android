@@ -301,8 +301,7 @@ $acl = Get-Acl -LiteralPath $env:LILA_ACL_TEST_PATH
 $acl.SetAccessRuleProtection($true, $false)
 foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }
 $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$trusted = @($owner, [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+$trusted = @([System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
 if ($env:LILA_ACL_TEST_BROAD -eq '1') { $trusted += [System.Security.Principal.SecurityIdentifier]::new('S-1-5-11') }
 foreach ($sid in $trusted) {
     $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritance, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)
