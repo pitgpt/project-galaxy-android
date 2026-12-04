@@ -246,6 +246,7 @@ def test_windows_acl_accepts_only_owner_and_trusted_os_principals():
 
     assert sqlite_store_module._sid_is_private(owner_sid, owner_sid)
     assert sqlite_store_module._sid_is_private("S-1-5-18", owner_sid)
+    assert sqlite_store_module._sid_is_private("S-1-3-0", owner_sid)
     assert sqlite_store_module._sid_is_private("S-1-15-2-123-456", owner_sid)
     assert not sqlite_store_module._sid_is_private("S-1-5-11", owner_sid)
     assert not sqlite_store_module._sid_is_private("S-1-5-21-100-200-300-513", owner_sid)

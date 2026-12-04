@@ -42,6 +42,7 @@ class LilaStoreIntegrityError(RuntimeError):
 
 
 _WINDOWS_ADMINISTRATIVE_SIDS = {"SY", "BA", "S-1-5-18", "S-1-5-32-544"}
+_WINDOWS_OWNER_SIDS = {"CO", "OW", "S-1-3-0", "S-1-3-4"}
 
 
 def _is_windows_platform() -> bool:
@@ -62,6 +63,7 @@ def _sid_is_private(sid: str, owner_sid: str) -> bool:
     return (
         sid == owner_sid.upper()
         or sid in _WINDOWS_ADMINISTRATIVE_SIDS
+        or sid in _WINDOWS_OWNER_SIDS
         or sid.startswith("S-1-15-2-")
         or sid.startswith("S-1-15-3-")
     )
