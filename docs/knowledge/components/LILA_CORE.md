@@ -754,3 +754,8 @@ No new dependency or provider protocol was introduced. The validation is a defen
 ## Provider registry strict read validation — 2026-12-04
 
 The encrypted provider registry now rejects boolean `timeout_seconds` values during both pre-persistence validation and authenticated record decoding. Python's bool/int relationship must not allow a malformed encrypted payload to pass the read-side numeric bounds check. Regression coverage injects a correctly authenticated but semantically invalid payload into the test SQLite store and verifies that listing providers fails closed with a sanitized integrity error. This does not alter provider schema, dependencies, owner scoping or endpoint policy.
+
+
+## Provider capability guard at conversation model selection — 2026-12-04
+
+The durable conversation model-selection transaction now checks that the authenticated owner's selected provider advertises the `chat` capability, in addition to requiring that the provider exists, is enabled, and passes authenticated decode validation. This is defensive at the selection boundary: the current encrypted provider storage contract only permits the `[\"chat\"]` capability, so the guard mainly protects against future capability expansion or test/in-memory adapters that surface a non-chat provider. Regression coverage injects a decoded provider without chat capability and verifies selection fails before a conversation-model row is persisted. No schema, provider protocol, dependency, Android/Windows client or public endpoint changed.
