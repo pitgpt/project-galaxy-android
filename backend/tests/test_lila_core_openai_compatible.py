@@ -381,3 +381,34 @@ def test_chunked_provider_response_is_decoded_across_chunk_boundaries():
     response = asyncio.run(scenario())
     assert response.text == "Ответ из нескольких частей"
     assert stream.closed is True
+
+
+def test_incomplete_sse_stream_after_partial_text_is_unavailable_not_success():
+    stream = TrackedChunkStream(
+        [
+            b'data: {"choices":[{"delta":{"content":"partial answer"}}]}\\n\\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\\n\\n',
+        ]
+    )
+
+    async def handler(request):
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def scenario():
+        emitted = []
+
+        async def emit_delta(text):
+            emitted.append(text)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            with pytest.raises(ModelProviderUnavailable, match="ended before completion"):
+                await adapter.generate_stream(make_context(), emit_delta=emit_delta)
+        assert emitted == ["partial answer"]
+
+    asyncio.run(scenario())
+    assert stream.closed is True
