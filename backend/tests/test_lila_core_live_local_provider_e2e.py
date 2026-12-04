@@ -19,9 +19,28 @@ STORE_KEY = bytes.fromhex("30313233343536373839616263646566303132333435363738396
 class LocalOpenAICompatibleProvider(BaseHTTPRequestHandler):
     requests = []
 
+    def do_GET(self):
+        self.__class__.requests.append({
+            "method": "GET",
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+        })
+        payload = json.dumps({
+            "data": [
+                {"id": "local-fixture-model", "object": "model", "owned_by": "local"},
+                {"id": "secondary-local-model", "object": "model", "owned_by": "local"},
+            ]
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.__class__.requests.append({
+            "method": "POST",
             "path": self.path,
             "authorization": self.headers.get("Authorization"),
             "payload": json.loads(body),
@@ -80,6 +99,22 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
         }
 
         with TestClient(app) as client:
+            unauthenticated_catalog = client.get("/v1/lila/models")
+            assert unauthenticated_catalog.status_code == 401
+            assert LocalOpenAICompatibleProvider.requests == []
+
+            catalog = client.get("/v1/lila/models", headers={"Authorization": "Bearer e2e-owner-token"})
+            assert catalog.status_code == 200
+            assert catalog.json() == {
+                "provider_id": "local-e2e",
+                "models": ["local-fixture-model", "secondary-local-model"],
+            }
+            assert "provider-e2e-secret" not in catalog.text
+            catalog_request = LocalOpenAICompatibleProvider.requests[0]
+            assert catalog_request["method"] == "GET"
+            assert catalog_request["path"] == "/v1/models"
+            assert catalog_request["authorization"] == "Bearer provider-e2e-secret"
+
             response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
             assert response.status_code == 200
             assert "text/event-stream" in response.headers["content-type"]
@@ -98,8 +133,8 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
             assert completed["model_id"] == "local-fixture-model"
             store = app.state.lila_store
 
-        assert len(LocalOpenAICompatibleProvider.requests) == 1
-        upstream = LocalOpenAICompatibleProvider.requests[0]
+        assert len(LocalOpenAICompatibleProvider.requests) == 2
+        upstream = LocalOpenAICompatibleProvider.requests[1]
         assert upstream["path"] == "/v1/chat/completions"
         assert upstream["authorization"] == "Bearer provider-e2e-secret"
         assert upstream["payload"]["model"] == "local-fixture-model"
