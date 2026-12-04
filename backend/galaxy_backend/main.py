@@ -842,10 +842,14 @@ def create_app(
         request: Request,
         response: Response,
         user_id: Annotated[str, Depends(current_user)],
-        min_similarity: float = Query(default=0.985, ge=0.95, le=1.0),
+        min_similarity: float = Query(default=0.985),
     ):
         """Return bounded, owner-scoped consolidation candidates without mutation."""
-        if not math.isfinite(min_similarity):
+        if (
+            not math.isfinite(min_similarity)
+            or min_similarity < 0.95
+            or min_similarity > 1.0
+        ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Lila memory consolidation request is invalid",
