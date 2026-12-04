@@ -1128,6 +1128,25 @@ def test_lila_memory_consolidation_proposals_reject_nan_threshold(tmp_path):
     assert adapter.inputs == []
     assert budget.calls == []
 
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=budget,
+        settings=settings,
+    ) as client:
+        too_low = client.get(
+            "/v1/lila/memory/consolidation/proposals?min_similarity=0.94",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        too_high = client.get(
+            "/v1/lila/memory/consolidation/proposals?min_similarity=1.01",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+    assert too_low.status_code == too_high.status_code == 422
+    assert too_low.json()["detail"] == too_high.json()["detail"] == "Lila memory consolidation request is invalid"
+    assert adapter.inputs == []
+    assert budget.calls == []
+
 
 def test_lila_memory_consolidation_proposals_use_independent_maintenance_budget(tmp_path):
     from dataclasses import replace
