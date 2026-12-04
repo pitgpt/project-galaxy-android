@@ -2,6 +2,8 @@ import asyncio
 import json
 from uuid import uuid4
 
+import httpx
+
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
