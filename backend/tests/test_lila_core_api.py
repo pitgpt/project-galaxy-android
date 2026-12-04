@@ -1834,4 +1834,19 @@ def test_lila_turn_response_contains_core_owned_identity_revision():
     assert response.status_code == 200
     assert response.json()["agent_id"] == "lila.primary"
     assert response.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision
-\n\ndef test_provider_api_contract_rejects_boolean_timeout_before_numeric_coercion():\n    from pydantic import ValidationError\n\n    common = {\n        "provider_type": "local",\n        "base_url": "http://127.0.0.1:1234/v1",\n        "model_id": "test-model",\n        "timeout_seconds": True,\n    }\n    with pytest.raises(ValidationError):\n        ProviderCreateRequest(provider_id="test-provider", **common)\n    with pytest.raises(ValidationError):\n        ProviderUpdateRequest(**common)\n
+
+
+
+def test_provider_api_contract_rejects_boolean_timeout_before_numeric_coercion():
+    from pydantic import ValidationError
+
+    common = {
+        "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "test-model",
+        "timeout_seconds": True,
+    }
+    with pytest.raises(ValidationError):
+        ProviderCreateRequest(provider_id="test-provider", **common)
+    with pytest.raises(ValidationError):
+        ProviderUpdateRequest(**common)
