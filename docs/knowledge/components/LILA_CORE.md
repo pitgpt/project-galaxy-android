@@ -764,3 +764,11 @@ The durable conversation model-selection transaction now checks that the authent
 ## Memory consolidation review threshold validation — 2026-12-04
 
 The authenticated read-only consolidation proposals endpoint now rejects non-finite `min_similarity` values explicitly before store access, quota consumption or planner execution. Query range constraints remain 0.95–1.0; finite valid thresholds preserve the existing behavior. Regression coverage submits `NaN` and verifies HTTP 422, sanitized response detail, no embedding/planner inputs and no maintenance-budget consumption. This prevents a non-finite threshold from silently producing an empty or misleading review result. No new dependency, schema, mutation endpoint or architecture boundary was added.
+
+
+## Consolidation threshold validation regression — 2026-12-04
+
+- Exact-head Backend CI [#47246795527](https://github.com/pitgpt/project-galaxy-android/actions/runs/47246795527) failed on HEAD `6fa45dde42ce0c8d232647fe876361e48191f575`: 446 passed, 4 skipped, 1 failed. The failure was a regression assertion expecting the route's sanitized HTTP 422 detail, while FastAPI's `Query(ge/le)` rejected non-finite `NaN` before route execution and emitted its standard validation-detail list.
+- The route now parses the threshold as a float, then explicitly checks finiteness and the existing [0.95, 1.0] contract inside the handler before storage lookup, maintenance budget use or planner invocation. Invalid thresholds consistently return the existing sanitized 422 error.
+- Regression coverage checks NaN and both numeric bounds, plus confirms no embedding adapter or maintenance budget is touched for invalid input. No public contract range or planner behavior changed; no new dependency.
+- Fix and tests are committed in the existing OPEN / Draft PR #147. Exact-head Backend CI is required; no pass is claimed yet.
