@@ -4615,6 +4615,8 @@ class SqliteLilaStore:
                 )
                 if not provider["enabled"]:
                     raise ProviderDisabled("Provider is disabled")
+                if "chat" not in provider.get("capabilities", []):
+                    raise ValueError("Selected provider does not support chat")
                 if fallback_provider_key is not None:
                     if fallback_provider_key == provider_key:
                         raise ValueError("fallback must use a different provider")
