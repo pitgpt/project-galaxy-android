@@ -759,3 +759,8 @@ The encrypted provider registry now rejects boolean `timeout_seconds` values dur
 ## Provider capability guard at conversation model selection — 2026-12-04
 
 The durable conversation model-selection transaction now checks that the authenticated owner's selected provider advertises the `chat` capability, in addition to requiring that the provider exists, is enabled, and passes authenticated decode validation. This is defensive at the selection boundary: the current encrypted provider storage contract only permits the `[\"chat\"]` capability, so the guard mainly protects against future capability expansion or test/in-memory adapters that surface a non-chat provider. Regression coverage injects a decoded provider without chat capability and verifies selection fails before a conversation-model row is persisted. No schema, provider protocol, dependency, Android/Windows client or public endpoint changed.
+
+
+## Memory consolidation review threshold validation — 2026-12-04
+
+The authenticated read-only consolidation proposals endpoint now rejects non-finite `min_similarity` values explicitly before store access, quota consumption or planner execution. Query range constraints remain 0.95–1.0; finite valid thresholds preserve the existing behavior. Regression coverage submits `NaN` and verifies HTTP 422, sanitized response detail, no embedding/planner inputs and no maintenance-budget consumption. This prevents a non-finite threshold from silently producing an empty or misleading review result. No new dependency, schema, mutation endpoint or architecture boundary was added.
