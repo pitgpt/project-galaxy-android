@@ -725,3 +725,84 @@ def test_lila_history_fails_closed_without_history_reader_and_bounds_page_size()
 
     assert unavailable.status_code == 503
     assert oversized.status_code == 422
+
+
+
+def test_authenticated_model_catalog_returns_only_bounded_model_ids(tmp_path):
+    from dataclasses import replace
+    from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig
+
+    settings = replace(
+        make_settings(),
+        lila_provider_id="local-dev",
+        lila_provider_base_url="http://127.0.0.1:1234/v1",
+        lila_provider_model_id="qwen-local",
+        lila_provider_api_key="catalog-secret",
+        lila_database_path=str(tmp_path / "lila.sqlite3"),
+        lila_storage_encryption_key=STORE_KEY,
+    )
+
+    async def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/v1/models"
+        assert request.headers.get("Authorization") == "Bearer catalog-secret"
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "qwen-local", "object": "model", "private": "do-not-return"},
+                    {"id": "llama-local", "object": "model"},
+                    {"id": "qwen-local", "object": "model"},
+                ],
+            },
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with make_client() as api_client:
+            api_client.app.state.settings = settings
+            api_client.app.state.lila_provider_config = OpenAICompatibleConfig(
+                provider_id=settings.lila_provider_id,
+                base_url=settings.lila_provider_base_url,
+                model_id=settings.lila_provider_model_id,
+                api_key=settings.lila_provider_api_key,
+                timeout_seconds=settings.lila_provider_timeout_seconds,
+            )
+            api_client.app.state.http_client = client
+            response = api_client.get(
+                "/v1/lila/models",
+                headers={"Authorization": "Bearer user-a-token"},
+            )
+        await client.aclose()
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 200
+    assert response.json() == {
+        "provider_id": "local-dev",
+        "models": [{"id": "qwen-local"}, {"id": "llama-local"}],
+    }
+    assert "private" not in response.text
+    assert "catalog-secret" not in response.text
+
+
+def test_model_catalog_requires_authentication_and_does_not_call_provider(tmp_path):
+    called = False
+
+    async def handler(request):
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"data": []})
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with make_client() as api_client:
+            api_client.app.state.http_client = client
+            response = api_client.get("/v1/lila/models")
+        await client.aclose()
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 401
+    assert called is False
