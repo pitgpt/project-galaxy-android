@@ -54,6 +54,31 @@ class HttpLilaTurnProviderTest {
     }
 
     @Test
+    fun cancellationDisconnectsAnInFlightStreamingTurnConnection() = runBlocking {
+        val connection = BlockingHttpURLConnection(
+            URL("https://api.example.test/v1/lila/turns/stream")
+        )
+        val provider = HttpLilaTurnProvider(
+            "https://api.example.test",
+            GalaxyAccessTokenProvider { "supabase-access-token" },
+            connectionFactory = { connection }
+        )
+
+        val request = launch {
+            provider.sendTurnStreaming("conversation-1", "Привет", idempotencyKey) { }
+        }
+        assertTrue(
+            withContext(Dispatchers.IO) {
+                connection.responseCodeStarted.await(2, TimeUnit.SECONDS)
+            }
+        )
+
+        withTimeout(2_000) { request.cancelAndJoin() }
+
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
     fun postsAuthenticatedTurnAndReturnsProviderIdentity() = runBlocking {
         val connection = FakeConnection(
             URL("https://api.example.test/v1/lila/turns"),
@@ -88,6 +113,98 @@ class HttpLilaTurnProviderTest {
         assertEquals("conversation-1", request.getString("conversation_id"))
         assertEquals("Привет", request.getString("message"))
         assertFalse(request.has("principal_id"))
+    }
+
+    @Test
+    fun streamsDeltasAndReturnsOnlyTheDurablyCompletedTurn() = runBlocking {
+        val completedResponse = JSONObject()
+            .put("conversation_id", "conversation-1")
+            .put("text", "Привет! Я Лила.")
+            .put("provider_id", "local-ollama")
+            .put("model_id", "qwen3")
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns/stream"),
+            200,
+            "event: delta\ndata: {\"text\":\"Привет\"}\n\n" +
+                "event: delta\ndata: {\"text\":\"! Я Лила.\"}\n\n" +
+                "event: completed\ndata: ${JSONObject().put("response", completedResponse)}\n\n"
+        )
+        val provider = HttpLilaTurnProvider(
+            baseUrl = "https://api.example.test",
+            accessTokenProvider = GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+        val deltas = mutableListOf<String>()
+
+        val result = provider.sendTurnStreaming(
+            conversationId = "conversation-1",
+            message = "Привет",
+            idempotencyKey = idempotencyKey,
+            onDelta = deltas::add
+        )
+
+        assertEquals(listOf("Привет", "! Я Лила."), deltas)
+        assertEquals("Привет! Я Лила.", result.text)
+        assertEquals("local-ollama", result.providerId)
+        assertEquals("qwen3", result.modelId)
+        assertEquals("POST", connection.requestMethod)
+        assertEquals("text/event-stream", connection.requestHeaders["Accept"])
+        assertEquals("Bearer test-access-token", connection.requestHeaders["Authorization"])
+        assertEquals(idempotencyKey, connection.requestHeaders["Idempotency-Key"])
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
+    fun sanitizesServerSentErrorsAndDoesNotTreatPartialTextAsACompletedTurn() = runBlocking {
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns/stream"),
+            200,
+            "event: delta\ndata: {\"text\":\"незавершённый текст\"}\n\n" +
+                "event: error\ndata: {\"status\":503,\"detail\":\"provider-secret-token\"}\n\n"
+        )
+        val provider = HttpLilaTurnProvider(
+            baseUrl = "https://api.example.test",
+            accessTokenProvider = GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+        val deltas = mutableListOf<String>()
+
+        val error = expectApiError {
+            provider.sendTurnStreaming("conversation-1", "Привет", idempotencyKey, deltas::add)
+        }
+
+        assertEquals(listOf("незавершённый текст"), deltas)
+        assertEquals(503, error.httpStatus)
+        assertFalse(error.message.orEmpty().contains("provider-secret-token"))
+        assertFalse(error.message.orEmpty().contains("test-access-token"))
+        assertTrue(connection.disconnected)
+    }
+
+    @Test
+    fun rejectsStreamWhenCompletedTextDoesNotMatchDeliveredDeltas() = runBlocking {
+        val response = JSONObject()
+            .put("conversation_id", "conversation-1")
+            .put("text", "другой сохранённый ответ")
+            .put("provider_id", "local-ollama")
+            .put("model_id", "qwen3")
+        val connection = FakeConnection(
+            URL("https://api.example.test/v1/lila/turns/stream"),
+            200,
+            "event: delta\ndata: {\"text\":\"частичный текст\"}\n\n" +
+                "event: completed\ndata: ${JSONObject().put("response", response)}\n\n"
+        )
+        val provider = HttpLilaTurnProvider(
+            baseUrl = "https://api.example.test",
+            accessTokenProvider = GalaxyAccessTokenProvider { "test-access-token" },
+            connectionFactory = { connection }
+        )
+
+        val error = expectApiError {
+            provider.sendTurnStreaming("conversation-1", "Привет", idempotencyKey) { }
+        }
+
+        assertTrue(error.message.orEmpty().contains("не совпал"))
+        assertTrue(connection.disconnected)
     }
 
     @Test

@@ -389,7 +389,7 @@ fun GalaxyHome() {
             historySyncWarning = historySyncWarning,
             onRetryLoad = { reloadKey += 1 },
             onBack = { showChat = false },
-            onSend = { text ->
+            onSend = { text, onDelta ->
                 val storageCharacterId = conversationStorageKey(conversationOwnerKey, activeCharacterId)
                 if (app.lilaTurnProvider.isConfigured) {
                     val ownerKey = conversationOwnerKey
@@ -418,7 +418,12 @@ fun GalaxyHome() {
                     if (pendingIndex >= 0) messages[pendingIndex] = pendingUserMessage
                     else messages.add(pendingUserMessage)
 
-                    val response = app.lilaTurnProvider.sendTurn(conversationId, text, pendingTurnKey.value)
+                    val response = app.lilaTurnProvider.sendTurnStreaming(
+                        conversationId,
+                        text,
+                        pendingTurnKey.value,
+                        onDelta
+                    )
                     val userMessage = ConversationMessage(
                         id = UUID.randomUUID().toString(),
                         characterId = storageCharacterId,
@@ -630,10 +635,11 @@ private fun ConversationScreen(
     historySyncWarning: String?,
     onRetryLoad: () -> Unit,
     onBack: () -> Unit,
-    onSend: suspend (String) -> Unit
+    onSend: suspend (String, (String) -> Unit) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
+    var streamingText by remember { mutableStateOf("") }
     var sendError by remember { mutableStateOf<String?>(null) }
     val sendScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -643,20 +649,24 @@ private fun ConversationScreen(
         if (value.isEmpty() || isSending || isLoading) return
         sendScope.launch {
             isSending = true
+            streamingText = ""
             sendError = null
             try {
-                onSend(value)
+                onSend(value) { delta -> streamingText += delta }
                 draft = ""
             } catch (error: Exception) {
+                streamingText = ""
                 sendError = (error as? GalaxyApiException)?.message
                     ?: "Не удалось завершить отправку. Текст остался в поле, попробуй ещё раз."
             } finally {
+                streamingText = ""
                 isSending = false
             }
         }
     }
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, streamingText) {
+        val itemCount = messages.size + if (streamingText.isNotEmpty()) 1 else 0
+        if (itemCount > 0) listState.scrollToItem(itemCount - 1)
     }
     Box(
         Modifier.fillMaxSize().background(
@@ -777,6 +787,29 @@ private fun ConversationScreen(
                                 Spacer(Modifier.height(5.dp))
                                 Text(message.content, color = Color.White, fontSize = 15.sp,
                                     lineHeight = 21.sp)
+                            }
+                        }
+                    }
+                    if (isSending && streamingText.isNotEmpty()) {
+                        item(key = "lila-streaming-response") {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                                Column(
+                                    Modifier.fillMaxWidth(0.86f)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(Color(0xFF202A46))
+                                        .padding(horizontal = 14.dp, vertical = 11.dp)
+                                ) {
+                                    Text(
+                                        characterName.uppercase(),
+                                        color = Ice,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.sp
+                                    )
+                                    Spacer(Modifier.height(5.dp))
+                                    Text(streamingText, color = Color.White, fontSize = 15.sp,
+                                        lineHeight = 21.sp)
+                                }
                             }
                         }
                     }

@@ -4,8 +4,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -105,6 +108,28 @@ class HttpLilaTurnProvider(
     }
 
     suspend fun sendTurn(conversationId: String, message: String, idempotencyKey: String): LilaTurnResult =
+        sendTurnInternal(conversationId, message, idempotencyKey, streaming = false, onDelta = null)
+
+    suspend fun sendTurnStreaming(
+        conversationId: String,
+        message: String,
+        idempotencyKey: String,
+        onDelta: (String) -> Unit
+    ): LilaTurnResult = sendTurnInternal(
+        conversationId,
+        message,
+        idempotencyKey,
+        streaming = true,
+        onDelta = onDelta
+    )
+
+    private suspend fun sendTurnInternal(
+        conversationId: String,
+        message: String,
+        idempotencyKey: String,
+        streaming: Boolean,
+        onDelta: ((String) -> Unit)?
+    ): LilaTurnResult =
         withContext(Dispatchers.IO) {
             require(conversationId.isNotBlank() && conversationId.length <= 128)
             require(message.isNotBlank() && message.length <= 12_000)
@@ -129,7 +154,8 @@ class HttpLilaTurnProvider(
             }
 
             val connection = try {
-                connectionFactory(URL("$normalizedBaseUrl/v1/lila/turns"))
+                val route = if (streaming) "/v1/lila/turns/stream" else "/v1/lila/turns"
+                connectionFactory(URL("$normalizedBaseUrl$route"))
             } catch (exception: CancellationException) {
                 throw exception
             } catch (exception: Exception) {
@@ -146,7 +172,10 @@ class HttpLilaTurnProvider(
                 connection.useCaches = false
                 connection.doInput = true
                 connection.doOutput = true
-                connection.setRequestProperty("Accept", "application/json")
+                connection.setRequestProperty(
+                    "Accept",
+                    if (streaming) "text/event-stream" else "application/json"
+                )
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 connection.setRequestProperty("Authorization", "Bearer $token")
                 connection.setRequestProperty("Idempotency-Key", idempotencyKey)
@@ -198,28 +227,19 @@ class HttpLilaTurnProvider(
                     throw originalError
                 }
 
-                val responseText = connection.executeCancellable { readBounded(connection.inputStream) }
-                val payload = try {
-                    JSONObject(responseText)
-                } catch (exception: Exception) {
-                    throw GalaxyApiException(null, "Сервис Lila вернул некорректный ответ.")
+                if (streaming) {
+                    connection.executeCancellable {
+                        readTurnEventStream(connection.inputStream, conversationId, onDelta!!)
+                    }
+                } else {
+                    val responseText = connection.executeCancellable { readBounded(connection.inputStream) }
+                    val payload = try {
+                        JSONObject(responseText)
+                    } catch (exception: Exception) {
+                        throw GalaxyApiException(null, "Сервис Lila вернул некорректный ответ.")
+                    }
+                    parseTurnResult(payload, conversationId)
                 }
-
-                val responseConversationId = payload.optString("conversation_id", "")
-                if (responseConversationId != conversationId) {
-                    throw GalaxyApiException(null, "Сервис Lila вернул ответ для другого диалога.")
-                }
-                val assistantText = payload.optString("text", "")
-                if (assistantText.isBlank() || assistantText.length > MAX_ASSISTANT_TEXT_CHARS) {
-                    throw GalaxyApiException(null, "Сервис Lila вернул пустой или слишком длинный ответ.")
-                }
-
-                LilaTurnResult(
-                    conversationId = responseConversationId,
-                    text = assistantText,
-                    providerId = optionalString(payload, "provider_id", 64),
-                    modelId = optionalString(payload, "model_id", 256)
-                )
             } catch (exception: GalaxyApiException) {
                 if (requestMayHaveReachedCore && exception.httpStatus == null) {
                     val reconciliation = reconcileTurnResultBlocking(
@@ -351,6 +371,97 @@ class HttpLilaTurnProvider(
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun readTurnEventStream(
+        input: InputStream,
+        expectedConversationId: String,
+        onDelta: (String) -> Unit
+    ): LilaTurnResult {
+        val reader = BufferedReader(
+            InputStreamReader(BoundedInputStream(input, MAX_STREAM_RESPONSE_BYTES), Charsets.UTF_8)
+        )
+        val eventData = StringBuilder()
+        val streamedText = StringBuilder()
+        var eventType = "message"
+        var completedResult: LilaTurnResult? = null
+
+        fun dispatchEvent() {
+            if (eventData.isEmpty()) return
+            val payload = JSONObject(eventData.toString())
+            when (eventType) {
+                "delta" -> {
+                    val delta = payload.optString("text", "")
+                    if (delta.isNotEmpty()) {
+                        if (streamedText.length + delta.length > MAX_ASSISTANT_TEXT_CHARS) {
+                            throw GalaxyApiException(null, "Ответ Lila превышает допустимый размер.")
+                        }
+                        streamedText.append(delta)
+                        onDelta(delta)
+                    }
+                }
+                "completed" -> {
+                    val response = payload.optJSONObject("response")
+                        ?: throw GalaxyApiException(null, "Сервис Lila вернул неполный ответ.")
+                    val result = parseTurnResult(response, expectedConversationId)
+                    if (streamedText.isEmpty()) {
+                        onDelta(result.text)
+                    } else if (streamedText.toString() != result.text) {
+                        throw GalaxyApiException(null, "Потоковый ответ Lila не совпал с сохранённым результатом.")
+                    }
+                    completedResult = result
+                }
+                "error" -> {
+                    val status = payload.optInt("status", 503).takeIf { it in 400..599 } ?: 503
+                    throw GalaxyApiException(status, safeMessageFor(status))
+                }
+            }
+            eventData.setLength(0)
+            eventType = "message"
+        }
+
+        reader.use { stream ->
+            while (true) {
+                val line = stream.readLine() ?: break
+                if (line.isEmpty()) {
+                    dispatchEvent()
+                    completedResult?.let { return it }
+                } else if (line.startsWith(':')) {
+                    continue
+                } else {
+                    val separator = line.indexOf(':')
+                    val field = if (separator < 0) line else line.substring(0, separator)
+                    val value = if (separator < 0) "" else line.substring(separator + 1).removePrefix(" ")
+                    when (field) {
+                        "event" -> eventType = value
+                        "data" -> {
+                            if (eventData.isNotEmpty()) eventData.append('\n')
+                            eventData.append(value)
+                        }
+                    }
+                }
+            }
+            dispatchEvent()
+        }
+        return completedResult
+            ?: throw GalaxyApiException(null, "Поток Lila завершился до подтверждения результата.")
+    }
+
+    private fun parseTurnResult(payload: JSONObject, expectedConversationId: String): LilaTurnResult {
+        val responseConversationId = payload.optString("conversation_id", "")
+        if (responseConversationId != expectedConversationId) {
+            throw GalaxyApiException(null, "Сервис Lila вернул ответ для другого диалога.")
+        }
+        val assistantText = payload.optString("text", "")
+        if (assistantText.isBlank() || assistantText.length > MAX_ASSISTANT_TEXT_CHARS) {
+            throw GalaxyApiException(null, "Сервис Lila вернул пустой или слишком длинный ответ.")
+        }
+        return LilaTurnResult(
+            conversationId = responseConversationId,
+            text = assistantText,
+            providerId = optionalString(payload, "provider_id", 64),
+            modelId = optionalString(payload, "model_id", 256)
+        )
     }
 
     /**
@@ -594,8 +705,31 @@ class HttpLilaTurnProvider(
         }
     }
 
+    private class BoundedInputStream(input: InputStream, private val maxBytes: Int) : FilterInputStream(input) {
+        private var bytesRead = 0
+
+        override fun read(): Int {
+            if (bytesRead >= maxBytes) {
+                if (super.read() < 0) return -1
+                throw GalaxyApiException(null, "Потоковый ответ Lila превышает допустимый размер.")
+            }
+            val value = super.read()
+            if (value >= 0) bytesRead++
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (bytesRead >= maxBytes) return read()
+            val count = super.read(buffer, offset, minOf(length, maxBytes - bytesRead))
+            if (count > 0) bytesRead += count
+            return count
+        }
+    }
+
     private companion object {
         const val MAX_RESPONSE_BYTES = 128 * 1024
+        const val MAX_STREAM_RESPONSE_BYTES = 128 * 1024
         const val OUTCOME_UNKNOWN_MESSAGE = "Модель могла получить сообщение, но ответ не подтверждён. Не отправляй его повторно: это может запустить вторую генерацию."
         const val MAX_HISTORY_PAGE_BYTES = 1024 * 1024
         const val HISTORY_PAGE_SIZE = 20
