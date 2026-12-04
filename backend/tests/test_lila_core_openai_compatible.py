@@ -386,8 +386,8 @@ def test_chunked_provider_response_is_decoded_across_chunk_boundaries():
 def test_incomplete_sse_stream_after_partial_text_is_unavailable_not_success():
     stream = TrackedChunkStream(
         [
-            b'data: {"choices":[{"delta":{"content":"partial answer"}}]}\\n\\n',
-            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\\n\\n',
+            b'data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
         ]
     )
 
