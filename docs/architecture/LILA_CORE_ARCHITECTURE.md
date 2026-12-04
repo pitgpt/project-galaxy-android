@@ -168,7 +168,7 @@ This is discovery for the single configured endpoint, not a multi-provider CRUD 
 
 The OpenAI-compatible SSE adapter must not treat a provider stream that emits partial assistant text and then closes without the protocol `[DONE]` marker as a completed model response. It raises the existing sanitized `ModelProviderUnavailable` path instead. A regression now asserts that provisional deltas may have been emitted, no successful final response is returned, and the HTTPX stream is closed. This preserves the Core's existing durable-turn/idempotency boundary: provisional UI text is not evidence that the assistant turn committed.
 
-Test added in `backend/tests/test_lila_core_openai_compatible.py` on the existing streaming feature branch. Exact-head CI is pending for the new commit; the prior validated parent was `b73251670ffe0de87d20eb3f6ac8e73561d3c64c` (Backend CI run #47301493068, success).
+Test added in `backend/tests/test_lila_core_openai_compatible.py` on the existing streaming feature branch. Exact-head CI for the follow-up commit `646641ff1932ec9053d79196b98860e91281222d` completed successfully in Backend CI run [#47391020634](https://github.com/pitgpt/project-galaxy-android/actions/runs/47391020634). The earlier parent run #47301493068 is superseded as validation evidence. This verifies the current backend/Core workflow only; no Android or Windows client validation is claimed.
 
 
 ## Real local-provider service E2E — 2026-12-04
@@ -181,3 +181,11 @@ A backend integration test exercises the configured FastAPI lifespan composition
 The encrypted SQLite backup publisher uses a same-directory temporary snapshot and an atomic no-replace hard-link publication. A dangling symbolic link at the destination is still an occupied directory entry even though `Path.exists()` follows the link and reports false. The final `os.link` must therefore remain the authoritative no-replace operation; it must fail rather than follow or replace that dangling link.
 
 A POSIX regression in `backend/tests/test_lila_core_sqlite_store.py` verifies that a dangling destination symlink is preserved, its target is not created, and the temporary backup is cleaned up. This is path-publication hardening only; it does not provide whole-store anti-rollback protection or an independent trusted checkpoint.
+
+
+## Exact-head backend CI refresh — 2026-12-05
+
+- Draft PR #151 head `646641ff1932ec9053d79196b98860e91281222d`, base PR #126 head `f5e9e2a5981308d708ca1b94d0da45a5a4c29109`.
+- Backend CI run #47391020634: SUCCESS, completed 2026-12-04 17:49 UTC. The prior successful run at `b732516...` is not used as exact-head evidence for this revision.
+- PR remains OPEN / Draft and is not merged. The successful workflow does not establish live Ollama, llama.cpp or LM Studio interoperability; its bounded local service fixture remains a protocol test, not a vendor runtime.
+- Android and Windows client acceptance is DEFERRED / NOT TESTED by current development scope.
