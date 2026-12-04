@@ -777,3 +777,11 @@ The authenticated read-only consolidation proposals endpoint now rejects non-fin
 ## Provider API timeout strictness — 2026-12-04
 
 Provider create and update request contracts now reject boolean `timeout_seconds` values before Pydantic numeric coercion. Python booleans are integer-like, but a JSON `true`/`false` is not a meaningful provider duration. The storage boundary already rejects booleans; this closes the earlier API-layer normalization gap so malformed input fails at request validation rather than being silently converted to 1.0/0.0. Regression coverage exercises both create and update contracts. No schema, provider protocol, dependency, or endpoint behavior for valid numeric timeouts changed.
+
+
+## Provider API validation regression — 2026-12-04
+
+- Exact-head Backend CI on PR #147 previously failed during pytest collection: a newly appended provider timeout regression had literal escaped `\\n` sequences in the Python source, producing `SyntaxError` before any tests ran.
+- Corrected the test block to normal Python line breaks on the existing PR #147 feature branch. The intended regression rejects boolean `timeout_seconds` values in both provider create and update request contracts before numeric coercion.
+- Fix commit: `d91b5e8d50b834d8730b1454466ac8716e9cc209`. New exact-head backend CI is required; no pass is claimed yet.
+- Scope remains validation-only; provider API behavior and architecture are unchanged.
