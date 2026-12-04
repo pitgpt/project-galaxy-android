@@ -2269,3 +2269,92 @@ def test_conversation_model_selection_rejects_provider_without_chat_capability(
     assert run(store.get_conversation_model(
         principal_id="owner-a", conversation_id="capability-chat"
     )) is None
+
+
+
+def test_memory_correction_rejects_superseded_replacement_status(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="original",
+            content="The original confirmed fact",
+            status="confirmed",
+        ),
+    ))
+
+    with pytest.raises(ValueError, match="correction cannot itself be marked superseded"):
+        run(store.correct_memory(
+            principal_id="owner",
+            previous_memory_id="original",
+            replacement=MemorySnippet(
+                memory_id="invalid-replacement",
+                content="A replacement cannot already be superseded",
+                status="superseded",
+                links=(
+                    MemoryLink(
+                        target_memory_id="original",
+                        relation="supersedes",
+                    ),
+                ),
+            ),
+        ))
+
+    original = run(store.get_memory(principal_id="owner", memory_id="original"))
+    replacement = run(store.get_memory(principal_id="owner", memory_id="invalid-replacement"))
+    assert original is not None
+    assert original.memory.status == "confirmed"
+    assert replacement is None
+
+
+def test_concurrent_memory_corrections_allow_only_one_supersession(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="original",
+            content="Original preference before correction",
+            status="confirmed",
+        ),
+    ))
+
+    async def race_corrections():
+        return await asyncio.gather(
+            *(
+                store.correct_memory(
+                    principal_id="owner",
+                    previous_memory_id="original",
+                    replacement=MemorySnippet(
+                        memory_id=f"replacement-{index}",
+                        content=f"Corrected preference variant {index}",
+                        status="confirmed",
+                        links=(
+                            MemoryLink(
+                                target_memory_id="original",
+                                relation="supersedes",
+                            ),
+                        ),
+                    ),
+                )
+                for index in range(2)
+            ),
+            return_exceptions=True,
+        )
+
+    results = run(race_corrections())
+    assert sum(result is True for result in results) == 1
+    conflicts = [result for result in results if isinstance(result, MemoryCorrectionConflict)]
+    assert len(conflicts) == 1
+
+    original = run(store.get_memory(principal_id="owner", memory_id="original"))
+    replacements = [
+        run(store.get_memory(principal_id="owner", memory_id=f"replacement-{index}"))
+        for index in range(2)
+    ]
+    assert original is not None
+    assert original.memory.status == "superseded"
+    assert sum(record is not None for record in replacements) == 1
+    winner = next(record for record in replacements if record is not None)
+    assert winner.memory.links == (
+        MemoryLink(target_memory_id="original", relation="supersedes"),
+    )

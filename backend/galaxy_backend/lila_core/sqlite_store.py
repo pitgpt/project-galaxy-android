@@ -2956,6 +2956,8 @@ class SqliteLilaStore:
         replacement: MemorySnippet,
     ) -> bool:
         validated = MemorySnippet.model_validate(replacement)
+        if validated.status == "superseded":
+            raise ValueError("a correction cannot itself be marked superseded")
         if validated.memory_id == previous_memory_id:
             raise ValueError("a correction must use a new memory identifier")
         if not any(

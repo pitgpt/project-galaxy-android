@@ -785,3 +785,11 @@ Provider create and update request contracts now reject boolean `timeout_seconds
 - Corrected the test block to normal Python line breaks on the existing PR #147 feature branch. The intended regression rejects boolean `timeout_seconds` values in both provider create and update request contracts before numeric coercion.
 - Fix commit: `d91b5e8d50b834d8730b1454466ac8716e9cc209`. New exact-head backend CI is required; no pass is claimed yet.
 - Scope remains validation-only; provider API behavior and architecture are unchanged.
+
+
+
+## Memory correction storage invariants — 2026-12-04
+
+The encrypted SQLite MemoryWriter enforces the correction state transition independently of the HTTP layer: a replacement record cannot be submitted already marked `superseded`. This prevents direct internal callers from creating a new record that is born terminal while claiming to supersede an earlier record.
+
+Concurrent corrections of the same owner-scoped source record are serialized by the existing `BEGIN IMMEDIATE` transaction. A regression now races two distinct replacements and verifies exactly one commit, one `MemoryCorrectionConflict`, one surviving replacement, and a superseded original. A separate regression verifies that a rejected terminal replacement leaves the original unchanged and stores no replacement. No schema, endpoint, dependency, or authorization boundary changed.
