@@ -79,7 +79,7 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
         {"role": "user", "content": "Продолжим?"},
     ]
     assert captured["body"]["model"] == "qwen-local"
-    assert captured["body"]["stream"] is True
+    assert captured["body"]["stream"] is False
 
 
 def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():
@@ -100,7 +100,7 @@ def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             adapter = OpenAICompatibleModelAdapter(client, make_config())
-            return await adapter.generate(make_context())
+            return await adapter.generate_stream(make_context())
 
     response = asyncio.run(scenario())
 
@@ -155,7 +155,7 @@ def test_adapter_rejects_malformed_sse_event_without_exposing_provider_body():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             adapter = OpenAICompatibleModelAdapter(client, make_config())
             with pytest.raises(ModelAdapterContractError) as captured:
-                await adapter.generate(make_context())
+                await adapter.generate_stream(make_context())
             assert "private-provider-detail" not in str(captured.value)
 
     asyncio.run(scenario())

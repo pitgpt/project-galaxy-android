@@ -276,13 +276,30 @@ class OpenAICompatibleModelAdapter:
         return messages
 
     async def generate(self, context: AssembledContext) -> CoreTurnResponse:
-        return await self.generate_stream(context)
+        return await self._generate(
+            context,
+            streaming=False,
+            emit_delta=None,
+        )
 
     async def generate_stream(
         self,
         context: AssembledContext,
         *,
         emit_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> CoreTurnResponse:
+        return await self._generate(
+            context,
+            streaming=True,
+            emit_delta=emit_delta,
+        )
+
+    async def _generate(
+        self,
+        context: AssembledContext,
+        *,
+        streaming: bool,
+        emit_delta: Callable[[str], Awaitable[None]] | None,
     ) -> CoreTurnResponse:
         headers = {"Accept": "application/json"}
         if self._config.api_key:
@@ -291,7 +308,7 @@ class OpenAICompatibleModelAdapter:
         body = {
             "model": self._config.model_id,
             "messages": self._messages(context),
-            "stream": True,
+            "stream": streaming,
         }
         try:
             async with self._http_client.stream(
