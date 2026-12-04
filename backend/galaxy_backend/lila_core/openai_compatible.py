@@ -354,7 +354,7 @@ class OpenAICompatibleModelAdapter:
                 event_data.append(value[1:] if value.startswith(" ") else value)
 
         try:
-            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+            async for chunk in response.aiter_bytes():
                 received_bytes += len(chunk)
                 if received_bytes > MAX_PROVIDER_RESPONSE_BYTES:
                     raise ModelAdapterContractError(
