@@ -7,6 +7,7 @@ only typed assistant content plus non-secret provider/model identifiers.
 
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import json
 import re
@@ -184,7 +185,7 @@ class OpenAICompatibleModelAdapter:
         body = {
             "model": self._config.model_id,
             "messages": self._messages(context),
-            "stream": False,
+            "stream": True,
         }
         try:
             async with self._http_client.stream(
@@ -195,13 +196,18 @@ class OpenAICompatibleModelAdapter:
                 timeout=httpx.Timeout(float(self._config.timeout_seconds)),
             ) as response:
                 response.raise_for_status()
-                response_body = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                    if len(response_body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
-                        raise ModelAdapterContractError(
-                            "The configured Lila model provider response exceeds the supported size"
-                        )
-                    response_body.extend(chunk)
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if content_type == "text/event-stream":
+                    content = await self._read_streaming_content(response)
+                else:
+                    response_body = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                        if len(response_body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
+                            raise ModelAdapterContractError(
+                                "The configured Lila model provider response exceeds the supported size"
+                            )
+                        response_body.extend(chunk)
+                    content = self._read_json_content(response_body)
         except httpx.HTTPStatusError as exc:
             # Classify only the numeric status. Never expose provider response
             # bodies, headers, URLs, or diagnostics to the Core/API caller.
@@ -234,16 +240,6 @@ class OpenAICompatibleModelAdapter:
                 "The configured Lila model provider is temporarily unavailable"
             ) from None
 
-        try:
-            payload = json.loads(response_body)
-            choices = payload["choices"]
-            message = choices[0]["message"]
-            content = message["content"]
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise ModelAdapterContractError(
-                "The configured Lila model provider returned an unsupported response"
-            ) from None
-
         if not isinstance(content, str) or not content.strip():
             raise ModelAdapterContractError(
                 "The configured Lila model provider returned no assistant text"
@@ -259,3 +255,117 @@ class OpenAICompatibleModelAdapter:
             provider_id=self._config.provider_id,
             model_id=self._config.model_id,
         )
+
+    @staticmethod
+    def _read_json_content(response_body: bytearray) -> str:
+        try:
+            payload = json.loads(response_body)
+            choices = payload["choices"]
+            message = choices[0]["message"]
+            content = message["content"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned an unsupported response"
+            ) from None
+        if not isinstance(content, str):
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned no assistant text"
+            )
+        return content
+
+    @staticmethod
+    async def _read_streaming_content(response: httpx.Response) -> str:
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        pending = ""
+        event_data: list[str] = []
+        output: list[str] = []
+        received_bytes = 0
+        received_chars = 0
+        completed = False
+
+        def accept_event() -> None:
+            nonlocal completed, received_chars
+            if not event_data or completed:
+                event_data.clear()
+                return
+            event = "\n".join(event_data)
+            event_data.clear()
+            if event == "[DONE]":
+                completed = True
+                return
+            try:
+                payload = json.loads(event)
+                choices = payload["choices"]
+            except (KeyError, TypeError, ValueError):
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider returned an unsupported stream event"
+                ) from None
+            if not isinstance(choices, list):
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider returned an unsupported stream event"
+                )
+            if not choices:
+                return
+            try:
+                delta = choices[0].get("delta", {})
+                fragment = delta.get("content")
+            except (AttributeError, IndexError, TypeError):
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider returned an unsupported stream event"
+                ) from None
+            if fragment is None:
+                return
+            if not isinstance(fragment, str):
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider returned an unsupported stream event"
+                )
+            received_chars += len(fragment)
+            if received_chars > 12_000:
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider response exceeds the supported text length"
+                )
+            output.append(fragment)
+
+        def consume_line(line: str) -> None:
+            if line == "":
+                accept_event()
+            elif line.startswith(":"):
+                return
+            elif line.startswith("data:"):
+                value = line[5:]
+                event_data.append(value[1:] if value.startswith(" ") else value)
+
+        try:
+            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                received_bytes += len(chunk)
+                if received_bytes > MAX_PROVIDER_RESPONSE_BYTES:
+                    raise ModelAdapterContractError(
+                        "The configured Lila model provider response exceeds the supported size"
+                    )
+                pending += decoder.decode(chunk)
+                if len(pending.encode("utf-8")) > MAX_PROVIDER_RESPONSE_BYTES:
+                    raise ModelAdapterContractError(
+                        "The configured Lila model provider response exceeds the supported size"
+                    )
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    consume_line(line.removesuffix("\r"))
+            pending += decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned an unsupported stream encoding"
+            ) from None
+
+        if pending:
+            consume_line(pending.removesuffix("\r"))
+        accept_event()
+        if not completed:
+            raise ModelProviderUnavailable(
+                "The configured Lila model provider stream ended before completion"
+            )
+        content = "".join(output)
+        if not content.strip():
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned no assistant text"
+            )
+        return content
