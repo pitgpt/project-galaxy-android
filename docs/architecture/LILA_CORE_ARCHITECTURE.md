@@ -161,3 +161,11 @@ The existing authenticated Core composition exposes read-only `GET /v1/lila/mode
 The response contains the non-secret configured provider ID and model IDs only. Upstream metadata is discarded, duplicate IDs are removed, the result is capped at 100 entries, each ID is limited to 256 characters, and the decoded response is capped at 1 MiB. Authentication is required; absent Core provider configuration fails closed. Provider errors are mapped to stable sanitized API details, and redirects are not followed so bearer credentials cannot be forwarded to another origin.
 
 This is discovery for the single configured endpoint, not a multi-provider CRUD registry or a model router. Persisted provider switching, client-selected model execution, endpoint probing across arbitrary user URLs, and per-provider credential storage remain outside this increment. The endpoint contract is compatible with OpenAI-style `/v1/models` responses and can be used by configured local OpenAI-compatible servers, but live Ollama/LM Studio/llama.cpp catalog behavior is not claimed until service-level E2E is run against each real server.
+
+
+
+## Streaming completion integrity regression — 2026-12-04
+
+The OpenAI-compatible SSE adapter must not treat a provider stream that emits partial assistant text and then closes without the protocol `[DONE]` marker as a completed model response. It raises the existing sanitized `ModelProviderUnavailable` path instead. A regression now asserts that provisional deltas may have been emitted, no successful final response is returned, and the HTTPX stream is closed. This preserves the Core's existing durable-turn/idempotency boundary: provisional UI text is not evidence that the assistant turn committed.
+
+Test added in `backend/tests/test_lila_core_openai_compatible.py` on the existing streaming feature branch. Exact-head CI is pending for the new commit; the prior validated parent was `b73251670ffe0de87d20eb3f6ac8e73561d3c64c` (Backend CI run #47301493068, success).
