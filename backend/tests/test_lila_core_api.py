@@ -1105,6 +1105,30 @@ def test_lila_memory_consolidation_proposals_are_owner_scoped_and_review_only(tm
     assert api_budget.calls == ["user-a", "user-b"]
 
 
+def test_lila_memory_consolidation_proposals_reject_nan_threshold(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-consolidation-nan.sqlite3", STORE_KEY)
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=budget,
+        settings=settings,
+    ) as client:
+        response = client.get(
+            "/v1/lila/memory/consolidation/proposals?min_similarity=NaN",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Lila memory consolidation request is invalid"
+    assert adapter.inputs == []
+    assert budget.calls == []
+
+
 def test_lila_memory_consolidation_proposals_use_independent_maintenance_budget(tmp_path):
     from dataclasses import replace
 
