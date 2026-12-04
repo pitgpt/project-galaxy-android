@@ -896,6 +896,19 @@ class SqliteLilaStore:
                     raise LilaStoreIntegrityError(
                         "Stored Lila memory identifier does not match its authenticated index"
                     )
+                expected_term_keys = set(self._term_keys(owner_key, memory.content)) or {""}
+                stored_term_keys = {
+                    str(term_row["term_key"])
+                    for term_row in connection.execute(
+                        "SELECT term_key FROM lila_memory_terms "
+                        "WHERE owner_key=? AND memory_key=?",
+                        (owner_key, memory_key),
+                    )
+                }
+                if stored_term_keys != expected_term_keys:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory term index failed integrity validation"
+                    )
                 counts["memories"] += 1
 
             vector_query = (
