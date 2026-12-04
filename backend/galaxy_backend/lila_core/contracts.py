@@ -302,6 +302,13 @@ class ProviderUpdateRequest(BaseModel):
             raise ValueError("api_key and clear_api_key cannot be used together")
         return self
 
+    @field_validator("timeout_seconds", mode="before")
+    @classmethod
+    def reject_boolean_timeout(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("timeout_seconds must be a numeric duration, not a boolean")
+        return value
+
     @field_validator("api_key")
     @classmethod
     def validate_api_key(cls, value: SecretStr | None) -> SecretStr | None:
