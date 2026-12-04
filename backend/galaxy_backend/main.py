@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import time
 import uuid
 from uuid import UUID
@@ -844,6 +845,11 @@ def create_app(
         min_similarity: float = Query(default=0.985, ge=0.95, le=1.0),
     ):
         """Return bounded, owner-scoped consolidation candidates without mutation."""
+        if not math.isfinite(min_similarity):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory consolidation request is invalid",
+            )
         get_lila_memory_component(request, writer=False)
         await check_lila_memory_consolidation_api_budget(request, user_id)
         semantic_search, dimensions = require_lila_memory_consolidation_profile(request)
