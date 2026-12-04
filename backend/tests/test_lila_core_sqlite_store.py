@@ -2234,3 +2234,38 @@ def test_save_provider_rejects_malformed_payload_before_store_initialization(
 
     # Validation must happen before DB initialization or a ciphertext record is written.
     assert not path.exists()
+
+
+
+def test_conversation_model_selection_rejects_provider_without_chat_capability(
+    tmp_path, monkeypatch
+):
+    store = SqliteLilaStore(tmp_path / "provider-capability.sqlite3", KEY)
+    provider = {
+        "provider_id": "provider-no-chat",
+        "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "model-a",
+        "api_key": None,
+        "timeout_seconds": 30,
+        "capabilities": ["chat"],
+        "enabled": True,
+    }
+    run(store.save_provider(principal_id="owner-a", provider=provider))
+    monkeypatch.setattr(
+        store,
+        "_decode_provider",
+        lambda *args, **kwargs: {**provider, "capabilities": []},
+    )
+
+    with pytest.raises(ValueError, match="Selected provider does not support chat"):
+        run(store.set_conversation_model(
+            principal_id="owner-a",
+            conversation_id="capability-chat",
+            provider_id="provider-no-chat",
+            model_id="model-a",
+        ))
+
+    assert run(store.get_conversation_model(
+        principal_id="owner-a", conversation_id="capability-chat"
+    )) is None
