@@ -2358,3 +2358,41 @@ def test_concurrent_memory_corrections_allow_only_one_supersession(tmp_path):
     assert winner.memory.links == (
         MemoryLink(target_memory_id="original", relation="supersedes"),
     )
+
+
+def test_backup_rejects_tampered_memory_retrieval_term_index(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="indexed-memory",
+            content="private nebula telescope preference",
+            status="confirmed",
+        ),
+    ))
+
+    owner_key = store._owner_key("owner")
+    memory_key = store._resource_key("memory", "indexed-memory", 128)
+    database = sqlite3.connect(path)
+    try:
+        row = database.execute(
+            "SELECT term_key FROM lila_memory_terms "
+            "WHERE owner_key=? AND memory_key=? LIMIT 1",
+            (owner_key, memory_key),
+        ).fetchone()
+        assert row is not None
+        replacement_term = "f" * 64
+        if row[0] == replacement_term:
+            replacement_term = "e" * 64
+        database.execute(
+            "UPDATE lila_memory_terms SET term_key=? "
+            "WHERE owner_key=? AND memory_key=? AND term_key=?",
+            (replacement_term, owner_key, memory_key, row[0]),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="memory term index"):
+        run(store.create_backup(tmp_path / "tampered-backup.sqlite3"))
