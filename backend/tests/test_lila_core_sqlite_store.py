@@ -1,9 +1,11 @@
 import asyncio
+import os
 import sqlite3
 import stat
 
 import pytest
 
+import galaxy_backend.lila_core.sqlite_store as sqlite_store_module
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
@@ -209,11 +211,44 @@ def test_database_uses_wal_and_private_file_mode(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
     run(store.initialize())
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     database = sqlite3.connect(path)
     assert database.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     assert database.execute("PRAGMA synchronous").fetchone()[0] == 2
     database.close()
+
+
+def test_windows_database_directory_privacy_uses_acl_validation(tmp_path, monkeypatch):
+    checked = []
+    monkeypatch.setattr(sqlite_store_module, "_is_windows_platform", lambda: True)
+    monkeypatch.setattr(
+        sqlite_store_module,
+        "_windows_acl_is_private",
+        lambda path: checked.append(path) or True,
+    )
+
+    sqlite_store_module._check_private_directory(tmp_path)
+
+    assert checked == [tmp_path]
+
+
+def test_windows_database_directory_rejects_broad_acl(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite_store_module, "_is_windows_platform", lambda: True)
+    monkeypatch.setattr(sqlite_store_module, "_windows_acl_is_private", lambda path: False)
+
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        sqlite_store_module._check_private_directory(tmp_path)
+
+
+def test_windows_acl_accepts_only_owner_and_trusted_os_principals():
+    owner_sid = "S-1-5-21-100-200-300-1001"
+
+    assert sqlite_store_module._sid_is_private(owner_sid, owner_sid)
+    assert sqlite_store_module._sid_is_private("S-1-5-18", owner_sid)
+    assert sqlite_store_module._sid_is_private("S-1-15-2-123-456", owner_sid)
+    assert not sqlite_store_module._sid_is_private("S-1-5-11", owner_sid)
+    assert not sqlite_store_module._sid_is_private("S-1-5-21-100-200-300-513", owner_sid)
 
 
 def test_rejects_relative_path_and_wrong_key_length(tmp_path):

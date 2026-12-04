@@ -11,6 +11,7 @@ never persisted by this adapter.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import hmac
 import json
@@ -38,6 +39,132 @@ from .memory import (
 
 class LilaStoreIntegrityError(RuntimeError):
     """Stored Lila data failed authenticated decryption or validation."""
+
+
+_WINDOWS_ADMINISTRATIVE_SIDS = {"SY", "BA", "S-1-5-18", "S-1-5-32-544"}
+
+
+def _is_windows_platform() -> bool:
+    return os.name == "nt"
+
+
+def _check_private_directory(path: Path) -> None:
+    if _is_windows_platform():
+        is_private = _windows_acl_is_private(path)
+    else:
+        is_private = not (stat.S_IMODE(path.stat().st_mode) & 0o077)
+    if not is_private:
+        raise RuntimeError("Lila database directory must be private to the service account")
+
+
+def _sid_is_private(sid: str, owner_sid: str) -> bool:
+    sid = sid.upper()
+    return (
+        sid == owner_sid.upper()
+        or sid in _WINDOWS_ADMINISTRATIVE_SIDS
+        or sid.startswith("S-1-15-2-")
+        or sid.startswith("S-1-15-3-")
+    )
+
+
+def _windows_acl_is_private(path: Path) -> bool:
+    """Check the effective inherited DACL without changing existing permissions."""
+    if not _is_windows_platform():
+        return False
+
+    class AclSizeInformation(ctypes.Structure):
+        _fields_ = [
+            ("ace_count", ctypes.c_uint32),
+            ("acl_bytes_in_use", ctypes.c_uint32),
+            ("acl_bytes_free", ctypes.c_uint32),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_named_security_info = advapi32.GetNamedSecurityInfoW
+    get_named_security_info.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_named_security_info.restype = ctypes.c_uint32
+    get_acl_information = advapi32.GetAclInformation
+    get_acl_information.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+    ]
+    get_acl_information.restype = ctypes.c_int
+    get_ace = advapi32.GetAce
+    get_ace.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    get_ace.restype = ctypes.c_int
+    convert_sid_to_string = advapi32.ConvertSidToStringSidW
+    convert_sid_to_string.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    convert_sid_to_string.restype = ctypes.c_int
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    try:
+        error = get_named_security_info(
+            str(path), 1, 5, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+            ctypes.byref(descriptor)
+        )
+        if error != 0 or not owner.value or not dacl.value:
+            return False
+
+        def sid_to_string(sid: ctypes.c_void_p) -> str | None:
+            value = ctypes.c_wchar_p()
+            if not convert_sid_to_string(sid, ctypes.byref(value)):
+                return None
+            try:
+                return value.value
+            finally:
+                local_free(ctypes.cast(value, ctypes.c_void_p))
+
+        owner_sid = sid_to_string(owner)
+        if not owner_sid:
+            return False
+        acl_info = AclSizeInformation()
+        if not get_acl_information(
+            dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
+        ):
+            return False
+        for index in range(acl_info.ace_count):
+            ace = ctypes.c_void_p()
+            if not get_ace(dacl, index, ctypes.byref(ace)) or not ace.value:
+                return False
+            ace_type = ctypes.c_ubyte.from_address(ace.value).value
+            if ace_type not in {0, 5, 9, 11}:  # ACCESS_ALLOWED* ACE variants
+                if ace_type == 4:  # Obsolete ACCESS_ALLOWED_COMPOUND_ACE.
+                    return False
+                continue
+            if ace_type in {5, 11}:  # Object ACEs place optional GUIDs before the SID.
+                object_flags = ctypes.c_uint32.from_address(ace.value + 8).value
+                sid_offset = 12 + (16 if object_flags & 1 else 0) + (16 if object_flags & 2 else 0)
+            else:
+                sid_offset = 8
+            sid = ctypes.c_void_p(ace.value + sid_offset)
+            sid_string = sid_to_string(sid)
+            if not sid_string:
+                return False
+            if not _sid_is_private(sid_string, owner_sid):
+                return False
+    except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        return False
+    finally:
+        if descriptor.value:
+            local_free(descriptor)
+    return True
 
 
 class SqliteLilaStore:
@@ -99,9 +226,7 @@ class SqliteLilaStore:
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        directory_mode = stat.S_IMODE(self._path.parent.stat().st_mode)
-        if directory_mode & 0o077:
-            raise RuntimeError("Lila database directory must be private to the service account")
+        _check_private_directory(self._path.parent)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         if self._path.is_symlink():
             raise RuntimeError("Lila database path must not be a symbolic link")
@@ -110,7 +235,10 @@ class SqliteLilaStore:
             file_stat = os.fstat(descriptor)
             if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
                 raise RuntimeError("Lila database path must be a private regular file")
-            os.fchmod(descriptor, 0o600)
+            if _is_windows_platform():
+                _check_private_directory(self._path)
+            else:
+                os.fchmod(descriptor, 0o600)
         finally:
             os.close(descriptor)
 
