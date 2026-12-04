@@ -189,3 +189,8 @@ A POSIX regression in `backend/tests/test_lila_core_sqlite_store.py` verifies th
 - Backend CI run #47391020634: SUCCESS, completed 2026-12-04 17:49 UTC. The prior successful run at `b732516...` is not used as exact-head evidence for this revision.
 - PR remains OPEN / Draft and is not merged. The successful workflow does not establish live Ollama, llama.cpp or LM Studio interoperability; its bounded local service fixture remains a protocol test, not a vendor runtime.
 - Android and Windows client acceptance is DEFERRED / NOT TESTED by current development scope.
+
+
+## Authenticated provider catalog through production composition — 2026-12-05
+
+The existing service-level local HTTP provider E2E now verifies model discovery on the same FastAPI production composition root used for authenticated streaming turns. The loopback provider exposes a bounded OpenAI-compatible `GET /v1/models` fixture; the test proves unauthenticated Core discovery returns 401 without upstream egress, authenticated discovery returns only configured provider ID and model IDs, and the server-held provider credential is used only on the provider hop and is absent from the Core response. The same test then streams a turn through that provider and checks durable owner-scoped history. This adds coverage for the existing discovery contract; it does not introduce client-supplied endpoints, multi-provider routing, or new dependencies. The fixture is a protocol-level local HTTP service, not a live vendor server.
