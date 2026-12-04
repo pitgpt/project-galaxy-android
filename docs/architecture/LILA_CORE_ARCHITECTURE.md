@@ -174,3 +174,10 @@ Test added in `backend/tests/test_lila_core_openai_compatible.py` on the existin
 ## Real local-provider service E2E — 2026-12-04
 
 A backend integration test exercises the configured FastAPI lifespan composition root with a real loopback TCP HTTP server implementing the OpenAI Chat Completions-compatible SSE contract. The request travels through authenticated Core streaming, the production OpenAI-compatible adapter, and encrypted SQLite history. The test verifies provider/model identity, bearer-secret use only on the server-to-provider hop, completion ordering, durable user/assistant history, and cross-owner isolation after the request. The fixture uses Python's standard-library HTTP server; it introduces no runtime dependency and does not pretend to be a real Ollama, LM Studio, or llama.cpp installation. This closes the mocked-transport gap for the service boundary, while live-provider interoperability and physical-device acceptance remain separate.
+
+
+### Backup destination publication hardening
+
+The encrypted SQLite backup publisher uses a same-directory temporary snapshot and an atomic no-replace hard-link publication. A dangling symbolic link at the destination is still an occupied directory entry even though `Path.exists()` follows the link and reports false. The final `os.link` must therefore remain the authoritative no-replace operation; it must fail rather than follow or replace that dangling link.
+
+A POSIX regression in `backend/tests/test_lila_core_sqlite_store.py` verifies that a dangling destination symlink is preserved, its target is not created, and the temporary backup is cleaned up. This is path-publication hardening only; it does not provide whole-store anti-rollback protection or an independent trusted checkpoint.
