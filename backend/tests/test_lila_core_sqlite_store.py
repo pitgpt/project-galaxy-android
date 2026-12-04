@@ -315,13 +315,14 @@ Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
         environment = os.environ.copy()
         environment["LILA_ACL_TEST_PATH"] = str(path)
         environment["LILA_ACL_TEST_BROAD"] = "1" if broad else "0"
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", acl_script],
-            check=True,
+        result = subprocess.run(
+            ["pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", acl_script],
             capture_output=True,
             text=True,
             env=environment,
         )
+        if result.returncode:
+            pytest.fail(f"PowerShell ACL setup failed: {result.stderr.strip()}")
 
     set_acl(private_path)
     assert sqlite_store_module._windows_acl_is_private(private_path)
