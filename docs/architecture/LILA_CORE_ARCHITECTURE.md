@@ -197,3 +197,55 @@ flowchart TB
 ## 10. Что эта схема определяет — и чего пока не определяет
 
 Документ фиксирует концептуальную архитектуру и отношения между уровнями системы. Он **не** задаёт окончательные технологии, протоколы, API, схемы базы данных, формат памяти, конкретные модели или распределение процессов по устройствам. Эти решения должны оформляться отдельно в технических спецификациях и ADR, не нарушая перечисленные архитектурные инварианты.
+
+
+## Live LM Studio provider verification
+
+The provider-neutral Core adapter is exercised against LM Studio's real headless `llmster` runtime in the Linux Backend CI. The runtime serves a bounded CPU GGUF model through the OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints and is bound only to `127.0.0.1`. The authenticated E2E verifies provider discovery/selection, chat, durable AES-GCM-protected history after application recreation and owner isolation. This is service-level Linux verification, not Windows desktop or Android client verification; those remain deferred by user decision.
+
+
+## Durable Core SQLite recovery boundary
+
+The existing encrypted SqliteLilaStore exposes explicit operator-side create_backup() and restore_backup() operations.
+
+1. Backup uses SQLite's online backup API so committed WAL transactions are captured consistently.
+2. The snapshot is normalized to DELETE journal mode and published as one database file plus a bounded HMAC-authenticated manifest.
+3. The manifest binds the exact file digest, byte size, schema version and creation time; the HMAC key is derived from the existing storage key and is never persisted.
+4. Restore verifies manifest authentication, SHA-256, SQLite integrity_check, foreign-key consistency, schema version and the existing storage-key check before writing to a new destination.
+5. Existing paths are never overwritten. The operator must stop the service before switching its configured database path to the restored file.
+
+This is a backend recovery primitive, not a public HTTP route or scheduled backup service. It covers the Core SQLite database only; image/media storage and Redis operational state require separate backup policies. Off-site retention and a production restore drill remain unverified.
+
+
+## Durable turn-provenance integrity — SQLite schema v11
+
+Assistant-turn provider/model provenance is now cryptographically bound to its retained assistant message:
+
+- lila_messages.turn_metadata_mac stores a 32-byte HMAC derived from the existing storage index key, with the separate lila-turn-metadata-v1 domain prefix.
+- The canonical HMAC payload includes the owner HMAC key, conversation HMAC key, assistant sequence, provider ID, model ID, fallback source provider/model/reason and identity revision.
+- The write path stores the message MAC and lila_turn_metadata row in the same SQLite transaction. The paginated history path verifies the MAC before exposing provenance. Backup/restore's full record-integrity sweep checks the same binding.
+- The v10→v11 migration adds the message column and backfills existing provenance once. Older rows had no authenticator, so the migration authenticates the values present at upgrade time; it cannot establish pre-migration authenticity.
+- A metadata row without a matching message MAC, or a message MAC without its metadata row, fails closed. This binds retained provenance but is not a full append-only audit chain and cannot independently detect deletion of the entire message plus metadata.
+- Backend exact-head CI on code HEAD 063ebb08fbfabfdc9c8c59b7f83727cd8f3533a2 passed [#46916423884](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916423884) and [#46916416117](https://github.com/pitgpt/project-galaxy-android/actions/runs/46916416117): 420 passed, 4 skipped, 1 warning; authenticated Ollama, llama.cpp and LM Studio E2E passed.
+
+
+
+## P0 storage recovery — atomic no-replace publication
+
+The Core SQLite backup and restore paths publish files with same-directory hard links and create-if-absent semantics; competing destinations are never overwritten and unsupported hard-link filesystems fail closed. After a destination may have been published, no pathname-based rollback deletion is attempted. See the following “SQLite backup publication and recovery semantics” section for uncertain outcomes, orphan handling and operator recovery.
+
+
+## SQLite backup publication and recovery semantics
+
+The Core SQLite backup adapter publishes a database and signed manifest as separate same-directory hard links with create-if-absent semantics. The manifest is the restore commit marker. A database-only artifact left by a manifest collision is not a valid backup and restore rejects it.
+
+After a destination may have been published, the adapter must not attempt pathname-based rollback with a separate inode check and unlink: that sequence is not atomic and can delete a replacement. Post-link verification and directory-fsync failures surface as `LilaStorePublicationUncertainError`; the destination is preserved and must be inspected before retrying. This deliberately prefers a visible orphan/uncertain result over destructive cleanup.
+
+This contract covers the Core SQLite file only. It does not imply off-site replication, media/Redis backup or a production restore drill.
+
+
+## Authenticated transcript completeness (SQLite schema v12)
+
+Conversation history is protected by a per-message HMAC chain and a per-conversation authenticated head. The message MAC binds owner and conversation indexes, sequence, role, timestamp, nonce/ciphertext digests, and the previous MAC. The head binds message count, last sequence, and final MAC. Reads, turn appends (including idempotent completion), backup, and restore verify the chain and head.
+
+The v11→v12 migration backfills existing rows while preserving strictly increasing legacy sequence values. This detects message-row deletion, truncation, reordering, and modification while the authenticated seal remains present. It does not detect deletion of an entire conversation together with its seal or rollback of the complete database to an earlier valid snapshot; those require an external monotonic checkpoint or authenticated store-wide inventory. Memory-record deletion inventory remains separate work.

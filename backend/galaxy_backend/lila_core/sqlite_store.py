@@ -73,6 +73,10 @@ class LilaStoreIntegrityError(RuntimeError):
     """Stored Lila data failed authenticated decryption or validation."""
 
 
+class LilaStorePublicationUncertainError(RuntimeError):
+    """A destination may be visible, but directory durability is uncertain."""
+
+
 class SqliteLilaStore:
     """One-file encrypted store implementing history and memory reader/writers.
 
@@ -83,7 +87,10 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 10
+    _SCHEMA_VERSION = 12
+    _BACKUP_FORMAT = "lila-core-sqlite"
+    _BACKUP_MANIFEST_VERSION = 1
+    _MAX_BACKUP_MANIFEST_BYTES = 4_096
     _NONCE_BYTES = 12
     _MAX_MEMORY_VECTOR_DIMENSIONS = 4_096
     _MAX_MEMORY_VECTOR_PROFILES = 4
@@ -121,6 +128,9 @@ class SqliteLilaStore:
         encryption_subkey = hmac.new(master, b"lila-storage-encryption-v1", hashlib.sha256).digest()
         self._index_key = hmac.new(master, b"lila-storage-index-v1", hashlib.sha256).digest()
         self._cipher = AESGCM(encryption_subkey)
+        self._backup_manifest_key = hmac.new(
+            master, b"lila-backup-manifest-v1", hashlib.sha256
+        ).digest()
         self._path = path
         self._initialized = False
         self._init_lock = Lock()
@@ -130,6 +140,1090 @@ class SqliteLilaStore:
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._ensure_initialized_sync)
+
+    async def create_backup(self, destination: str | Path) -> dict[str, int | str]:
+        """Create an authenticated, single-file SQLite snapshot and signed manifest.
+
+        SQLite's online backup API includes committed WAL data. The destination
+        is never overwritten; both files are published atomically within a
+        private directory. The manifest key is derived from, but never stores,
+        the caller-supplied storage key.
+        """
+        await self.initialize()
+        return await asyncio.to_thread(self._create_backup_sync, Path(destination))
+
+    @classmethod
+    async def restore_backup(
+        cls,
+        backup_path: str | Path,
+        destination_path: str | Path,
+        encryption_key: bytes,
+        minimum_backup_created_at_ms: int | None = None,
+    ) -> dict[str, int | str]:
+        """Restore a verified backup, optionally enforcing a trusted external age floor.
+
+        The minimum timestamp must come from a monotonic trust source outside
+        this backup artifact (for example, an operator-controlled recovery
+        checkpoint). A timestamp stored only in the SQLite database or its
+        manifest cannot independently prevent whole-store rollback.
+        """
+        return await asyncio.to_thread(
+            cls._restore_backup_sync,
+            Path(backup_path),
+            Path(destination_path),
+            encryption_key,
+            minimum_backup_created_at_ms,
+        )
+
+    def _create_backup_sync(self, destination: Path) -> dict[str, int | str]:
+        if not destination.is_absolute():
+            raise ValueError("Lila backup destination must be an absolute path")
+        destination = Path(os.path.abspath(destination))
+        if destination == self._path:
+            raise ValueError("Lila backup must not replace the live database")
+        manifest_path = Path(f"{destination}.manifest.json")
+        if manifest_path == self._path:
+            raise ValueError("Lila backup manifest conflicts with the live database")
+
+        parent = destination.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._validate_private_directory(parent)
+        if os.path.lexists(destination) or os.path.lexists(manifest_path):
+            raise FileExistsError("Lila backup destination already exists")
+        self._validate_private_regular_file(self._path)
+
+        token = secrets.token_hex(12)
+        temporary_database = parent / f".{destination.name}.{token}.tmp"
+        temporary_manifest = parent / f".{destination.name}.{token}.manifest.tmp"
+        try:
+            descriptor = os.open(
+                temporary_database,
+                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.fchmod(descriptor, 0o600)
+            os.close(descriptor)
+
+            source = self._connect()
+            target: sqlite3.Connection | None = None
+            try:
+                target = sqlite3.connect(
+                    str(temporary_database), timeout=5.0, isolation_level=None
+                )
+                source.backup(target, pages=128, sleep=0.05)
+                journal_mode = str(
+                    target.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                ).lower()
+                if journal_mode != "delete":
+                    raise LilaStoreIntegrityError("Lila backup journal mode is invalid")
+                version = int(target.execute("PRAGMA user_version").fetchone()[0])
+                if version != self._SCHEMA_VERSION:
+                    raise LilaStoreIntegrityError("Lila backup schema version is unsupported")
+                integrity = tuple(
+                    str(row[0]).lower()
+                    for row in target.execute("PRAGMA integrity_check").fetchall()
+                )
+                if integrity != ("ok",):
+                    raise LilaStoreIntegrityError("Lila backup database failed integrity validation")
+                if target.execute("PRAGMA foreign_key_check").fetchall():
+                    raise LilaStoreIntegrityError("Lila backup database has foreign-key violations")
+                key_row = target.execute(
+                    "SELECT key_check FROM lila_meta WHERE singleton=1"
+                ).fetchone()
+                if key_row is None or not hmac.compare_digest(
+                    bytes(key_row[0]), self._key_check()
+                ):
+                    raise LilaStoreIntegrityError("Lila backup storage key does not match")
+            finally:
+                if target is not None:
+                    target.close()
+                source.close()
+
+            for suffix in ("-wal", "-shm"):
+                if os.path.lexists(Path(f"{temporary_database}{suffix}")):
+                    raise LilaStoreIntegrityError("Lila backup is not a self-contained snapshot")
+            self._validate_private_regular_file(temporary_database)
+            self._verify_backup_database(temporary_database, self._key_check())
+            self._verify_encrypted_records_sync(temporary_database)
+            self._fsync_file(temporary_database)
+            digest, size = self._sha256_file(temporary_database)
+
+            fields: dict[str, int | str] = {
+                "format": self._BACKUP_FORMAT,
+                "version": self._BACKUP_MANIFEST_VERSION,
+                "schema_version": self._SCHEMA_VERSION,
+                "created_at_ms": int(time.time() * 1000),
+                "database_size": size,
+                "database_sha256": digest,
+            }
+            canonical = json.dumps(
+                fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("ascii")
+            signature = hmac.new(
+                self._backup_manifest_key,
+                b"lila-backup-manifest-v1\0" + canonical,
+                hashlib.sha256,
+            ).hexdigest()
+            manifest = json.dumps(
+                {**fields, "signature": signature},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("ascii")
+            descriptor = os.open(
+                temporary_manifest,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                os.fchmod(descriptor, 0o600)
+                self._write_all(descriptor, manifest)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+            # Hard-link publication is atomic and never replaces an existing
+            # target. The manifest remains the commit marker for restore.
+            self._publish_file_no_replace(temporary_database, destination)
+            self._publish_file_no_replace(temporary_manifest, manifest_path)
+            try:
+                temporary_database.unlink()
+                temporary_manifest.unlink()
+                self._fsync_directory(parent)
+            except OSError as exc:
+                raise LilaStorePublicationUncertainError(
+                    "Lila backup may be published; inspect the database and manifest before retrying"
+                ) from exc
+            return {
+                **fields,
+                "backup_path": str(destination),
+                "manifest_path": str(manifest_path),
+            }
+        except BaseException:
+            # Published paths are never rolled back by pathname. A lstat/unlink
+            # sequence can delete a different file if the destination is swapped
+            # between the check and unlink. The manifest is the backup commit
+            # marker; an incomplete database-only artifact is not restorable.
+            try:
+                self._fsync_directory(parent)
+            except OSError:
+                pass
+            raise
+        finally:
+            for path in (temporary_database, temporary_manifest):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    @classmethod
+    def _restore_backup_sync(
+        cls,
+        backup_path: Path,
+        destination_path: Path,
+        encryption_key: bytes,
+        minimum_backup_created_at_ms: int | None = None,
+    ) -> dict[str, int | str]:
+        if minimum_backup_created_at_ms is not None and (
+            isinstance(minimum_backup_created_at_ms, bool)
+            or not isinstance(minimum_backup_created_at_ms, int)
+            or minimum_backup_created_at_ms < 0
+        ):
+            raise ValueError("Lila trusted backup timestamp must be a non-negative integer")
+        if not isinstance(encryption_key, (bytes, bytearray)) or len(encryption_key) != 32:
+            raise ValueError("Lila storage encryption key must contain exactly 32 bytes")
+        master = bytes(encryption_key)
+        if not backup_path.is_absolute() or not destination_path.is_absolute():
+            raise ValueError("Lila backup and restore paths must be absolute")
+        backup_path = Path(os.path.abspath(backup_path))
+        destination_path = Path(os.path.abspath(destination_path))
+        manifest_path = Path(f"{backup_path}.manifest.json")
+        if destination_path in {backup_path, manifest_path}:
+            raise ValueError("Lila restore destination conflicts with its backup source")
+
+        cls._validate_private_regular_file(backup_path)
+        for suffix in ("-wal", "-shm"):
+            if os.path.lexists(Path(f"{backup_path}{suffix}")):
+                raise LilaStoreIntegrityError("Lila backup is not a self-contained snapshot")
+        manifest = cls._read_backup_manifest(manifest_path, master)
+        if minimum_backup_created_at_ms is not None and int(
+            manifest["created_at_ms"]
+        ) < minimum_backup_created_at_ms:
+            raise LilaStoreIntegrityError(
+                "Lila backup predates the trusted restore checkpoint"
+            )
+        digest, size = cls._sha256_file(backup_path)
+        if size != manifest["database_size"] or not hmac.compare_digest(
+            digest, str(manifest["database_sha256"])
+        ):
+            raise LilaStoreIntegrityError("Lila backup digest does not match its manifest")
+
+        index_key = hmac.new(master, b"lila-storage-index-v1", hashlib.sha256).digest()
+        expected_key_check = hmac.new(
+            index_key, b"lila-store-key-check-v1", hashlib.sha256
+        ).digest()
+        source_schema = int(manifest["schema_version"])
+        cls._verify_backup_database(backup_path, expected_key_check, schema_version=source_schema)
+        verifier = cls(backup_path, master)
+        if source_schema == cls._SCHEMA_VERSION:
+            verifier._verify_encrypted_records_sync(backup_path)
+
+        # Authenticate the original v11 artifact first, then migrate only an
+        # isolated private copy. The signed backup remains immutable.
+        migration_copy: Path | None = None
+        restore_source = backup_path
+        if source_schema == 11:
+            migration_copy = backup_path.parent / f".{backup_path.name}.{secrets.token_hex(12)}.v12-migrate.tmp"
+            descriptor = os.open(migration_copy, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(descriptor, 0o600)
+                cls._copy_file_to_descriptor(restore_source, descriptor)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                migrated = cls(migration_copy, master)
+                # Restore already runs in a worker thread. Use the synchronous
+                # initializer here; the async wrapper would create an un-awaited
+                # coroutine and leave the legacy schema unmigrated.
+                migrated._ensure_initialized_sync()
+                # Initialization uses WAL for live stores. A restored artifact
+                # must remain a self-contained single-file database, so checkpoint
+                # the isolated migration copy and switch it back to DELETE mode
+                # before validating or publishing it.
+                migration_connection = sqlite3.connect(
+                    str(migration_copy), timeout=5.0, isolation_level=None
+                )
+                try:
+                    checkpoint = migration_connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if checkpoint is not None and int(checkpoint[0]) != 0:
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration could not checkpoint its database"
+                        )
+                    journal_mode = str(
+                        migration_connection.execute(
+                            "PRAGMA journal_mode=DELETE"
+                        ).fetchone()[0]
+                    ).lower()
+                    if journal_mode != "delete":
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration is not a single-file database"
+                        )
+                finally:
+                    migration_connection.close()
+                # Reassert DELETE mode from a fresh connection after the migration
+                # connection has fully closed. SQLite may leave a WAL sidecar
+                # after schema writes; the restore artifact must be self-contained.
+                finalization_connection = sqlite3.connect(
+                    str(migration_copy), timeout=5.0, isolation_level=None
+                )
+                try:
+                    final_checkpoint = finalization_connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if final_checkpoint is not None and int(final_checkpoint[0]) != 0:
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration could not finalize its WAL"
+                        )
+                    final_mode = str(
+                        finalization_connection.execute(
+                            "PRAGMA journal_mode=DELETE"
+                        ).fetchone()[0]
+                    ).lower()
+                    if final_mode != "delete":
+                        raise LilaStoreIntegrityError(
+                            "Lila restore migration could not finalize single-file mode"
+                        )
+                finally:
+                    finalization_connection.close()
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{migration_copy}{suffix}")
+                    if os.path.lexists(sidecar):
+                        sidecar.unlink()
+                cls._verify_backup_database(migration_copy, expected_key_check)
+                migrated._verify_encrypted_records_sync(migration_copy)
+                verifier = migrated
+                restore_source = migration_copy
+            except BaseException:
+                try:
+                    migration_copy.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
+
+        restore_digest, restore_size = cls._sha256_file(restore_source)
+        parent = destination_path.parent
+        try:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            cls._validate_private_directory(parent)
+            if os.path.lexists(destination_path):
+                raise FileExistsError("Lila restore destination already exists")
+            temporary_restore = parent / (
+                f".{destination_path.name}.{secrets.token_hex(12)}.restore.tmp"
+            )
+            descriptor = os.open(
+                temporary_restore,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except BaseException:
+            if migration_copy is not None:
+                try:
+                    migration_copy.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+        try:
+            cls._copy_file_to_descriptor(restore_source, descriptor)
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+        try:
+            cls._validate_private_regular_file(temporary_restore)
+            restored_digest, restored_size = cls._sha256_file(temporary_restore)
+            if restored_size != restore_size or not hmac.compare_digest(restored_digest, restore_digest):
+                raise LilaStoreIntegrityError("Restored Lila database failed digest validation")
+            cls._verify_backup_database(temporary_restore, expected_key_check)
+            verifier._verify_encrypted_records_sync(temporary_restore)
+            cls._publish_file_no_replace(temporary_restore, destination_path)
+            try:
+                temporary_restore.unlink()
+                cls._fsync_directory(parent)
+            except OSError as exc:
+                raise LilaStorePublicationUncertainError(
+                    "Lila restore may be published; inspect the destination before retrying"
+                ) from exc
+        finally:
+            try:
+                temporary_restore.unlink()
+            except FileNotFoundError:
+                pass
+            if migration_copy is not None:
+                try:
+                    migration_copy.unlink()
+                except FileNotFoundError:
+                    pass
+
+        return {
+            "format": str(manifest["format"]),
+            "version": int(manifest["version"]),
+            "schema_version": int(manifest["schema_version"]),
+            "created_at_ms": int(manifest["created_at_ms"]),
+            "database_size": size,
+            "database_sha256": digest,
+            "restored_path": str(destination_path),
+        }
+
+    @classmethod
+    def _read_backup_manifest(
+        cls, manifest_path: Path, encryption_key: bytes
+    ) -> dict[str, int | str]:
+        raw = cls._read_private_bytes(
+            manifest_path, maximum_bytes=cls._MAX_BACKUP_MANIFEST_BYTES
+        )
+
+        def reject_duplicate_keys(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate manifest key")
+                result[key] = value
+            return result
+
+        try:
+            manifest = json.loads(
+                raw.decode("ascii"), object_pairs_hook=reject_duplicate_keys
+            )
+        except (UnicodeDecodeError, ValueError, TypeError):
+            raise LilaStoreIntegrityError("Lila backup manifest is invalid") from None
+        required = {
+            "format",
+            "version",
+            "schema_version",
+            "created_at_ms",
+            "database_size",
+            "database_sha256",
+            "signature",
+        }
+        if not isinstance(manifest, dict) or set(manifest) != required:
+            raise LilaStoreIntegrityError("Lila backup manifest is invalid")
+        if (
+            manifest["format"] != cls._BACKUP_FORMAT
+            or type(manifest["version"]) is not int
+            or manifest["version"] != cls._BACKUP_MANIFEST_VERSION
+            or type(manifest["schema_version"]) is not int
+            or manifest["schema_version"] not in {11, cls._SCHEMA_VERSION}
+            or type(manifest["created_at_ms"]) is not int
+            or manifest["created_at_ms"] <= 0
+            or type(manifest["database_size"]) is not int
+            or manifest["database_size"] <= 0
+            or not isinstance(manifest["database_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", manifest["database_sha256"]) is None
+            or not isinstance(manifest["signature"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", manifest["signature"]) is None
+        ):
+            raise LilaStoreIntegrityError("Lila backup manifest is invalid")
+
+        fields = {key: manifest[key] for key in required if key != "signature"}
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        manifest_key = hmac.new(
+            encryption_key, b"lila-backup-manifest-v1", hashlib.sha256
+        ).digest()
+        expected = hmac.new(
+            manifest_key,
+            b"lila-backup-manifest-v1\0" + canonical,
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, manifest["signature"]):
+            raise LilaStoreIntegrityError("Lila backup manifest authentication failed")
+        return fields
+
+    @classmethod
+    def _verify_backup_database(
+        cls, path: Path, expected_key_check: bytes, *, schema_version: int | None = None
+    ) -> None:
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=5.0
+            )
+            integrity = tuple(
+                str(row[0]).lower()
+                for row in connection.execute("PRAGMA integrity_check").fetchall()
+            )
+            if integrity != ("ok",):
+                raise LilaStoreIntegrityError("Lila backup database failed integrity validation")
+            actual_schema = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            accepted_schema = cls._SCHEMA_VERSION if schema_version is None else schema_version
+            if actual_schema != accepted_schema or accepted_schema not in {11, cls._SCHEMA_VERSION}:
+                raise LilaStoreIntegrityError("Lila backup schema version is unsupported")
+            if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "delete":
+                raise LilaStoreIntegrityError("Lila backup is not a single-file database")
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise LilaStoreIntegrityError("Lila backup database has foreign-key violations")
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            required_tables = {"lila_messages", "lila_memories", "lila_meta"}
+            if accepted_schema == cls._SCHEMA_VERSION:
+                required_tables.add("lila_conversation_seals")
+            if not required_tables.issubset(tables):
+                raise LilaStoreIntegrityError("Lila backup database schema is incomplete")
+            message_columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(lila_messages)")
+            }
+            if accepted_schema == cls._SCHEMA_VERSION and "integrity_mac" not in message_columns:
+                raise LilaStoreIntegrityError("Lila backup transcript integrity schema is incomplete")
+            if accepted_schema == 11 and "turn_metadata_mac" not in message_columns:
+                raise LilaStoreIntegrityError("Lila backup provenance integrity schema is incomplete")
+            row = connection.execute(
+                "SELECT key_check FROM lila_meta WHERE singleton=1"
+            ).fetchone()
+            if row is None or not hmac.compare_digest(
+                bytes(row[0]), expected_key_check
+            ):
+                raise LilaStoreIntegrityError("Lila backup storage key does not match")
+        except sqlite3.Error:
+            raise LilaStoreIntegrityError(
+                "Lila backup database failed integrity validation"
+            ) from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+
+    def _verify_encrypted_records_sync(self, path: Path) -> dict[str, int]:
+        """Authenticate every encrypted record before a backup is published or restored.
+
+        The explicit column registry is intentional: adding a new nonce/ciphertext
+        column without extending this verifier makes backup and restore fail closed.
+        """
+        expected_encrypted_columns = {
+            "lila_messages": {"nonce", "ciphertext"},
+            "lila_memories": {"nonce", "ciphertext"},
+            "lila_memory_vectors": {"nonce", "ciphertext"},
+            "lila_turn_requests": {"response_nonce", "response_ciphertext"},
+            "lila_providers": {"nonce", "ciphertext"},
+            "lila_conversation_models": {"nonce", "ciphertext"},
+        }
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=5.0
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+
+            tables = {
+                str(row["name"])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            actual_encrypted_columns: dict[str, set[str]] = {}
+            for table in sorted(tables):
+                escaped_table = table.replace('"', '""')
+                columns = {
+                    str(row["name"])
+                    for row in connection.execute(
+                        'PRAGMA table_info("' + escaped_table + '")'
+                    ).fetchall()
+                }
+                protected = {
+                    column
+                    for column in columns
+                    if column in {"nonce", "ciphertext"}
+                    or column.endswith("_nonce")
+                    or column.endswith("_ciphertext")
+                }
+                if protected:
+                    actual_encrypted_columns[table] = protected
+
+            if actual_encrypted_columns != expected_encrypted_columns:
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record schema is not fully covered by integrity verification"
+                )
+            if "lila_conversation_seals" not in tables:
+                raise LilaStoreIntegrityError("Lila conversation integrity schema is incomplete")
+            message_columns = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(lila_messages)").fetchall()
+            }
+            if "integrity_mac" not in message_columns:
+                raise LilaStoreIntegrityError("Lila transcript integrity column is missing")
+            if int(connection.execute("PRAGMA user_version").fetchone()[0]) != self._SCHEMA_VERSION:
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record schema version is unsupported"
+                )
+            if connection.execute("PRAGMA foreign_key_check").fetchall():
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record database has foreign-key violations"
+                )
+            key_row = connection.execute(
+                "SELECT key_check FROM lila_meta WHERE singleton=1"
+            ).fetchone()
+            if key_row is None or not hmac.compare_digest(
+                bytes(key_row["key_check"]), self._key_check()
+            ):
+                raise LilaStoreIntegrityError(
+                    "Lila encrypted record storage key does not match"
+                )
+
+            def require_index(value: object) -> str:
+                if (
+                    not isinstance(value, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila authenticated index is invalid"
+                    )
+                return value
+
+            counts = {
+                "messages": 0,
+                "turn_metadata": 0,
+                "memories": 0,
+                "memory_vectors": 0,
+                "idempotent_responses": 0,
+                "providers": 0,
+                "conversation_models": 0,
+                "conversation_seals": 0,
+            }
+            conversation_states: dict[tuple[str, str], tuple[int, int, bytes]] = {}
+
+            for row in connection.execute(
+                "SELECT m.owner_key, m.conversation_key, m.sequence, m.role, "
+                "m.nonce, m.ciphertext, m.created_at_ms, m.integrity_mac, "
+                "m.turn_metadata_mac AS message_metadata_mac, "
+                "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                "t.fallback_reason, t.identity_revision "
+                "FROM lila_messages AS m LEFT JOIN lila_turn_metadata AS t ON "
+                "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
+                "AND t.assistant_sequence=m.sequence "
+                "ORDER BY m.owner_key, m.conversation_key, m.sequence"
+            ):
+                owner_key = require_index(row["owner_key"])
+                conversation_key = require_index(row["conversation_key"])
+                sequence = row["sequence"]
+                role = row["role"]
+                if (
+                    type(sequence) is not int
+                    or sequence < 1
+                    or role not in {"user", "assistant"}
+                    or type(row["created_at_ms"]) is not int
+                    or row["created_at_ms"] < 0
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila message metadata is invalid"
+                    )
+                chain_key = (owner_key, conversation_key)
+                previous_state = conversation_states.get(chain_key)
+                previous_count, previous_sequence, previous_mac = (
+                    previous_state if previous_state is not None else (0, 0, bytes(32))
+                )
+                if sequence <= previous_sequence:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila conversation history is incomplete or out of order"
+                    )
+                expected_integrity_mac = self._conversation_message_mac(
+                    owner_key=owner_key,
+                    conversation_key=conversation_key,
+                    sequence=sequence,
+                    role=role,
+                    nonce=row["nonce"],
+                    ciphertext=row["ciphertext"],
+                    created_at_ms=row["created_at_ms"],
+                    previous_mac=previous_mac,
+                )
+                stored_integrity_mac = row["integrity_mac"]
+                if (
+                    not isinstance(stored_integrity_mac, (bytes, bytearray, memoryview))
+                    or len(stored_integrity_mac) != hashlib.sha256().digest_size
+                    or not hmac.compare_digest(bytes(stored_integrity_mac), expected_integrity_mac)
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila conversation history failed completeness authentication"
+                    )
+                conversation_states[chain_key] = (
+                    previous_count + 1, sequence, expected_integrity_mac
+                )
+                plaintext = self._decrypt(
+                    row["nonce"],
+                    row["ciphertext"],
+                    self._aad(
+                        "message",
+                        owner_key,
+                        conversation_key,
+                        str(sequence) + ":" + str(role),
+                    ),
+                )
+                try:
+                    ConversationMessage(
+                        role=role,
+                        content=plaintext.decode("utf-8"),
+                    )
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila message failed validation"
+                    ) from None
+                if self._verify_turn_metadata_row(
+                    owner_key=owner_key,
+                    conversation_key=conversation_key,
+                    assistant_sequence=sequence,
+                    message_role=role,
+                    metadata_present=row["metadata_sequence"] is not None,
+                    message_metadata_mac=row["message_metadata_mac"],
+                    provider_id=row["provider_id"],
+                    model_id=row["model_id"],
+                    fallback_from_provider_id=row["fallback_from_provider_id"],
+                    fallback_from_model_id=row["fallback_from_model_id"],
+                    fallback_reason=row["fallback_reason"],
+                    identity_revision=row["identity_revision"],
+                ):
+                    counts["turn_metadata"] += 1
+                counts["messages"] += 1
+
+            seal_rows = connection.execute(
+                "SELECT owner_key, conversation_key, message_count, last_sequence, "
+                "last_mac, seal_mac FROM lila_conversation_seals"
+            ).fetchall()
+            if len(seal_rows) != len(conversation_states):
+                raise LilaStoreIntegrityError(
+                    "Stored Lila conversation seal inventory does not match history"
+                )
+            for seal in seal_rows:
+                seal_owner = require_index(seal["owner_key"])
+                seal_conversation = require_index(seal["conversation_key"])
+                state = conversation_states.get((seal_owner, seal_conversation))
+                if state is None:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila conversation seal has no matching history"
+                    )
+                message_count, last_sequence, last_mac = state
+                if (
+                    type(seal["message_count"]) is not int
+                    or type(seal["last_sequence"]) is not int
+                    or seal["message_count"] != message_count
+                    or seal["last_sequence"] != last_sequence
+                    or not isinstance(seal["last_mac"], (bytes, bytearray, memoryview))
+                    or len(seal["last_mac"]) != hashlib.sha256().digest_size
+                    or not hmac.compare_digest(bytes(seal["last_mac"]), last_mac)
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila conversation seal does not match its history"
+                    )
+                expected_seal_mac = self._conversation_seal_mac(
+                    owner_key=seal_owner,
+                    conversation_key=seal_conversation,
+                    message_count=message_count,
+                    last_sequence=last_sequence,
+                    last_mac=last_mac,
+                )
+                if (
+                    not isinstance(seal["seal_mac"], (bytes, bytearray, memoryview))
+                    or len(seal["seal_mac"]) != hashlib.sha256().digest_size
+                    or not hmac.compare_digest(bytes(seal["seal_mac"]), expected_seal_mac)
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila conversation seal failed authentication"
+                    )
+                counts["conversation_seals"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, memory_key, nonce, ciphertext "
+                "FROM lila_memories"
+            ):
+                owner_key = require_index(row["owner_key"])
+                memory_key = require_index(row["memory_key"])
+                memory = self._decode_memory(
+                    owner_key,
+                    memory_key,
+                    row["nonce"],
+                    row["ciphertext"],
+                )
+                if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory identifier does not match its authenticated index"
+                    )
+                expected_term_keys = set(self._term_keys(owner_key, memory.content)) or {""}
+                stored_term_keys = {
+                    str(term_row["term_key"])
+                    for term_row in connection.execute(
+                        "SELECT term_key FROM lila_memory_terms "
+                        "WHERE owner_key=? AND memory_key=?",
+                        (owner_key, memory_key),
+                    )
+                }
+                if stored_term_keys != expected_term_keys:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory term index failed integrity validation"
+                    )
+                counts["memories"] += 1
+
+            vector_query = (
+                "SELECT v.owner_key, v.memory_key, v.profile_key, v.source_digest, "
+                "v.nonce, v.ciphertext, m.nonce AS memory_nonce, "
+                "m.ciphertext AS memory_ciphertext "
+                "FROM lila_memory_vectors AS v "
+                "JOIN lila_memories AS m "
+                "ON m.owner_key=v.owner_key AND m.memory_key=v.memory_key"
+            )
+            for row in connection.execute(vector_query):
+                owner_key = require_index(row["owner_key"])
+                memory_key = require_index(row["memory_key"])
+                profile_key = require_index(row["profile_key"])
+                source_digest = require_index(row["source_digest"])
+                memory = self._decode_memory(
+                    owner_key,
+                    memory_key,
+                    row["memory_nonce"],
+                    row["memory_ciphertext"],
+                )
+                if self._resource_key("memory", memory.memory_id, 128) != memory_key:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila vector memory identifier does not match its authenticated index"
+                    )
+                expected_source_digest = self._memory_vector_source_digest(
+                    owner_key, memory.content
+                )
+                if not hmac.compare_digest(source_digest, expected_source_digest):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory vector source does not match its memory"
+                    )
+                plaintext = self._decrypt(
+                    row["nonce"],
+                    row["ciphertext"],
+                    self._aad(
+                        "memory_embedding", owner_key, memory_key, profile_key
+                    ),
+                )
+                try:
+                    payload = json.loads(plaintext.decode("utf-8"))
+                    if (
+                        not isinstance(payload, dict)
+                        or type(payload.get("schema_version")) is not int
+                        or payload["schema_version"] != 1
+                        or type(payload.get("dimensions")) is not int
+                        or not 1 <= payload["dimensions"] <= self._MAX_MEMORY_VECTOR_DIMENSIONS
+                    ):
+                        raise ValueError("invalid vector payload metadata")
+                    vector = self._validate_memory_vector(payload.get("vector"))
+                    if len(vector) != payload["dimensions"]:
+                        raise ValueError("vector dimensions do not match payload metadata")
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila memory vector failed validation"
+                    ) from None
+                counts["memory_vectors"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, request_key, conversation_key, request_digest, state, "
+                "response_nonce, response_ciphertext FROM lila_turn_requests"
+            ):
+                owner_key = require_index(row["owner_key"])
+                request_key = require_index(row["request_key"])
+                conversation_key = require_index(row["conversation_key"])
+                require_index(row["request_digest"])
+                state = row["state"]
+                nonce = row["response_nonce"]
+                ciphertext = row["response_ciphertext"]
+                if state == "pending":
+                    if nonce is not None or ciphertext is not None:
+                        raise LilaStoreIntegrityError(
+                            "Stored Lila pending idempotency record is invalid"
+                        )
+                    continue
+                if (
+                    state != "completed"
+                    or nonce is None
+                    or ciphertext is None
+                    or len(bytes(nonce)) != self._NONCE_BYTES
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila idempotency result is invalid"
+                    )
+                plaintext = self._decrypt(
+                    nonce,
+                    ciphertext,
+                    self._aad("turn_response", owner_key, request_key),
+                )
+                try:
+                    response = CoreTurnResponse.model_validate_json(plaintext)
+                except Exception:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila idempotency result failed validation"
+                    ) from None
+                if (
+                    self._resource_key("conversation", response.conversation_id, 128)
+                    != conversation_key
+                ):
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila idempotency result belongs to another conversation"
+                    )
+                counts["idempotent_responses"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, provider_key, nonce, ciphertext FROM lila_providers"
+            ):
+                owner_key = require_index(row["owner_key"])
+                provider_key = require_index(row["provider_key"])
+                self._decode_provider(
+                    owner_key, provider_key, row["nonce"], row["ciphertext"]
+                )
+                counts["providers"] += 1
+
+            for row in connection.execute(
+                "SELECT owner_key, conversation_key, provider_key, nonce, ciphertext "
+                "FROM lila_conversation_models"
+            ):
+                owner_key = require_index(row["owner_key"])
+                conversation_key = require_index(row["conversation_key"])
+                provider_key = require_index(row["provider_key"])
+                self._decode_conversation_model(
+                    owner_key,
+                    conversation_key,
+                    provider_key,
+                    row["nonce"],
+                    row["ciphertext"],
+                )
+                counts["conversation_models"] += 1
+
+            return counts
+        except LilaStoreIntegrityError:
+            raise
+        except sqlite3.Error:
+            raise LilaStoreIntegrityError(
+                "Stored Lila database failed integrity validation"
+            ) from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+    @staticmethod
+    def _validate_private_directory(path: Path) -> None:
+        if path.is_symlink():
+            raise RuntimeError("Lila backup directory must not be a symbolic link")
+        try:
+            directory_stat = path.stat()
+        except OSError:
+            raise RuntimeError("Lila backup directory is unavailable") from None
+        if (
+            not stat.S_ISDIR(directory_stat.st_mode)
+            or stat.S_IMODE(directory_stat.st_mode) & 0o077
+            or (
+                hasattr(os, "geteuid")
+                and directory_stat.st_uid != os.geteuid()
+            )
+        ):
+            raise RuntimeError("Lila backup directory must be private to the service account")
+
+    @staticmethod
+    def _validate_private_regular_file(path: Path) -> None:
+        try:
+            file_stat = path.lstat()
+        except OSError:
+            raise LilaStoreIntegrityError("Lila backup file is unavailable") from None
+        if (
+            not stat.S_ISREG(file_stat.st_mode)
+            or file_stat.st_nlink != 1
+            or stat.S_IMODE(file_stat.st_mode) & 0o077
+            or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+        ):
+            raise LilaStoreIntegrityError("Lila backup file must be private and regular")
+
+    @classmethod
+    def _read_private_bytes(cls, path: Path, *, maximum_bytes: int) -> bytes:
+        try:
+            descriptor = os.open(
+                path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            )
+        except OSError:
+            raise LilaStoreIntegrityError("Lila backup manifest is unavailable") from None
+        try:
+            file_stat = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_nlink != 1
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+                or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+                or file_stat.st_size > maximum_bytes
+            ):
+                raise LilaStoreIntegrityError("Lila backup manifest is not a private bounded file")
+            data = bytearray()
+            while len(data) <= maximum_bytes:
+                chunk = os.read(descriptor, min(1024, maximum_bytes + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > maximum_bytes:
+                raise LilaStoreIntegrityError("Lila backup manifest exceeds its size limit")
+            return bytes(data)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _write_all(descriptor: int, data: bytes) -> None:
+        remaining = memoryview(data)
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("Unable to write Lila backup file")
+            remaining = remaining[written:]
+
+    @classmethod
+    def _copy_file_to_descriptor(cls, source: Path, destination_descriptor: int) -> None:
+        source_descriptor = os.open(
+            source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            file_stat = os.fstat(source_descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_nlink != 1
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+                or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+            ):
+                raise LilaStoreIntegrityError("Lila backup source is not a private regular file")
+            while True:
+                chunk = os.read(source_descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                cls._write_all(destination_descriptor, chunk)
+        finally:
+            os.close(source_descriptor)
+
+    @classmethod
+    def _sha256_file(cls, path: Path) -> tuple[str, int]:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        )
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            file_stat = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_nlink != 1
+                or stat.S_IMODE(file_stat.st_mode) & 0o077
+                or (hasattr(os, "geteuid") and file_stat.st_uid != os.geteuid())
+            ):
+                raise LilaStoreIntegrityError("Lila backup file must be private and regular")
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+        finally:
+            os.close(descriptor)
+        return digest.hexdigest(), size
+
+    @classmethod
+    def _publish_file_no_replace(
+        cls, source: Path, destination: Path
+    ) -> None:
+        """Atomically publish a private regular file without replacing a target.
+
+        Source and destination are deliberately kept in the same directory so
+        the hard link is on one filesystem. Unlike os.replace(), os.link()
+        fails with FileExistsError if any writer creates the destination after
+        an earlier preflight check. Unsupported hard-link filesystems fail
+        closed rather than falling back to a clobbering rename.
+
+        Once a destination may have been published, this method never tries to
+        remove it by pathname. A separate lstat/unlink cleanup would introduce
+        a TOCTOU window and could delete a competing file. Verification failure
+        therefore leaves the path for explicit operator inspection.
+        """
+        source_stat = source.lstat()
+        if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_nlink != 1:
+            raise LilaStoreIntegrityError(
+                "Lila publication source must be a private regular file"
+            )
+        identity = (source_stat.st_dev, source_stat.st_ino)
+        os.link(source, destination, follow_symlinks=False)
+        try:
+            published_stat = destination.lstat()
+        except OSError as exc:
+            raise LilaStorePublicationUncertainError(
+                "Lila publication may have created the destination; inspect it before retrying"
+            ) from exc
+        if (
+            not stat.S_ISREG(published_stat.st_mode)
+            or (published_stat.st_dev, published_stat.st_ino) != identity
+        ):
+            raise LilaStorePublicationUncertainError(
+                "Lila publication destination changed during verification; inspect it before retrying"
+            )
+
+    @staticmethod
+    def _fsync_file(path: Path) -> None:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     def _ensure_initialized_sync(self) -> None:
         with self._init_lock:
@@ -173,6 +1267,7 @@ class SqliteLilaStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                source_schema_version = version
                 if version == 0:
                     connection.execute(
                         """CREATE TABLE lila_messages (
@@ -182,6 +1277,7 @@ class SqliteLilaStore:
                             role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
                             nonce BLOB NOT NULL CHECK(length(nonce) = 12),
                             ciphertext BLOB NOT NULL,
+                            turn_metadata_mac BLOB CHECK(turn_metadata_mac IS NULL OR length(turn_metadata_mac) = 32),
                             created_at_ms INTEGER NOT NULL,
                             PRIMARY KEY(owner_key, conversation_key, sequence)
                         ) WITHOUT ROWID"""
@@ -208,7 +1304,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, self._SCHEMA_VERSION}:
+                elif version not in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, self._SCHEMA_VERSION}:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -216,6 +1312,40 @@ class SqliteLilaStore:
                     ).fetchone()
                     if row is None or not hmac.compare_digest(bytes(row[0]), self._key_check()):
                         raise LilaStoreIntegrityError("Lila storage key does not match the database")
+
+                message_columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(lila_messages)").fetchall()
+                }
+                if "turn_metadata_mac" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE lila_messages ADD COLUMN turn_metadata_mac BLOB "
+                        "CHECK(turn_metadata_mac IS NULL OR length(turn_metadata_mac) = 32)"
+                    )
+                message_columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(lila_messages)").fetchall()
+                }
+                if "integrity_mac" not in message_columns:
+                    connection.execute(
+                        "ALTER TABLE lila_messages ADD COLUMN integrity_mac BLOB "
+                        "CHECK(integrity_mac IS NULL OR length(integrity_mac) = 32)"
+                    )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_conversation_seals (
+                        owner_key TEXT NOT NULL CHECK(
+                            length(owner_key)=64 AND owner_key NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        conversation_key TEXT NOT NULL CHECK(
+                            length(conversation_key)=64 AND conversation_key NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        message_count INTEGER NOT NULL CHECK(message_count > 0),
+                        last_sequence INTEGER NOT NULL CHECK(last_sequence > 0),
+                        last_mac BLOB NOT NULL CHECK(length(last_mac)=32),
+                        seal_mac BLOB NOT NULL CHECK(length(seal_mac)=32),
+                        PRIMARY KEY(owner_key, conversation_key)
+                    ) WITHOUT ROWID"""
+                )
 
                 # Version 2 adds an owner-bound HMAC term index. Existing
                 # encrypted memories are backfilled below in restartable batches.
@@ -376,6 +1506,69 @@ class SqliteLilaStore:
                         )"""
                     )
 
+                metadata_rows = connection.execute(
+                    "SELECT t.owner_key, t.conversation_key, t.assistant_sequence, "
+                    "t.provider_id, t.model_id, t.fallback_from_provider_id, "
+                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision, "
+                    "m.role AS message_role, m.turn_metadata_mac "
+                    "FROM lila_turn_metadata AS t "
+                    "JOIN lila_messages AS m ON m.owner_key=t.owner_key "
+                    "AND m.conversation_key=t.conversation_key "
+                    "AND m.sequence=t.assistant_sequence"
+                ).fetchall()
+                for metadata_row in metadata_rows:
+                    owner_key = str(metadata_row["owner_key"])
+                    conversation_key = str(metadata_row["conversation_key"])
+                    assistant_sequence = metadata_row["assistant_sequence"]
+                    fields = {
+                        "provider_id": metadata_row["provider_id"],
+                        "model_id": metadata_row["model_id"],
+                        "fallback_from_provider_id": metadata_row["fallback_from_provider_id"],
+                        "fallback_from_model_id": metadata_row["fallback_from_model_id"],
+                        "fallback_reason": metadata_row["fallback_reason"],
+                        "identity_revision": metadata_row["identity_revision"],
+                    }
+                    stored_mac = metadata_row["turn_metadata_mac"]
+                    if stored_mac is None:
+                        if source_schema_version >= 11:
+                            raise LilaStoreIntegrityError(
+                                "Stored Lila turn metadata authentication is missing"
+                            )
+                        stored_mac = self._turn_metadata_mac(
+                            owner_key=owner_key,
+                            conversation_key=conversation_key,
+                            assistant_sequence=assistant_sequence,
+                            **fields,
+                        )
+                        connection.execute(
+                            "UPDATE lila_messages SET turn_metadata_mac=? "
+                            "WHERE owner_key=? AND conversation_key=? AND sequence=? "
+                            "AND turn_metadata_mac IS NULL",
+                            (stored_mac, owner_key, conversation_key, assistant_sequence),
+                        )
+                    self._verify_turn_metadata_row(
+                        owner_key=owner_key,
+                        conversation_key=conversation_key,
+                        assistant_sequence=assistant_sequence,
+                        message_role=metadata_row["message_role"],
+                        metadata_present=True,
+                        message_metadata_mac=stored_mac,
+                        **fields,
+                    )
+
+                orphaned_metadata_mac = connection.execute(
+                    "SELECT 1 FROM lila_messages AS m "
+                    "LEFT JOIN lila_turn_metadata AS t ON t.owner_key=m.owner_key "
+                    "AND t.conversation_key=m.conversation_key "
+                    "AND t.assistant_sequence=m.sequence "
+                    "WHERE m.turn_metadata_mac IS NOT NULL "
+                    "AND t.assistant_sequence IS NULL LIMIT 1"
+                ).fetchone()
+                if orphaned_metadata_mac is not None:
+                    raise LilaStoreIntegrityError(
+                        "Stored Lila turn metadata authentication has no matching record"
+                    )
+
                 # Version 5 stores owner-managed provider configuration as authenticated ciphertext.
                 # Provider IDs and owner IDs are represented only by HMAC-derived indexes.
                 connection.execute(
@@ -404,6 +1597,8 @@ class SqliteLilaStore:
                         PRIMARY KEY(owner_key, conversation_key)
                     ) WITHOUT ROWID"""
                 )
+                if source_schema_version < self._SCHEMA_VERSION:
+                    self._backfill_conversation_integrity_sync(connection)
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -472,6 +1667,363 @@ class SqliteLilaStore:
 
     def _key_check(self) -> bytes:
         return hmac.new(self._index_key, b"lila-store-key-check-v1", hashlib.sha256).digest()
+
+    def _conversation_message_mac(
+        self,
+        *,
+        owner_key: str,
+        conversation_key: str,
+        sequence: int,
+        role: str,
+        nonce: bytes,
+        ciphertext: bytes,
+        created_at_ms: int,
+        previous_mac: bytes,
+    ) -> bytes:
+        fields = {
+            "owner_key": owner_key,
+            "conversation_key": conversation_key,
+            "sequence": sequence,
+            "role": role,
+            "created_at_ms": created_at_ms,
+            "nonce_sha256": hashlib.sha256(bytes(nonce)).hexdigest(),
+            "ciphertext_sha256": hashlib.sha256(bytes(ciphertext)).hexdigest(),
+            "previous_mac": bytes(previous_mac).hex(),
+        }
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        return hmac.new(
+            self._index_key,
+            b"lila-conversation-message-v1\0" + canonical,
+            hashlib.sha256,
+        ).digest()
+
+    def _conversation_seal_mac(
+        self,
+        *,
+        owner_key: str,
+        conversation_key: str,
+        message_count: int,
+        last_sequence: int,
+        last_mac: bytes,
+    ) -> bytes:
+        fields = {
+            "owner_key": owner_key,
+            "conversation_key": conversation_key,
+            "message_count": message_count,
+            "last_sequence": last_sequence,
+            "last_mac": bytes(last_mac).hex(),
+        }
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        return hmac.new(
+            self._index_key,
+            b"lila-conversation-seal-v1\0" + canonical,
+            hashlib.sha256,
+        ).digest()
+
+    def _write_conversation_seal(
+        self,
+        connection: sqlite3.Connection,
+        owner_key: str,
+        conversation_key: str,
+        message_count: int,
+        last_sequence: int,
+        last_mac: bytes,
+    ) -> None:
+        seal_mac = self._conversation_seal_mac(
+            owner_key=owner_key,
+            conversation_key=conversation_key,
+            message_count=message_count,
+            last_sequence=last_sequence,
+            last_mac=last_mac,
+        )
+        connection.execute(
+            "INSERT INTO lila_conversation_seals(owner_key, conversation_key, "
+            "message_count, last_sequence, last_mac, seal_mac) VALUES(?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(owner_key, conversation_key) DO UPDATE SET "
+            "message_count=excluded.message_count, last_sequence=excluded.last_sequence, "
+            "last_mac=excluded.last_mac, seal_mac=excluded.seal_mac",
+            (owner_key, conversation_key, message_count, last_sequence, last_mac, seal_mac),
+        )
+
+    def _verify_conversation_chain_connection(
+        self,
+        connection: sqlite3.Connection,
+        owner_key: str,
+        conversation_key: str,
+    ) -> tuple[int, int, bytes]:
+        rows = connection.execute(
+            "SELECT sequence, role, nonce, ciphertext, created_at_ms, integrity_mac "
+            "FROM lila_messages WHERE owner_key=? AND conversation_key=? ORDER BY sequence",
+            (owner_key, conversation_key),
+        ).fetchall()
+        seal = connection.execute(
+            "SELECT message_count, last_sequence, last_mac, seal_mac "
+            "FROM lila_conversation_seals WHERE owner_key=? AND conversation_key=?",
+            (owner_key, conversation_key),
+        ).fetchone()
+        if not rows:
+            if seal is not None:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila conversation seal has no matching history"
+                )
+            return 0, 0, bytes(32)
+        if seal is None:
+            raise LilaStoreIntegrityError(
+                "Stored Lila conversation history has no authenticated seal"
+            )
+
+        previous_mac = bytes(32)
+        count = 0
+        last_sequence = 0
+        for row in rows:
+            sequence = row["sequence"]
+            role = row["role"]
+            created_at_ms = row["created_at_ms"]
+            if (
+                type(sequence) is not int
+                or sequence <= last_sequence
+                or role not in {"user", "assistant"}
+                or type(created_at_ms) is not int
+                or created_at_ms < 0
+            ):
+                raise LilaStoreIntegrityError(
+                    "Stored Lila conversation history is incomplete or out of order"
+                )
+            expected_mac = self._conversation_message_mac(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                sequence=sequence,
+                role=role,
+                nonce=row["nonce"],
+                ciphertext=row["ciphertext"],
+                created_at_ms=created_at_ms,
+                previous_mac=previous_mac,
+            )
+            stored_mac = row["integrity_mac"]
+            if (
+                not isinstance(stored_mac, (bytes, bytearray, memoryview))
+                or len(stored_mac) != hashlib.sha256().digest_size
+                or not hmac.compare_digest(bytes(stored_mac), expected_mac)
+            ):
+                raise LilaStoreIntegrityError(
+                    "Stored Lila conversation history failed completeness authentication"
+                )
+            previous_mac = expected_mac
+            count += 1
+            last_sequence = sequence
+
+        if (
+            type(seal["message_count"]) is not int
+            or type(seal["last_sequence"]) is not int
+            or seal["message_count"] != count
+            or seal["last_sequence"] != last_sequence
+            or not isinstance(seal["last_mac"], (bytes, bytearray, memoryview))
+            or len(seal["last_mac"]) != hashlib.sha256().digest_size
+            or not hmac.compare_digest(bytes(seal["last_mac"]), previous_mac)
+        ):
+            raise LilaStoreIntegrityError(
+                "Stored Lila conversation seal does not match its history"
+            )
+        expected_seal_mac = self._conversation_seal_mac(
+            owner_key=owner_key,
+            conversation_key=conversation_key,
+            message_count=count,
+            last_sequence=last_sequence,
+            last_mac=previous_mac,
+        )
+        if (
+            not isinstance(seal["seal_mac"], (bytes, bytearray, memoryview))
+            or len(seal["seal_mac"]) != hashlib.sha256().digest_size
+            or not hmac.compare_digest(bytes(seal["seal_mac"]), expected_seal_mac)
+        ):
+            raise LilaStoreIntegrityError("Stored Lila conversation seal failed authentication")
+        return last_sequence, count, previous_mac
+
+    def _backfill_conversation_integrity_sync(
+        self, connection: sqlite3.Connection
+    ) -> None:
+        connection.execute("DELETE FROM lila_conversation_seals")
+        states: dict[tuple[str, str], tuple[int, int, bytes]] = {}
+        rows = connection.execute(
+            "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext, created_at_ms "
+            "FROM lila_messages ORDER BY owner_key, conversation_key, sequence"
+        ).fetchall()
+        for row in rows:
+            owner_key = str(row["owner_key"])
+            conversation_key = str(row["conversation_key"])
+            sequence = row["sequence"]
+            role = row["role"]
+            created_at_ms = row["created_at_ms"]
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", owner_key) is None
+                or re.fullmatch(r"[0-9a-f]{64}", conversation_key) is None
+                or type(sequence) is not int
+                or role not in {"user", "assistant"}
+                or type(created_at_ms) is not int
+                or created_at_ms < 0
+            ):
+                raise LilaStoreIntegrityError(
+                    "Legacy Lila conversation history cannot be authenticated"
+                )
+            key = (owner_key, conversation_key)
+            previous_count, previous_sequence, previous_mac = states.get(
+                key, (0, 0, bytes(32))
+            )
+            if sequence <= previous_sequence:
+                raise LilaStoreIntegrityError(
+                    "Legacy Lila conversation history is incomplete or out of order"
+                )
+            integrity_mac = self._conversation_message_mac(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                sequence=sequence,
+                role=role,
+                nonce=row["nonce"],
+                ciphertext=row["ciphertext"],
+                created_at_ms=created_at_ms,
+                previous_mac=previous_mac,
+            )
+            connection.execute(
+                "UPDATE lila_messages SET integrity_mac=? "
+                "WHERE owner_key=? AND conversation_key=? AND sequence=?",
+                (integrity_mac, owner_key, conversation_key, sequence),
+            )
+            states[key] = (previous_count + 1, sequence, integrity_mac)
+
+        for (owner_key, conversation_key), (count, last_sequence, last_mac) in states.items():
+            self._write_conversation_seal(
+                connection, owner_key, conversation_key, count, last_sequence, last_mac
+            )
+
+    def _turn_metadata_mac(
+        self,
+        *,
+        owner_key: str,
+        conversation_key: str,
+        assistant_sequence: int,
+        provider_id: str | None,
+        model_id: str | None,
+        fallback_from_provider_id: str | None,
+        fallback_from_model_id: str | None,
+        fallback_reason: str | None,
+        identity_revision: str | None,
+    ) -> bytes:
+        fields = {
+            "owner_key": owner_key,
+            "conversation_key": conversation_key,
+            "assistant_sequence": assistant_sequence,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "fallback_from_provider_id": fallback_from_provider_id,
+            "fallback_from_model_id": fallback_from_model_id,
+            "fallback_reason": fallback_reason,
+            "identity_revision": identity_revision,
+        }
+        canonical = json.dumps(
+            fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        return hmac.new(
+            self._index_key,
+            b"lila-turn-metadata-v1\0" + canonical,
+            hashlib.sha256,
+        ).digest()
+
+    def _verify_turn_metadata_row(
+        self,
+        *,
+        owner_key: str,
+        conversation_key: str,
+        assistant_sequence: object,
+        message_role: object,
+        metadata_present: bool,
+        message_metadata_mac: object,
+        provider_id: object,
+        model_id: object,
+        fallback_from_provider_id: object,
+        fallback_from_model_id: object,
+        fallback_reason: object,
+        identity_revision: object,
+    ) -> bool:
+        if not metadata_present:
+            if message_metadata_mac is not None:
+                raise LilaStoreIntegrityError(
+                    "Stored Lila turn metadata authentication has no matching record"
+                )
+            return False
+
+        if (
+            message_role != "assistant"
+            or type(assistant_sequence) is not int
+            or assistant_sequence < 1
+            or re.fullmatch(r"[0-9a-f]{64}", owner_key) is None
+            or re.fullmatch(r"[0-9a-f]{64}", conversation_key) is None
+        ):
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+
+        for value, maximum in ((provider_id, 64), (model_id, 256)):
+            if value is not None and (
+                not isinstance(value, str) or not value.strip() or len(value) > maximum
+            ):
+                raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+        if provider_id is None and model_id is None:
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+
+        fallback_values = (
+            fallback_from_provider_id,
+            fallback_from_model_id,
+            fallback_reason,
+        )
+        if any(value is not None for value in fallback_values) and not all(
+            value is not None for value in fallback_values
+        ):
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+        if fallback_from_provider_id is not None:
+            if (
+                provider_id is None
+                or model_id is None
+                or not isinstance(fallback_from_provider_id, str)
+                or not fallback_from_provider_id.strip()
+                or len(fallback_from_provider_id) > 64
+                or not isinstance(fallback_from_model_id, str)
+                or not fallback_from_model_id.strip()
+                or len(fallback_from_model_id) > 256
+                or fallback_from_provider_id == provider_id
+                or fallback_reason not in {
+                    "primary_connection_unavailable",
+                    "primary_provider_unavailable",
+                }
+            ):
+                raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+        if identity_revision is not None and (
+            not isinstance(identity_revision, str)
+            or re.fullmatch(r"[a-f0-9]{64}", identity_revision) is None
+        ):
+            raise LilaStoreIntegrityError("Stored Lila turn metadata is invalid")
+
+        expected = self._turn_metadata_mac(
+            owner_key=owner_key,
+            conversation_key=conversation_key,
+            assistant_sequence=assistant_sequence,
+            provider_id=provider_id,
+            model_id=model_id,
+            fallback_from_provider_id=fallback_from_provider_id,
+            fallback_from_model_id=fallback_from_model_id,
+            fallback_reason=fallback_reason,
+            identity_revision=identity_revision,
+        )
+        if (
+            not isinstance(message_metadata_mac, (bytes, bytearray, memoryview))
+            or len(message_metadata_mac) != hashlib.sha256().digest_size
+            or not hmac.compare_digest(bytes(message_metadata_mac), expected)
+        ):
+            raise LilaStoreIntegrityError(
+                "Stored Lila turn metadata failed authentication"
+            )
+        return True
 
     @staticmethod
     def _aad(kind: str, owner_key: str, resource_key: str, suffix: str = "") -> bytes:
@@ -544,17 +2096,48 @@ class SqliteLilaStore:
     def _load_recent_sync(self, owner_key: str, conversation_key: str, limit: int) -> tuple[ConversationMessage, ...]:
         connection = self._connect()
         try:
+            connection.execute("BEGIN")
+            self._verify_conversation_chain_connection(
+                connection, owner_key, conversation_key
+            )
             rows = connection.execute(
-                "SELECT sequence, role, nonce, ciphertext FROM lila_messages "
-                "WHERE owner_key=? AND conversation_key=? ORDER BY sequence DESC LIMIT ?",
+                "SELECT m.sequence, m.role, m.nonce, m.ciphertext, "
+                "m.turn_metadata_mac AS message_metadata_mac, "
+                "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                "t.fallback_reason, t.identity_revision FROM lila_messages AS m "
+                "LEFT JOIN lila_turn_metadata AS t ON "
+                "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
+                "AND t.assistant_sequence=m.sequence "
+                "WHERE m.owner_key=? AND m.conversation_key=? "
+                "ORDER BY m.sequence DESC LIMIT ?",
                 (owner_key, conversation_key, limit),
             ).fetchall()
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
         finally:
             connection.close()
         messages = []
         for row in reversed(rows):
             sequence = int(row["sequence"])
             role = str(row["role"])
+            self._verify_turn_metadata_row(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                assistant_sequence=sequence,
+                message_role=role,
+                metadata_present=row["metadata_sequence"] is not None,
+                message_metadata_mac=row["message_metadata_mac"],
+                provider_id=row["provider_id"],
+                model_id=row["model_id"],
+                fallback_from_provider_id=row["fallback_from_provider_id"],
+                fallback_from_model_id=row["fallback_from_model_id"],
+                fallback_reason=row["fallback_reason"],
+                identity_revision=row["identity_revision"],
+            )
             plaintext = self._decrypt(
                 row["nonce"],
                 row["ciphertext"],
@@ -604,11 +2187,17 @@ class SqliteLilaStore:
     ) -> tuple[tuple[StoredConversationMessage, ...], int | None]:
         connection = self._connect()
         try:
+            connection.execute("BEGIN")
+            self._verify_conversation_chain_connection(
+                connection, owner_key, conversation_key
+            )
             if before_sequence is None:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
-                    "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
+                    "m.turn_metadata_mac AS message_metadata_mac, "
+                    "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                    "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                    "t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -619,8 +2208,10 @@ class SqliteLilaStore:
             else:
                 rows = connection.execute(
                     "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
-                    "t.provider_id, t.model_id, t.fallback_from_provider_id, "
-                    "t.fallback_from_model_id, t.fallback_reason, t.identity_revision FROM lila_messages AS m "
+                    "m.turn_metadata_mac AS message_metadata_mac, "
+                    "t.assistant_sequence AS metadata_sequence, t.provider_id, t.model_id, "
+                    "t.fallback_from_provider_id, t.fallback_from_model_id, "
+                    "t.fallback_reason, t.identity_revision FROM lila_messages AS m "
                     "LEFT JOIN lila_turn_metadata AS t ON "
                     "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
                     "AND t.assistant_sequence=m.sequence "
@@ -628,6 +2219,11 @@ class SqliteLilaStore:
                     "ORDER BY m.sequence DESC LIMIT ?",
                     (owner_key, conversation_key, before_sequence, limit + 1),
                 ).fetchall()
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
         finally:
             connection.close()
 
@@ -637,6 +2233,20 @@ class SqliteLilaStore:
         for row in reversed(page_rows):
             sequence = int(row["sequence"])
             role = str(row["role"])
+            self._verify_turn_metadata_row(
+                owner_key=owner_key,
+                conversation_key=conversation_key,
+                assistant_sequence=sequence,
+                message_role=role,
+                metadata_present=row["metadata_sequence"] is not None,
+                message_metadata_mac=row["message_metadata_mac"],
+                provider_id=row["provider_id"],
+                model_id=row["model_id"],
+                fallback_from_provider_id=row["fallback_from_provider_id"],
+                fallback_from_model_id=row["fallback_from_model_id"],
+                fallback_reason=row["fallback_reason"],
+                identity_revision=row["identity_revision"],
+            )
             plaintext = self._decrypt(
                 row["nonce"],
                 row["ciphertext"],
@@ -941,12 +2551,8 @@ class SqliteLilaStore:
                 ):
                     raise IdempotencyKeyConflict("Idempotent turn reservation is no longer available")
 
-                current = int(
-                    connection.execute(
-                        "SELECT COALESCE(MAX(sequence), 0) FROM lila_messages "
-                        "WHERE owner_key=? AND conversation_key=?",
-                        (owner_key, conversation_key),
-                    ).fetchone()[0]
+                current, message_count, previous_mac = self._verify_conversation_chain_connection(
+                    connection, owner_key, conversation_key
                 )
                 now = int(time.time() * 1000)
                 for offset, message in enumerate((user, assistant), start=1):
@@ -956,11 +2562,22 @@ class SqliteLilaStore:
                         message.content.encode("utf-8"),
                         self._aad("message", owner_key, conversation_key, f"{sequence}:{role}"),
                     )
-                    connection.execute(
-                        "INSERT INTO lila_messages(owner_key, conversation_key, sequence, role, nonce, ciphertext, created_at_ms) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                        (owner_key, conversation_key, sequence, role, message_nonce, message_ciphertext, now),
+                    integrity_mac = self._conversation_message_mac(
+                        owner_key=owner_key,
+                        conversation_key=conversation_key,
+                        sequence=sequence,
+                        role=role,
+                        nonce=message_nonce,
+                        ciphertext=message_ciphertext,
+                        created_at_ms=now,
+                        previous_mac=previous_mac,
                     )
+                    connection.execute(
+                        "INSERT INTO lila_messages(owner_key, conversation_key, sequence, role, nonce, ciphertext, created_at_ms, integrity_mac) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        (owner_key, conversation_key, sequence, role, message_nonce, message_ciphertext, now, integrity_mac),
+                    )
+                    previous_mac = integrity_mac
                 self._insert_turn_metadata(
                     connection,
                     owner_key,
@@ -988,6 +2605,14 @@ class SqliteLilaStore:
                 )
                 if updated.rowcount != 1:
                     raise IdempotencyKeyConflict("Idempotent turn reservation is no longer available")
+                self._write_conversation_seal(
+                    connection,
+                    owner_key,
+                    conversation_key,
+                    message_count + 2,
+                    current + 2,
+                    previous_mac,
+                )
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:
@@ -1038,8 +2663,8 @@ class SqliteLilaStore:
         finally:
             connection.close()
 
-    @staticmethod
     def _insert_turn_metadata(
+        self,
         connection: sqlite3.Connection,
         owner_key: str,
         conversation_key: str,
@@ -1099,6 +2724,26 @@ class SqliteLilaStore:
             or len(fallback_from_model_id) > 256
         ):
             raise ValueError("fallback_from_model_id is invalid")
+        metadata_mac = self._turn_metadata_mac(
+            owner_key=owner_key,
+            conversation_key=conversation_key,
+            assistant_sequence=assistant_sequence,
+            provider_id=provider_id,
+            model_id=model_id,
+            fallback_from_provider_id=fallback_from_provider_id,
+            fallback_from_model_id=fallback_from_model_id,
+            fallback_reason=fallback_reason,
+            identity_revision=identity_revision,
+        )
+        updated = connection.execute(
+            "UPDATE lila_messages SET turn_metadata_mac=? "
+            "WHERE owner_key=? AND conversation_key=? AND sequence=? AND role='assistant'",
+            (metadata_mac, owner_key, conversation_key, assistant_sequence),
+        )
+        if updated.rowcount != 1:
+            raise LilaStoreIntegrityError(
+                "Stored Lila assistant turn is unavailable for metadata authentication"
+            )
         connection.execute(
             "INSERT INTO lila_turn_metadata(owner_key, conversation_key, assistant_sequence, "
             "provider_id, model_id, fallback_from_provider_id, fallback_from_model_id, fallback_reason, "
@@ -1166,12 +2811,8 @@ class SqliteLilaStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                current = int(
-                    connection.execute(
-                        "SELECT COALESCE(MAX(sequence), 0) FROM lila_messages "
-                        "WHERE owner_key=? AND conversation_key=?",
-                        (owner_key, conversation_key),
-                    ).fetchone()[0]
+                current, message_count, previous_mac = self._verify_conversation_chain_connection(
+                    connection, owner_key, conversation_key
                 )
                 now = int(time.time() * 1000)
                 for offset, message in enumerate((user, assistant), start=1):
@@ -1181,11 +2822,22 @@ class SqliteLilaStore:
                         message.content.encode("utf-8"),
                         self._aad("message", owner_key, conversation_key, f"{sequence}:{role}"),
                     )
-                    connection.execute(
-                        "INSERT INTO lila_messages(owner_key, conversation_key, sequence, role, nonce, ciphertext, created_at_ms) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                        (owner_key, conversation_key, sequence, role, nonce, ciphertext, now),
+                    integrity_mac = self._conversation_message_mac(
+                        owner_key=owner_key,
+                        conversation_key=conversation_key,
+                        sequence=sequence,
+                        role=role,
+                        nonce=nonce,
+                        ciphertext=ciphertext,
+                        created_at_ms=now,
+                        previous_mac=previous_mac,
                     )
+                    connection.execute(
+                        "INSERT INTO lila_messages(owner_key, conversation_key, sequence, role, nonce, ciphertext, created_at_ms, integrity_mac) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        (owner_key, conversation_key, sequence, role, nonce, ciphertext, now, integrity_mac),
+                    )
+                    previous_mac = integrity_mac
                 self._insert_turn_metadata(
                     connection,
                     owner_key,
@@ -1197,6 +2849,14 @@ class SqliteLilaStore:
                     fallback_from_provider_id,
                     fallback_from_model_id,
                     fallback_reason,
+                )
+                self._write_conversation_seal(
+                    connection,
+                    owner_key,
+                    conversation_key,
+                    message_count + 2,
+                    current + 2,
+                    previous_mac,
                 )
                 connection.execute("COMMIT")
             except BaseException:
@@ -1309,6 +2969,8 @@ class SqliteLilaStore:
         replacement: MemorySnippet,
     ) -> bool:
         validated = MemorySnippet.model_validate(replacement)
+        if validated.status == "superseded":
+            raise ValueError("a correction cannot itself be marked superseded")
         if validated.memory_id == previous_memory_id:
             raise ValueError("a correction must use a new memory identifier")
         if not any(
@@ -2571,6 +4233,39 @@ class SqliteLilaStore:
 
     _MAX_PROVIDERS_PER_OWNER = 20
 
+    @staticmethod
+    def _validate_provider_for_storage(provider: dict[str, object]) -> str:
+        """Reject malformed provider records before encrypting or persisting them."""
+        required = {
+            "provider_id", "provider_type", "base_url", "model_id", "api_key",
+            "timeout_seconds", "capabilities", "enabled",
+        }
+        provider_id = provider.get("provider_id")
+        if (
+            not required.issubset(provider)
+            or not isinstance(provider_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", provider_id)
+            or provider.get("provider_type") not in {"cloud", "local"}
+            or not isinstance(provider.get("base_url"), str)
+            or not 1 <= len(provider["base_url"]) <= 2048
+            or not isinstance(provider.get("model_id"), str)
+            or not 1 <= len(provider["model_id"]) <= 256
+            or (
+                provider.get("api_key") is not None
+                and (
+                    not isinstance(provider.get("api_key"), str)
+                    or len(provider["api_key"]) > 4096
+                )
+            )
+            or not isinstance(provider.get("timeout_seconds"), (int, float))
+            or isinstance(provider.get("timeout_seconds"), bool)
+            or not 1 <= float(provider["timeout_seconds"]) <= 120
+            or provider.get("capabilities") != ["chat"]
+            or not isinstance(provider.get("enabled"), bool)
+        ):
+            raise ValueError("Provider configuration fields are invalid")
+        return provider_id
+
     def _decode_provider(
         self,
         owner_key: str,
@@ -2611,6 +4306,7 @@ class SqliteLilaStore:
                     payload.get("api_key") is not None
                     and not isinstance(payload.get("api_key"), str)
                 )
+                or isinstance(payload.get("timeout_seconds"), bool)
                 or not isinstance(payload.get("timeout_seconds"), (int, float))
                 or not 1 <= float(payload["timeout_seconds"]) <= 120
                 or payload.get("capabilities") != ["chat"]
@@ -2637,9 +4333,9 @@ class SqliteLilaStore:
         """Encrypt and save one provider. Return True when a new record was created."""
         if not isinstance(provider, dict):
             raise ValueError("provider configuration must be an object")
-        await self.initialize()
-        provider_id = provider.get("provider_id")
+        provider_id = self._validate_provider_for_storage(provider)
         provider_key = self._resource_key("provider", provider_id, 64)
+        await self.initialize()
         owner_key = self._owner_key(principal_id)
         payload = bytearray(
             json.dumps(provider, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -2934,6 +4630,8 @@ class SqliteLilaStore:
                 )
                 if not provider["enabled"]:
                     raise ProviderDisabled("Provider is disabled")
+                if "chat" not in provider.get("capabilities", []):
+                    raise ValueError("Selected provider does not support chat")
                 if fallback_provider_key is not None:
                     if fallback_provider_key == provider_key:
                         raise ValueError("fallback must use a different provider")

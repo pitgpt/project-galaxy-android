@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import time
 import uuid
 from uuid import UUID
@@ -42,6 +43,7 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryConsolidationPlan,
     MemoryCorrectionConflict,
     MemoryLink,
     MemoryLinkTargetNotFound,
@@ -765,6 +767,33 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from None
 
+    async def check_lila_memory_consolidation_api_budget(
+        request: Request,
+        user_id: str,
+    ) -> None:
+        # Share the independent maintenance API quota without consuming chat
+        # turns or provider-egress budget.
+        try:
+            await request.app.state.lila_memory_backfill_api_rate_limiter.check(user_id)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Lila memory consolidation API rate limit exceeded",
+                    headers=exc.headers,
+                ) from None
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory consolidation API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory consolidation API budget is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
     def require_lila_memory_backfill_profile(request: Request):
         settings = request.app.state.settings
         semantic_search = request.app.state.lila_semantic_memory_search
@@ -784,6 +813,17 @@ def create_app(
             )
         return semantic_search, embedding_adapter, dimensions, status_reader
 
+    def require_lila_memory_consolidation_profile(request: Request):
+        settings = request.app.state.settings
+        semantic_search = request.app.state.lila_semantic_memory_search
+        dimensions = settings.lila_memory_embedding_dimensions
+        if semantic_search is None or type(dimensions) is not int:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory consolidation review is not configured",
+            )
+        return semantic_search, dimensions
+
     def backfill_status_response(
         snapshot: MemoryVectorBackfillStatus,
     ) -> LilaMemoryBackfillStatusResponse:
@@ -793,6 +833,49 @@ def create_app(
             remaining_count=snapshot.remaining_count,
             updated_at_epoch_millis=snapshot.updated_at_epoch_millis,
         )
+
+    @app.get(
+        "/v1/lila/memory/consolidation/proposals",
+        response_model=MemoryConsolidationPlan,
+    )
+    async def get_lila_memory_consolidation_proposals(
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+        min_similarity: float = Query(default=0.985),
+    ):
+        """Return bounded, owner-scoped consolidation candidates without mutation."""
+        if (
+            not math.isfinite(min_similarity)
+            or min_similarity < 0.95
+            or min_similarity > 1.0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory consolidation request is invalid",
+            )
+        get_lila_memory_component(request, writer=False)
+        await check_lila_memory_consolidation_api_budget(request, user_id)
+        semantic_search, dimensions = require_lila_memory_consolidation_profile(request)
+        try:
+            plan = await semantic_search.propose_consolidation(
+                principal_id=user_id,
+                dimensions=dimensions,
+                min_similarity=min_similarity,
+            )
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory consolidation request is invalid",
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory consolidation review is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        response.headers["Cache-Control"] = "no-store"
+        return plan
 
     @app.get(
         "/v1/lila/memory/vector-backfill",

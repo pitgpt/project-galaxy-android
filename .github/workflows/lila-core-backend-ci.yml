@@ -14,6 +14,7 @@ on:
       - feature/lila-provider-model-discovery
       - feature/lila-encrypted-provider-registry
       - feature/galaxy-lila-core-chat-client
+      - feature/lila-memory-consolidation-review-api
     paths:
       - "backend/**"
       - ".github/workflows/lila-core-backend-ci.yml"
@@ -24,6 +25,7 @@ on:
       - "feature/galaxy-lila-comfyui-full-integration"
     paths:
       - "backend/**"
+      - ".github/workflows/lila-core-backend-ci.yml"
 
 jobs:
   backend-test:
@@ -198,11 +200,124 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379/15
         run: python -m pytest -q tests/test_lila_live_llama_cpp_e2e.py -vv
 
+      - name: Install verified LM Studio llmster and load bounded CPU model
+        run: |
+          set -euo pipefail
+          if ! ldconfig -p | grep -q 'libatomic.so.1'; then
+            sudo apt-get update
+            sudo apt-get install -y libatomic1
+          fi
+
+          archive="$RUNNER_TEMP/llmster-0.1.2-1-linux-x64.full.tar.gz"
+          checksum_file="$RUNNER_TEMP/llmster-0.1.2-1.sha512"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 600 \
+            https://llmster.lmstudio.ai/download/0.1.2-1-linux-x64.full.tar.gz \
+            --output "$archive"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 120 \
+            https://llmster.lmstudio.ai/download/0.1.2-1-linux-x64.full.tar.gz.sha512 \
+            --output "$checksum_file"
+          expected_checksum="$(tr -d '[:space:]' < "$checksum_file")"
+          if ! [[ "$expected_checksum" =~ ^[0-9a-fA-F]{128}$ ]]; then
+            echo "Official llmster SHA-512 sidecar is missing or malformed" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$expected_checksum" "$archive" | sha512sum --check -
+
+          install_dir="$RUNNER_TEMP/llmster-0.1.2-1"
+          mkdir -p "$install_dir"
+          tar -xzf "$archive" -C "$install_dir" --no-same-owner
+          bootstrap_binary="$install_dir/llmster"
+          test -x "$bootstrap_binary"
+          LMS_BOOTSTRAP_INSTALL_SH=1 "$bootstrap_binary" bootstrap
+
+          lms_bin="$HOME/.lmstudio/bin/lms"
+          test -x "$lms_bin"
+          "$lms_bin" --help >/dev/null
+          echo "$HOME/.lmstudio/bin" >> "$GITHUB_PATH"
+
+          "$lms_bin" daemon up
+          model_file="$RUNNER_TEMP/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 600 \
+            "https://huggingface.co/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/resolve/d8dc53377e0d212b0f11bcdd11a887f2d5a441f7/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" \
+            --output "$model_file"
+          printf '%s  %s\n' \
+            "4ab6ab538aa4b9c9e4acab5795eb3c0c9e4453a775af740f57b985c79a5ed95f" \
+            "$model_file" | sha256sum --check -
+
+          timeout 600 "$lms_bin" import "$model_file" \
+            --user-repo "lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF" \
+            --copy --yes
+          # llmster 0.1.2 imports the verified GGUF but exposes a normalized
+          # local model key (qwen2.5-0.5b-instruct), not its absolute path.
+          # Passing the path to lms load opens an interactive selector; use the
+          # exact key observed in the listing and fail if it is not present.
+          model_key="qwen2.5-0.5b-instruct"
+          "$lms_bin" ls --json > "$RUNNER_TEMP/lila-lmstudio-list.json"
+          python - "$RUNNER_TEMP/lila-lmstudio-list.json" "$model_key" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          listing = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          entries = listing if isinstance(listing, list) else listing.get("models", listing.get("data", []))
+          keys = [item.get("modelKey") or item.get("key") or item.get("displayName") for item in entries if isinstance(item, dict)]
+          if keys.count(sys.argv[2]) != 1:
+              print(f"Expected exactly one LM Studio model key {sys.argv[2]!r}; got {keys!r}", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+          timeout 600 "$lms_bin" load "$model_key" \
+            --gpu off --context-length 2048 --identifier qwen2.5-0.5b-lmstudio --yes
+          "$lms_bin" server start --bind 127.0.0.1 --port 1234 \
+            > "$RUNNER_TEMP/lila-lmstudio-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/lila-lmstudio-server.pid"
+
+          ready=0
+          for attempt in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:1234/v1/models \
+              -o "$RUNNER_TEMP/lila-lmstudio-models.json" \
+              && python - "$RUNNER_TEMP/lila-lmstudio-models.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          models = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("data", [])
+          if any(item.get("id") == "qwen2.5-0.5b-lmstudio" for item in models):
+              raise SystemExit(0)
+          raise SystemExit(1)
+          PY
+            then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            "$lms_bin" server status || true
+            tail -n 120 "$RUNNER_TEMP/lila-lmstudio-server.log" || true
+            echo "LM Studio did not expose the selected model on loopback" >&2
+            exit 1
+          fi
+
+      - name: Run authenticated production-composition LM Studio E2E
+        env:
+          LILA_LIVE_LMSTUDIO_URL: http://127.0.0.1:1234/v1
+          LILA_LIVE_LMSTUDIO_MODEL: qwen2.5-0.5b-lmstudio
+          REDIS_URL: redis://127.0.0.1:6379/15
+        run: python -m pytest -q tests/test_lila_live_llama_cpp_e2e.py -vv
+
       - name: Stop isolated Core live providers
         if: always()
         run: |
           if [ -f "$RUNNER_TEMP/lila-llama-server.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/lila-llama-server.pid")" 2>/dev/null || true
+          fi
+          if [ -f "$RUNNER_TEMP/lila-lmstudio-server.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/lila-lmstudio-server.pid")" 2>/dev/null || true
+          fi
+          if [ -x "$HOME/.lmstudio/bin/lms" ]; then
+            "$HOME/.lmstudio/bin/lms" server stop >/dev/null 2>&1 || true
+            "$HOME/.lmstudio/bin/lms" daemon down >/dev/null 2>&1 || true
           fi
           docker rm -f lila-core-live-ollama lila-core-live-redis >/dev/null 2>&1 || true
           docker volume rm lila-core-live-ollama-models >/dev/null 2>&1 || true

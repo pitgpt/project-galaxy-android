@@ -69,6 +69,30 @@ docker run --rm -p 8000:8000 --env-file .env galaxy-backend
 
 Create `.env` from the required configuration above. Never commit it. The image runs as a non-root user and exposes the service on port 8000. Put it behind a TLS-terminating reverse proxy or managed HTTPS ingress.
 
+## Lila Core encrypted SQLite backup and restore
+
+### Turn-provenance integrity (SQLite schema v11)
+
+Each assistant message with provider/model provenance now stores a 32-byte HMAC in lila_messages.turn_metadata_mac. It binds the authenticated owner key, conversation key, assistant sequence, provider/model IDs, explicit fallback provenance and identity revision. The write path updates the MAC and inserts lila_turn_metadata in one transaction. Paginated history verifies it before returning provenance; backup and restore verify the same binding during the full record-integrity sweep.
+
+The v10→v11 migration adds the column and backfills existing metadata once. Since v10 rows had no authenticator, this establishes integrity from the migration point forward but cannot prove that legacy metadata was not changed earlier. This mechanism does not detect deletion of an entire message and its metadata; it is not a replacement for an append-only audit log or external backup checkpoint.
+
+
+The existing encrypted Core database supports operator-initiated, authenticated snapshots through SqliteLilaStore.create_backup() and restoration to a new path through SqliteLilaStore.restore_backup().
+
+The supported call shape from an operator maintenance task is:
+
+- Load Settings.from_env() and require lila_storage_is_configured.
+- Construct SqliteLilaStore with settings.lila_database_path and settings.lila_storage_encryption_key.
+- Await store.create_backup() with an absolute path inside a private service-account directory.
+- For recovery, await SqliteLilaStore.restore_backup() with the backup path, a new non-existing destination path and the same storage key.
+
+The online SQLite backup API captures committed WAL state and produces a self-contained DELETE-journal database. A bounded sidecar manifest authenticates the snapshot with an HMAC key derived from the storage key and records its SHA-256 digest, byte size and schema version. The key itself is never written to the backup or manifest.
+
+Backup and manifest files are private (0600) inside a service-account-only directory. Symlinks, hard-linked files, insecure directories and pre-existing destinations are rejected. Restore verifies the manifest HMAC, database digest, SQLite integrity_check, foreign-key constraints, schema version and storage-key check before publishing a new database file. It never overwrites an existing destination or the active database.
+
+Stop the service before switching its configured database path to a restored file. The methods do not provide a public HTTP endpoint or scheduled backup/retention worker. Scope is the existing SqliteLilaStore database (conversation/history, memory and provider metadata). The separate image/media store and Redis operational state are not included. Off-site replication and a production restore drill remain separate operational work.
+
 ## Production hardening still required
 
 Production uses a shared Redis-backed atomic minute and daily credential-issuance limiter. Development/test fallback is process-local and resets on restart. Deploy behind HTTPS, monitor lease expirations and provider-side session usage, configure secret rotation and monitoring, and choose a real identity provider before connecting Android. No production authentication provider or deployment is configured by this repository yet.
@@ -76,3 +100,12 @@ Production uses a shared Redis-backed atomic minute and daily credential-issuanc
 Request logs include only request ID, method, path, status and duration. Authorization headers, request/response bodies, user IDs and provider secrets are deliberately excluded.
 
 Run tests with `pytest`.
+
+
+### Atomic no-replace publication and failure handling
+
+The backup database, signed manifest and restored database are published with same-directory hard links. This is an atomic create-if-absent operation: a destination created after preflight is never replaced, and unsupported hard-link filesystems fail closed.
+
+After a destination may have been published, the adapter never performs pathname-based rollback deletion. A separate device/inode lookup followed by unlink is not atomic and can delete a competing replacement. Post-link verification or directory-fsync uncertainty raises `LilaStorePublicationUncertainError`; the destination is preserved for inspection before retry.
+
+The signed manifest is the backup commit marker. If a database link succeeds but a competing manifest prevents publication, the database-only orphan is not restorable and is deliberately not auto-deleted. Temporary files are cleaned through their private temporary names. Backend regressions cover competing final destinations and replacement during backup/restore failure handling.

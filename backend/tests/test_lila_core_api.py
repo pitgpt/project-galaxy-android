@@ -9,7 +9,11 @@ from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.context import ContextAssembler
-from galaxy_backend.lila_core.contracts import CoreTurnResponse
+from galaxy_backend.lila_core.contracts import (
+    CoreTurnResponse,
+    ProviderCreateRequest,
+    ProviderUpdateRequest,
+)
 from galaxy_backend.lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
@@ -1013,6 +1017,7 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
             "/v1/lila/memory/vector-backfill",
             json={"batch_size": 1},
         )
+        consolidation = client.get("/v1/lila/memory/consolidation/proposals")
 
     assert saved.status_code == 401
     assert searched.status_code == 401
@@ -1021,6 +1026,161 @@ def test_lila_memory_routes_require_bearer_authentication(tmp_path):
     assert corrected.status_code == 401
     assert backfill_status.status_code == 401
     assert backfill_run.status_code == 401
+    assert consolidation.status_code == 401
+
+
+def test_lila_memory_consolidation_proposals_are_owner_scoped_and_review_only(tmp_path):
+    from dataclasses import replace
+
+    database_path = tmp_path / "lila-consolidation-api.sqlite3"
+    store = SqliteLilaStore(database_path, STORE_KEY)
+    owner_a_memories = (
+        MemorySnippet(
+            memory_id="owner-a-duplicate-1",
+            content="Lila remembers the Galaxy architecture.",
+            memory_type="semantic",
+            status="confirmed",
+        ),
+        MemorySnippet(
+            memory_id="owner-a-duplicate-2",
+            content="  lila remembers the galaxy architecture. ",
+            memory_type="semantic",
+            status="confirmed",
+        ),
+    )
+    owner_b_memory = MemorySnippet(
+        memory_id="owner-b-single",
+        content="Lila remembers the Galaxy architecture.",
+        memory_type="semantic",
+        status="confirmed",
+    )
+    adapter = RecordingEmbeddingAdapter()
+    for memory in owner_a_memories:
+        asyncio.run(store.save_memory(principal_id="user-a", memory=memory))
+    asyncio.run(store.save_memory(principal_id="user-b", memory=owner_b_memory))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="user-a",
+        embeddings=tuple((memory, (1.0, 0.0)) for memory in owner_a_memories),
+        provider_id=adapter.provider_id,
+        model_id=adapter.model_id,
+    ))
+    asyncio.run(store.save_memory_vectors(
+        principal_id="user-b",
+        embeddings=((owner_b_memory, (1.0, 0.0)),),
+        provider_id=adapter.provider_id,
+        model_id=adapter.model_id,
+    ))
+
+    api_budget = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=api_budget,
+        settings=settings,
+    ) as client:
+        owner_a = client.get(
+            "/v1/lila/memory/consolidation/proposals",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        owner_b = client.get(
+            "/v1/lila/memory/consolidation/proposals",
+            headers={"Authorization": "Bearer user-b-token"},
+        )
+
+    assert owner_a.status_code == owner_b.status_code == 200
+    assert owner_a.headers["Cache-Control"] == "no-store"
+    assert owner_a.json()["candidate_count"] == 2
+    assert owner_a.json()["truncated"] is False
+    assert len(owner_a.json()["proposals"]) == 1
+    proposal = owner_a.json()["proposals"][0]
+    assert proposal["first_memory_id"] == "owner-a-duplicate-1"
+    assert proposal["second_memory_id"] == "owner-a-duplicate-2"
+    assert proposal["reason"] == "exact_text_duplicate"
+    assert proposal["requires_review"] is True
+    assert proposal["mutation_applied"] is False
+    assert "content" not in proposal
+    assert owner_b.json()["candidate_count"] == 1
+    assert owner_b.json()["proposals"] == []
+    assert "Galaxy architecture" not in owner_a.text
+    assert "Galaxy architecture" not in owner_b.text
+    assert "owner-a-duplicate" not in owner_b.text
+    assert adapter.inputs == []
+    assert api_budget.calls == ["user-a", "user-b"]
+
+
+def test_lila_memory_consolidation_proposals_reject_nan_threshold(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-consolidation-nan.sqlite3", STORE_KEY)
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter()
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=budget,
+        settings=settings,
+    ) as client:
+        response = client.get(
+            "/v1/lila/memory/consolidation/proposals?min_similarity=NaN",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Lila memory consolidation request is invalid"
+    assert adapter.inputs == []
+    assert budget.calls == []
+
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=budget,
+        settings=settings,
+    ) as client:
+        too_low = client.get(
+            "/v1/lila/memory/consolidation/proposals?min_similarity=0.94",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+        too_high = client.get(
+            "/v1/lila/memory/consolidation/proposals?min_similarity=1.01",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+    assert too_low.status_code == too_high.status_code == 422
+    assert too_low.json()["detail"] == too_high.json()["detail"] == "Lila memory consolidation request is invalid"
+    assert adapter.inputs == []
+    assert budget.calls == []
+
+
+def test_lila_memory_consolidation_proposals_use_independent_maintenance_budget(tmp_path):
+    from dataclasses import replace
+
+    store = SqliteLilaStore(tmp_path / "lila-consolidation-budget.sqlite3", STORE_KEY)
+    adapter = RecordingEmbeddingAdapter()
+    budget = RecordingTurnLimiter(
+        error=HTTPException(
+            status_code=429,
+            detail="maintenance budget exhausted",
+            headers={"Retry-After": "60"},
+        )
+    )
+    settings = replace(make_settings(), lila_memory_embedding_dimensions=2)
+    with make_client(
+        lila_store=store,
+        memory_embedding_adapter=adapter,
+        backfill_api_limiter=budget,
+        settings=settings,
+    ) as client:
+        response = client.get(
+            "/v1/lila/memory/consolidation/proposals",
+            headers={"Authorization": "Bearer user-a-token"},
+        )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == "Lila memory consolidation API rate limit exceeded"
+    assert response.headers["Retry-After"] == "60"
+    assert budget.calls == ["user-a"]
+    assert adapter.inputs == []
 
 
 def test_lila_memory_backfill_status_is_owner_scoped_and_resumes_after_restart(tmp_path):
@@ -1674,3 +1834,19 @@ def test_lila_turn_response_contains_core_owned_identity_revision():
     assert response.status_code == 200
     assert response.json()["agent_id"] == "lila.primary"
     assert response.json()["identity_revision"] == PRIMARY_IDENTITY.identity_revision
+
+
+
+def test_provider_api_contract_rejects_boolean_timeout_before_numeric_coercion():
+    from pydantic import ValidationError
+
+    common = {
+        "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "test-model",
+        "timeout_seconds": True,
+    }
+    with pytest.raises(ValidationError):
+        ProviderCreateRequest(provider_id="test-provider", **common)
+    with pytest.raises(ValidationError):
+        ProviderUpdateRequest(**common)

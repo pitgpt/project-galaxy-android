@@ -1,11 +1,16 @@
 import asyncio
+import hashlib
+import hmac
 import json
+import os
 import sqlite3
 import stat
 import time
+from pathlib import Path
 
 import pytest
 
+from galaxy_backend.lila_core import sqlite_store as sqlite_store_module
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
@@ -17,6 +22,7 @@ from galaxy_backend.lila_core.memory import (
 from galaxy_backend.lila_core.sqlite_store import (
     IDEMPOTENT_TURN_UNKNOWN_AFTER_MS,
     LilaStoreIntegrityError,
+    LilaStorePublicationUncertainError,
     SqliteLilaStore,
 )
 
@@ -407,6 +413,132 @@ def test_concurrent_turn_appends_keep_each_pair_atomic(tmp_path):
         assert user_id == assistant_id
 
 
+def test_history_rejects_middle_message_deletion_even_when_remaining_ciphertext_is_valid(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="first user message",
+        assistant_message="first assistant message",
+    ))
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="second user message",
+        assistant_message="second assistant message",
+    ))
+
+    owner_key = store._owner_key("owner")
+    conversation_key = store._resource_key("conversation", "chat", 128)
+    database = sqlite3.connect(path)
+    database.execute(
+        "DELETE FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=2",
+        (owner_key, conversation_key),
+    )
+    database.commit()
+    database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="history"):
+        run(store.load_recent_messages(
+            principal_id="owner", conversation_id="chat", limit=20
+        ))
+
+
+def test_backup_rejects_authenticated_conversation_tail_truncation(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="durable user message",
+        assistant_message="durable assistant message",
+    ))
+    owner_key = store._owner_key("owner")
+    conversation_key = store._resource_key("conversation", "chat", 128)
+    database = sqlite3.connect(path)
+    database.execute("PRAGMA foreign_keys=ON")
+    database.execute(
+        "DELETE FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=2",
+        (owner_key, conversation_key),
+    )
+    database.commit()
+    database.close()
+
+    backup = tmp_path / "backup.sqlite3"
+    with pytest.raises(LilaStoreIntegrityError, match="seal|history"):
+        run(store.create_backup(backup))
+    assert not backup.exists()
+    assert not Path(f"{backup}.manifest.json").exists()
+
+
+def test_history_rejects_missing_conversation_seal(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="chat",
+        user_message="user",
+        assistant_message="assistant",
+    ))
+    owner_key = store._owner_key("owner")
+    conversation_key = store._resource_key("conversation", "chat", 128)
+    database = sqlite3.connect(path)
+    database.execute(
+        "DELETE FROM lila_conversation_seals WHERE owner_key=? AND conversation_key=?",
+        (owner_key, conversation_key),
+    )
+    database.commit()
+    database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="seal"):
+        run(store.load_conversation_page(
+            principal_id="owner", conversation_id="chat", limit=20
+        ))
+
+
+def test_schema_v11_migration_backfills_authenticated_conversation_chains(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    run(original.append_turn(
+        principal_id="owner",
+        conversation_id="legacy-chat",
+        user_message="legacy user history",
+        assistant_message="legacy assistant history",
+        provider_id="local",
+        model_id="llama.cpp",
+        identity_revision="a" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    database.execute("ALTER TABLE lila_messages DROP COLUMN integrity_mac")
+    database.execute("DROP TABLE lila_conversation_seals")
+    database.execute("PRAGMA user_version=11")
+    database.commit()
+    database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    messages = run(migrated.load_conversation_page(
+        principal_id="owner", conversation_id="legacy-chat", limit=20
+    ))
+    assert [message.content for message in messages[0]] == [
+        "legacy user history",
+        "legacy assistant history",
+    ]
+
+    database = sqlite3.connect(path)
+    try:
+        assert database.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert database.execute(
+            "SELECT COUNT(*) FROM lila_messages WHERE integrity_mac IS NOT NULL"
+        ).fetchone()[0] == 2
+        assert database.execute(
+            "SELECT COUNT(*) FROM lila_conversation_seals"
+        ).fetchone()[0] == 1
+    finally:
+        database.close()
+
+
 def test_database_uses_wal_and_private_file_mode(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
@@ -464,7 +596,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -808,6 +940,41 @@ def test_invalid_identity_revision_rolls_back_the_entire_turn(tmp_path):
     )) == ()
 
 
+def test_provider_read_rejects_boolean_timeout_in_authenticated_stored_payload(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.initialize())
+    provider = {
+        "provider_id": "tampered-provider",
+        "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "model-a",
+        "api_key": None,
+        "timeout_seconds": True,
+        "capabilities": ["chat"],
+        "enabled": True,
+    }
+    owner_key = store._owner_key("owner-a")
+    provider_key = store._resource_key("provider", provider["provider_id"], 64)
+    encoded = json.dumps(provider, separators=(",", ":")).encode("utf-8")
+    nonce, ciphertext = store._encrypt(
+        encoded, store._aad("provider", owner_key, provider_key)
+    )
+    database = sqlite3.connect(path)
+    try:
+        database.execute(
+            "INSERT INTO lila_providers(owner_key, provider_key, nonce, ciphertext, created_at_ms, updated_at_ms) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (owner_key, provider_key, nonce, ciphertext, 1, 1),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="failed validation"):
+        run(store.list_providers(principal_id="owner-a"))
+
+
 def test_provider_model_identity_is_persisted_with_assistant_history_after_restart(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
@@ -850,6 +1017,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
 
     database = sqlite3.connect(path)
     database.execute("ALTER TABLE lila_turn_metadata DROP COLUMN identity_revision")
+    database.execute("ALTER TABLE lila_messages DROP COLUMN turn_metadata_mac")
     database.execute("PRAGMA user_version=7")
     database.commit()
     database.close()
@@ -865,7 +1033,7 @@ def test_schema_v7_migration_adds_identity_revision_without_losing_provider_meta
     assert page[1].identity_revision is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     columns = {row[1] for row in database.execute("PRAGMA table_info(lila_turn_metadata)")}
     assert "identity_revision" in columns
     database.close()
@@ -910,7 +1078,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -952,7 +1120,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     database.close()
 
 
@@ -1184,8 +1352,1047 @@ def test_schema_v8_migration_adds_vector_table_without_losing_memory(tmp_path):
     assert record.memory.content == "legacy memory survives"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 12
     assert database.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_memory_vectors'"
     ).fetchone() is not None
     database.close()
+
+
+def test_verified_backup_restores_encrypted_history_and_memory_from_wal_snapshot(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="shared",
+        user_message="private backup question",
+        assistant_message="private backup answer",
+    ))
+    run(store.append_turn(
+        principal_id="owner-b",
+        conversation_id="shared",
+        user_message="owner b private question",
+        assistant_message="owner b private answer",
+    ))
+    run(store.save_memory(
+        principal_id="owner-a",
+        memory=MemorySnippet(memory_id="backup-memory", content="private backup memory"),
+    ))
+
+    # Keep a read transaction open while SQLite snapshots the live WAL database.
+    reader = sqlite3.connect(source_path)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM lila_messages").fetchone()
+        manifest = run(store.create_backup(backup_path))
+    finally:
+        reader.close()
+
+    assert manifest["schema_version"] == 12
+    assert backup_path.exists()
+    manifest_path = tmp_path / "backup.sqlite3.manifest.json"
+    assert manifest_path.exists()
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+    assert not (tmp_path / "backup.sqlite3-wal").exists()
+    assert not (tmp_path / "backup.sqlite3-shm").exists()
+
+    backup_bytes = backup_path.read_bytes()
+    for plaintext in (
+        b"owner-a",
+        b"owner-b",
+        b"private backup question",
+        b"private backup answer",
+        b"private backup memory",
+    ):
+        assert plaintext not in backup_bytes
+
+    restored = run(SqliteLilaStore.restore_backup(
+        backup_path, restored_path, KEY
+    ))
+    assert restored["database_sha256"] == manifest["database_sha256"]
+    recovered = SqliteLilaStore(restored_path, KEY)
+    owner_a = run(recovered.load_recent_messages(
+        principal_id="owner-a", conversation_id="shared", limit=10
+    ))
+    owner_b = run(recovered.load_recent_messages(
+        principal_id="owner-b", conversation_id="shared", limit=10
+    ))
+    assert [message.content for message in owner_a] == [
+        "private backup question", "private backup answer"
+    ]
+    assert [message.content for message in owner_b] == [
+        "owner b private question", "owner b private answer"
+    ]
+    assert run(recovered.search_relevant_memories(
+        principal_id="owner-a", query="backup memory", limit=8
+    ))[0].content == "private backup memory"
+    assert run(recovered.search_relevant_memories(
+        principal_id="owner-b", query="backup memory", limit=8
+    )) == ()
+
+
+def test_backup_restore_rejects_wrong_key_and_manifest_tampering(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="hello", assistant_message="world",
+    ))
+    run(SqliteLilaStore(source_path, KEY).create_backup(backup_path))
+    restored_path = tmp_path / "restored.sqlite3"
+    wrong_key = bytes.fromhex(
+        "6665646362613938373635343332313066656463626139383736353433323130"
+    )
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, wrong_key))
+    assert not restored_path.exists()
+
+    manifest_path = tmp_path / "backup.sqlite3.manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    manifest["created_at_ms"] += 1
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+        encoding="ascii",
+    )
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert not restored_path.exists()
+
+
+def test_backup_restore_rejects_snapshot_older_than_external_checkpoint(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="checkpoint test", assistant_message="stored safely",
+    ))
+    run(SqliteLilaStore(source_path, KEY).create_backup(backup_path))
+    manifest_path = Path(f"{backup_path}.manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    restored_path = tmp_path / "restored.sqlite3"
+
+    # The checkpoint is supplied by a trusted source external to the backup.
+    # A perfectly valid but older signed snapshot must still be rejected.
+    with pytest.raises(LilaStoreIntegrityError, match="trusted restore checkpoint"):
+        run(SqliteLilaStore.restore_backup(
+            backup_path, restored_path, KEY,
+            minimum_backup_created_at_ms=int(manifest["created_at_ms"]) + 1,
+        ))
+    assert not restored_path.exists()
+
+    # The exact trusted floor remains compatible with ordinary verified restore.
+    restored = run(SqliteLilaStore.restore_backup(
+        backup_path, restored_path, KEY,
+        minimum_backup_created_at_ms=int(manifest["created_at_ms"]),
+    ))
+    assert restored["database_sha256"] == manifest["database_sha256"]
+
+
+def test_backup_restore_rejects_database_tampering_and_never_overwrites(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="hello", assistant_message="world",
+    ))
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.create_backup(backup_path))
+
+    with pytest.raises(FileExistsError):
+        run(store.create_backup(backup_path))
+
+    restored_path = tmp_path / "restored.sqlite3"
+    restored_path.write_bytes(b"preserve-existing-file")
+    with pytest.raises(FileExistsError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert restored_path.read_bytes() == b"preserve-existing-file"
+
+    with backup_path.open("r+b") as backup_file:
+        backup_file.seek(-1, os.SEEK_END)
+        last_byte = backup_file.read(1)
+        backup_file.seek(-1, os.SEEK_END)
+        backup_file.write(bytes([last_byte[0] ^ 0x01]))
+    restored_path.unlink()
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert not restored_path.exists()
+
+
+@pytest.mark.parametrize(
+    "publication_target",
+    ("backup-database", "backup-manifest", "restore-database"),
+)
+def test_backup_restore_publication_rejects_target_created_after_preflight(
+    tmp_path, monkeypatch, publication_target
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="publication-race",
+        user_message="backup publication question",
+        assistant_message="backup publication answer",
+    ))
+
+    if publication_target == "restore-database":
+        run(store.create_backup(backup_path))
+        target = restored_path
+    elif publication_target == "backup-manifest":
+        target = Path(f"{backup_path}.manifest.json")
+    else:
+        target = backup_path
+
+    sentinel = b"created by a competing writer"
+    original_link = sqlite_store_module.os.link
+    injected = False
+
+    def create_competing_target(source, destination, *args, **kwargs):
+        nonlocal injected
+        if Path(destination) == target and not injected:
+            target.write_bytes(sentinel)
+            injected = True
+        return original_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(
+        sqlite_store_module.os, "link", create_competing_target
+    )
+
+    with pytest.raises(FileExistsError):
+        if publication_target == "restore-database":
+            run(SqliteLilaStore.restore_backup(
+                backup_path, restored_path, KEY
+            ))
+        else:
+            run(store.create_backup(backup_path))
+
+    assert injected is True
+    assert target.read_bytes() == sentinel
+    if publication_target == "backup-database":
+        assert not Path(f"{backup_path}.manifest.json").exists()
+    if publication_target == "backup-manifest":
+        # The database may have been published before the competing manifest
+        # appeared. Without a valid signed manifest it is an orphan, not a
+        # restorable backup; never delete it through a racy pathname rollback.
+        assert backup_path.is_file()
+        with pytest.raises(LilaStoreIntegrityError):
+            run(SqliteLilaStore.restore_backup(
+                backup_path, restored_path, KEY
+            ))
+    assert not tuple(tmp_path.glob(f".{backup_path.name}.*.tmp"))
+    assert not tuple(tmp_path.glob(f".{restored_path.name}.*.restore.tmp"))
+
+
+@pytest.mark.parametrize("publication_kind", ("backup", "restore"))
+def test_backup_restore_failure_never_unlinks_a_replaced_published_path(
+    tmp_path, monkeypatch, publication_kind
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="cleanup-race",
+        user_message="backup cleanup question",
+        assistant_message="backup cleanup answer",
+    ))
+
+    if publication_kind == "restore":
+        run(store.create_backup(backup_path))
+        target = restored_path
+    else:
+        target = backup_path
+
+    sentinel = b"replacement created after publication"
+    original_lstat = Path.lstat
+    captured_stat = None
+    race_started = False
+    post_race_lstat_calls = 0
+
+    def lstat_with_replacement(path):
+        nonlocal captured_stat, post_race_lstat_calls
+        if Path(path) != target:
+            return original_lstat(path)
+        if race_started:
+            post_race_lstat_calls += 1
+            return captured_stat
+        current = original_lstat(path)
+        captured_stat = current
+        return current
+
+    monkeypatch.setattr(Path, "lstat", lstat_with_replacement)
+    original_fsync_directory = SqliteLilaStore._fsync_directory
+    fsync_calls = 0
+
+    def replace_target_then_fail(directory):
+        nonlocal race_started, fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 1:
+            race_started = True
+            target.unlink()
+            target.write_bytes(sentinel)
+            raise OSError("injected directory fsync failure")
+        return original_fsync_directory(directory)
+
+    monkeypatch.setattr(
+        SqliteLilaStore,
+        "_fsync_directory",
+        staticmethod(replace_target_then_fail),
+    )
+
+    with pytest.raises(LilaStorePublicationUncertainError):
+        if publication_kind == "restore":
+            run(SqliteLilaStore.restore_backup(
+                backup_path, restored_path, KEY
+            ))
+        else:
+            run(store.create_backup(backup_path))
+
+    assert target.read_bytes() == sentinel
+    assert post_race_lstat_calls == 0
+    assert not tuple(tmp_path.glob(f".{backup_path.name}.*.tmp"))
+    assert not tuple(tmp_path.glob(f".{restored_path.name}.*.restore.tmp"))
+
+
+def test_backup_rejects_non_private_destination_directory(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    run(SqliteLilaStore(source_path, KEY).initialize())
+    shared_directory = tmp_path / "shared"
+    shared_directory.mkdir()
+    shared_directory.chmod(0o755)
+    try:
+        with pytest.raises(RuntimeError, match="private to the service account"):
+            run(SqliteLilaStore(source_path, KEY).create_backup(
+                shared_directory / "backup.sqlite3"
+            ))
+    finally:
+        shared_directory.chmod(0o700)
+
+
+
+_AEAD_RECORD_CASES = (
+    pytest.param(
+        "lila_messages",
+        "ciphertext",
+        ("owner_key", "conversation_key", "sequence"),
+        "role='user'",
+        id="messages",
+    ),
+    pytest.param(
+        "lila_memories",
+        "ciphertext",
+        ("owner_key", "memory_key"),
+        "",
+        id="memories",
+    ),
+    pytest.param(
+        "lila_memory_vectors",
+        "ciphertext",
+        ("owner_key", "memory_key", "profile_key"),
+        "",
+        id="memory-vectors",
+    ),
+    pytest.param(
+        "lila_turn_requests",
+        "response_ciphertext",
+        ("owner_key", "request_key"),
+        "state='completed'",
+        id="idempotency-responses",
+    ),
+    pytest.param(
+        "lila_providers",
+        "ciphertext",
+        ("owner_key", "provider_key"),
+        "",
+        id="providers",
+    ),
+    pytest.param(
+        "lila_conversation_models",
+        "ciphertext",
+        ("owner_key", "conversation_key"),
+        "",
+        id="conversation-models",
+    ),
+)
+
+
+def seed_all_encrypted_record_families(store):
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="backup-chat",
+        user_message="backup integrity question",
+        assistant_message="backup integrity answer",
+    ))
+    run(store.append_turn(
+        principal_id="owner-b",
+        conversation_id="backup-chat",
+        user_message="owner b integrity question",
+        assistant_message="owner b integrity answer",
+    ))
+
+    memory = MemorySnippet(
+        memory_id="backup-integrity-memory",
+        content="encrypted memory vector source",
+    )
+    run(store.save_memory(principal_id="owner-a", memory=memory))
+    run(store.save_memory_vectors(
+        principal_id="owner-a",
+        embeddings=((memory, (0.25, 0.75)),),
+        provider_id="local:memory-embedding:0123456789abcdef",
+        model_id="embed-v1",
+    ))
+
+    idempotency = {
+        "principal_id": "owner-a",
+        "conversation_id": "backup-chat",
+        "idempotency_key": "00000000-0000-4000-8000-000000000321",
+        "user_message": "idempotent backup question",
+    }
+    assert run(store.reserve_idempotent_turn(**idempotency)) is None
+    response = CoreTurnResponse(
+        conversation_id="backup-chat",
+        text="idempotent backup answer",
+        provider_id="cloud-primary",
+        model_id="model-a",
+        agent_id="lila.primary",
+        identity_revision="a" * 64,
+        identity_provenance="canonical",
+    )
+    run(store.complete_idempotent_turn(
+        **idempotency,
+        assistant_message=response.text,
+        response=response,
+    ))
+
+    provider = {
+        "provider_id": "cloud-primary",
+        "provider_type": "cloud",
+        "base_url": "https://api.vendor.example/v1",
+        "model_id": "model-a",
+        "api_key": "test-only-provider-secret",
+        "timeout_seconds": 30.0,
+        "capabilities": ["chat"],
+        "enabled": True,
+    }
+    run(store.save_provider(
+        principal_id="owner-a",
+        provider=provider,
+        create_only=True,
+    ))
+    run(store.set_conversation_model(
+        principal_id="owner-a",
+        conversation_id="backup-chat",
+        provider_id="cloud-primary",
+        model_id="model-a",
+    ))
+
+
+def flip_aead_payload(path, table, payload_column, key_columns, extra_where):
+    database = sqlite3.connect(path)
+    try:
+        selected = ", ".join((*key_columns, payload_column))
+        query = "SELECT " + selected + " FROM " + table
+        if extra_where:
+            query += " WHERE " + extra_where
+        query += " LIMIT 1"
+        row = database.execute(query).fetchone()
+        assert row is not None
+        damaged = bytearray(row[-1])
+        damaged[-1] ^= 0x01
+        where = " AND ".join(column + "=?" for column in key_columns)
+        cursor = database.execute(
+            "UPDATE " + table + " SET " + payload_column + "=? WHERE " + where,
+            (bytes(damaged), *row[:-1]),
+        )
+        assert cursor.rowcount == 1
+        database.commit()
+    finally:
+        database.close()
+
+
+def resign_backup_manifest_for_test(backup_path):
+    manifest_path = Path(str(backup_path) + ".manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    database_bytes = backup_path.read_bytes()
+    manifest["database_size"] = len(database_bytes)
+    manifest["database_sha256"] = hashlib.sha256(database_bytes).hexdigest()
+    fields = {
+        key: manifest[key]
+        for key in (
+            "format",
+            "version",
+            "schema_version",
+            "created_at_ms",
+            "database_size",
+            "database_sha256",
+        )
+    }
+    canonical = json.dumps(
+        fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+    manifest_key = hmac.new(
+        KEY, b"lila-backup-manifest-v1", hashlib.sha256
+    ).digest()
+    manifest["signature"] = hmac.new(
+        manifest_key,
+        b"lila-backup-manifest-v1\0" + canonical,
+        hashlib.sha256,
+    ).hexdigest()
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+        encoding="ascii",
+    )
+
+
+@pytest.mark.parametrize(
+    ("table", "payload_column", "key_columns", "extra_where"),
+    _AEAD_RECORD_CASES,
+)
+def test_backup_rejects_ciphertext_tampering_in_every_encrypted_record_family(
+    tmp_path, table, payload_column, key_columns, extra_where
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    seed_all_encrypted_record_families(store)
+    flip_aead_payload(
+        source_path, table, payload_column, key_columns, extra_where
+    )
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.create_backup(backup_path))
+
+    assert not backup_path.exists()
+    assert not Path(str(backup_path) + ".manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("table", "payload_column", "key_columns", "extra_where"),
+    _AEAD_RECORD_CASES,
+)
+def test_restore_rejects_authenticated_manifest_with_corrupted_aead_record(
+    tmp_path, table, payload_column, key_columns, extra_where
+):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    seed_all_encrypted_record_families(store)
+    run(store.create_backup(backup_path))
+
+    # Re-signing the modified test fixture proves restore checks the AEAD tags,
+    # not only the outer SHA-256 digest and manifest HMAC.
+    flip_aead_payload(
+        backup_path, table, payload_column, key_columns, extra_where
+    )
+    resign_backup_manifest_for_test(backup_path)
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(
+            backup_path, restored_path, KEY
+        ))
+
+    assert not restored_path.exists()
+
+
+def test_backup_fails_closed_when_new_aead_columns_are_not_registered(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.initialize())
+
+    database = sqlite3.connect(source_path)
+    try:
+        database.execute(
+            "CREATE TABLE lila_future_secret (nonce BLOB NOT NULL, ciphertext BLOB NOT NULL)"
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.create_backup(backup_path))
+
+    assert not backup_path.exists()
+    assert not Path(str(backup_path) + ".manifest.json").exists()
+
+
+def test_history_rejects_tampered_turn_metadata_even_when_message_ciphertext_is_intact(
+    tmp_path,
+):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="metadata-chat",
+        user_message="metadata question",
+        assistant_message="metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="a" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute(
+            "UPDATE lila_turn_metadata SET model_id='model-tampered' "
+            "WHERE provider_id='provider-a'"
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_conversation_page(
+            principal_id="owner-a", conversation_id="metadata-chat", limit=20
+        ))
+
+
+def test_recent_history_rejects_tampered_turn_metadata_even_when_ciphertext_is_intact(
+    tmp_path,
+):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="recent-metadata-chat",
+        user_message="metadata question",
+        assistant_message="metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="e" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute(
+            "UPDATE lila_turn_metadata SET model_id='model-tampered' "
+            "WHERE provider_id='provider-a'"
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_recent_messages(
+            principal_id="owner-a",
+            conversation_id="recent-metadata-chat",
+            limit=20,
+        ))
+
+
+def test_history_rejects_deleted_turn_metadata_when_message_mac_remains(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="metadata-chat",
+        user_message="metadata question",
+        assistant_message="metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="b" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute("DELETE FROM lila_turn_metadata")
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(store.load_conversation_page(
+            principal_id="owner-a", conversation_id="metadata-chat", limit=20
+        ))
+
+
+def test_schema_v10_migration_binds_existing_turn_metadata_to_assistant_messages(
+    tmp_path,
+):
+    path = tmp_path / "lila.sqlite3"
+    original = SqliteLilaStore(path, KEY)
+    run(original.append_turn(
+        principal_id="owner-a",
+        conversation_id="legacy-metadata-chat",
+        user_message="legacy metadata question",
+        assistant_message="legacy metadata answer",
+        provider_id="legacy-provider",
+        model_id="legacy-model",
+        identity_revision="c" * 64,
+    ))
+
+    database = sqlite3.connect(path)
+    try:
+        database.execute("ALTER TABLE lila_messages DROP COLUMN turn_metadata_mac")
+        database.execute("PRAGMA user_version=10")
+        database.commit()
+    finally:
+        database.close()
+
+    migrated = SqliteLilaStore(path, KEY)
+    run(migrated.initialize())
+    page, cursor = run(migrated.load_conversation_page(
+        principal_id="owner-a", conversation_id="legacy-metadata-chat", limit=20
+    ))
+    assert cursor is None
+    assert page[-1].provider_id == "legacy-provider"
+    assert page[-1].model_id == "legacy-model"
+    assert page[-1].identity_revision == "c" * 64
+
+    database = sqlite3.connect(path)
+    try:
+        mac = database.execute(
+            "SELECT turn_metadata_mac FROM lila_messages "
+            "WHERE role='assistant' AND conversation_key=?",
+            (migrated._resource_key("conversation", "legacy-metadata-chat", 128),),
+        ).fetchone()[0]
+        assert isinstance(mac, bytes) and len(mac) == 32
+        assert database.execute("PRAGMA user_version").fetchone()[0] == 12
+    finally:
+        database.close()
+
+
+def test_restore_rejects_tampered_turn_metadata_even_with_resigned_manifest(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner-a",
+        conversation_id="metadata-backup-chat",
+        user_message="backup metadata question",
+        assistant_message="backup metadata answer",
+        provider_id="provider-a",
+        model_id="model-a",
+        identity_revision="d" * 64,
+    ))
+    run(store.create_backup(backup_path))
+
+    database = sqlite3.connect(backup_path)
+    try:
+        database.execute(
+            "UPDATE lila_turn_metadata SET provider_id='provider-tampered'"
+        )
+        database.commit()
+    finally:
+        database.close()
+    resign_backup_manifest_for_test(backup_path)
+
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+    assert not restored_path.exists()
+
+
+
+def test_restore_authenticated_v11_backup_migrates_isolated_copy_to_v12(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup-v11.sqlite3"
+    restored_path = tmp_path / "restored-v12.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="owner-v11",
+        conversation_id="legacy-backup-chat",
+        user_message="legacy backup question",
+        assistant_message="legacy backup answer",
+        provider_id="legacy-provider",
+        model_id="legacy-model",
+        identity_revision="f" * 64,
+    ))
+    run(store.create_backup(backup_path))
+
+    database = sqlite3.connect(backup_path)
+    try:
+        database.execute("ALTER TABLE lila_messages DROP COLUMN integrity_mac")
+        database.execute("DROP TABLE lila_conversation_seals")
+        database.execute("PRAGMA user_version=11")
+        database.commit()
+    finally:
+        database.close()
+    manifest_path = Path(str(backup_path) + ".manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    manifest["schema_version"] = 11
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="ascii"
+    )
+    resign_backup_manifest_for_test(backup_path)
+    original_backup = backup_path.read_bytes()
+    original_manifest = manifest_path.read_bytes()
+
+    result = run(SqliteLilaStore.restore_backup(backup_path, restored_path, KEY))
+
+    assert result["schema_version"] == 11  # signed source artifact provenance
+    assert backup_path.read_bytes() == original_backup
+    assert manifest_path.read_bytes() == original_manifest
+    restored = sqlite3.connect(restored_path)
+    try:
+        assert restored.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert restored.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+        assert restored.execute(
+            "SELECT COUNT(*) FROM lila_conversation_seals"
+        ).fetchone()[0] == 1
+        # Schema v12 restore must preserve v11 authenticated provider/model
+        # provenance while rebuilding the transcript chain.
+        assert restored.execute(
+            "SELECT COUNT(*) FROM lila_turn_metadata"
+        ).fetchone()[0] == 1
+        metadata_mac = restored.execute(
+            "SELECT turn_metadata_mac FROM lila_messages "
+            "WHERE role='assistant' AND turn_metadata_mac IS NOT NULL"
+        ).fetchone()
+        assert metadata_mac is not None
+        assert len(bytes(metadata_mac[0])) == 32
+    finally:
+        restored.close()
+    page, cursor = run(SqliteLilaStore(restored_path, KEY).load_conversation_page(
+        principal_id="owner-v11", conversation_id="legacy-backup-chat", limit=20
+    ))
+    assert cursor is None
+    assert [message.content for message in page] == [
+        "legacy backup question", "legacy backup answer"
+    ]
+    assert not list(tmp_path.glob(".*.v12-migrate.tmp"))
+    assert not Path(f"{restored_path}-wal").exists()
+    assert not Path(f"{restored_path}-shm").exists()
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    (True, False, -1, 1.5, "123", None),
+)
+def test_backup_restore_rejects_invalid_external_checkpoint_values(tmp_path, checkpoint):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    destination_path = tmp_path / "restored.sqlite3"
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.append_turn(
+        principal_id="checkpoint-owner",
+        conversation_id="checkpoint-chat",
+        user_message="checkpoint validation",
+        assistant_message="checkpoint is typed",
+    ))
+    run(store.create_backup(backup_path))
+
+    if checkpoint is None:
+        # None is the documented compatibility mode: no trusted floor supplied.
+        restored = run(SqliteLilaStore.restore_backup(
+            backup_path, destination_path, KEY,
+            minimum_backup_created_at_ms=checkpoint,
+        ))
+        assert restored["restored_path"] == str(destination_path)
+        assert destination_path.is_file()
+        return
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        run(SqliteLilaStore.restore_backup(
+            backup_path, destination_path, KEY,
+            minimum_backup_created_at_ms=checkpoint,
+        ))
+    assert not destination_path.exists()
+
+
+@pytest.mark.parametrize(
+    "invalid_provider",
+    [
+        {"provider_id": "bad-provider", "provider_type": "local"},
+        {
+            "provider_id": "bad-provider",
+            "provider_type": "local",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model_id": "model-a",
+            "api_key": None,
+            "timeout_seconds": True,
+            "capabilities": ["chat"],
+            "enabled": True,
+        },
+        {
+            "provider_id": "bad-provider",
+            "provider_type": "local",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model_id": "model-a",
+            "api_key": "x" * 4097,
+            "timeout_seconds": 30,
+            "capabilities": ["chat"],
+            "enabled": True,
+        },
+    ],
+)
+def test_save_provider_rejects_malformed_payload_before_store_initialization(
+    tmp_path, invalid_provider
+):
+    path = tmp_path / "provider-validation.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+
+    with pytest.raises(ValueError, match="Provider configuration fields are invalid"):
+        run(store.save_provider(principal_id="owner-a", provider=invalid_provider))
+
+    # Validation must happen before DB initialization or a ciphertext record is written.
+    assert not path.exists()
+
+
+
+def test_conversation_model_selection_rejects_provider_without_chat_capability(
+    tmp_path, monkeypatch
+):
+    store = SqliteLilaStore(tmp_path / "provider-capability.sqlite3", KEY)
+    provider = {
+        "provider_id": "provider-no-chat",
+        "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "model-a",
+        "api_key": None,
+        "timeout_seconds": 30,
+        "capabilities": ["chat"],
+        "enabled": True,
+    }
+    run(store.save_provider(principal_id="owner-a", provider=provider))
+    monkeypatch.setattr(
+        store,
+        "_decode_provider",
+        lambda *args, **kwargs: {**provider, "capabilities": []},
+    )
+
+    with pytest.raises(ValueError, match="Selected provider does not support chat"):
+        run(store.set_conversation_model(
+            principal_id="owner-a",
+            conversation_id="capability-chat",
+            provider_id="provider-no-chat",
+            model_id="model-a",
+        ))
+
+    assert run(store.get_conversation_model(
+        principal_id="owner-a", conversation_id="capability-chat"
+    )) is None
+
+
+
+def test_memory_correction_rejects_superseded_replacement_status(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="original",
+            content="The original confirmed fact",
+            status="confirmed",
+        ),
+    ))
+
+    with pytest.raises(ValueError, match="correction cannot itself be marked superseded"):
+        run(store.correct_memory(
+            principal_id="owner",
+            previous_memory_id="original",
+            replacement=MemorySnippet(
+                memory_id="invalid-replacement",
+                content="A replacement cannot already be superseded",
+                status="superseded",
+                links=(
+                    MemoryLink(
+                        target_memory_id="original",
+                        relation="supersedes",
+                    ),
+                ),
+            ),
+        ))
+
+    original = run(store.get_memory(principal_id="owner", memory_id="original"))
+    replacement = run(store.get_memory(principal_id="owner", memory_id="invalid-replacement"))
+    assert original is not None
+    assert original.memory.status == "confirmed"
+    assert replacement is None
+
+
+def test_concurrent_memory_corrections_allow_only_one_supersession(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="original",
+            content="Original preference before correction",
+            status="confirmed",
+        ),
+    ))
+
+    async def race_corrections():
+        return await asyncio.gather(
+            *(
+                store.correct_memory(
+                    principal_id="owner",
+                    previous_memory_id="original",
+                    replacement=MemorySnippet(
+                        memory_id=f"replacement-{index}",
+                        content=f"Corrected preference variant {index}",
+                        status="confirmed",
+                        links=(
+                            MemoryLink(
+                                target_memory_id="original",
+                                relation="supersedes",
+                            ),
+                        ),
+                    ),
+                )
+                for index in range(2)
+            ),
+            return_exceptions=True,
+        )
+
+    results = run(race_corrections())
+    assert sum(result is True for result in results) == 1
+    conflicts = [result for result in results if isinstance(result, MemoryCorrectionConflict)]
+    assert len(conflicts) == 1
+
+    original = run(store.get_memory(principal_id="owner", memory_id="original"))
+    replacements = [
+        run(store.get_memory(principal_id="owner", memory_id=f"replacement-{index}"))
+        for index in range(2)
+    ]
+    assert original is not None
+    assert original.memory.status == "superseded"
+    assert sum(record is not None for record in replacements) == 1
+    winner = next(record for record in replacements if record is not None)
+    assert winner.memory.links == (
+        MemoryLink(target_memory_id="original", relation="supersedes"),
+    )
+
+
+def test_backup_rejects_tampered_memory_retrieval_term_index(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.save_memory(
+        principal_id="owner",
+        memory=MemorySnippet(
+            memory_id="indexed-memory",
+            content="private nebula telescope preference",
+            status="confirmed",
+        ),
+    ))
+
+    owner_key = store._owner_key("owner")
+    memory_key = store._resource_key("memory", "indexed-memory", 128)
+    database = sqlite3.connect(path)
+    try:
+        row = database.execute(
+            "SELECT term_key FROM lila_memory_terms "
+            "WHERE owner_key=? AND memory_key=? LIMIT 1",
+            (owner_key, memory_key),
+        ).fetchone()
+        assert row is not None
+        replacement_term = "f" * 64
+        if row[0] == replacement_term:
+            replacement_term = "e" * 64
+        database.execute(
+            "UPDATE lila_memory_terms SET term_key=? "
+            "WHERE owner_key=? AND memory_key=? AND term_key=?",
+            (replacement_term, owner_key, memory_key, row[0]),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    with pytest.raises(LilaStoreIntegrityError, match="memory term index"):
+        run(store.create_backup(tmp_path / "tampered-backup.sqlite3"))
