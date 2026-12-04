@@ -1,0 +1,124 @@
+"""Service-level E2E for the authenticated Core composition and a real local HTTP provider."""
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from galaxy_backend.config import Settings
+from galaxy_backend.main import create_app
+
+
+STORE_KEY = bytes.fromhex("3031323334353637383961626364656630313233343536373839616263646566")
+
+
+class LocalOpenAICompatibleProvider(BaseHTTPRequestHandler):
+    requests = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.__class__.requests.append({
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+            "payload": json.loads(body),
+        })
+        chunks = (
+            b'data: {"choices":[{"delta":{"content":"Local "}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"Lila reply"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(chunks)))
+        self.end_headers()
+        self.wfile.write(chunks)
+
+    def log_message(self, format, *args):
+        return
+
+
+class E2EAuthenticator:
+    def authenticate(self, token):
+        if token != "e2e-owner-token":
+            raise HTTPException(status_code=401, detail="Invalid or expired access token")
+        return "e2e-owner"
+
+
+def test_authenticated_production_composition_uses_real_local_provider_and_durable_store(tmp_path):
+    LocalOpenAICompatibleProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        settings = Settings(
+            openai_api_key=None,
+            auth_jwks_url="https://issuer.example/.well-known/jwks.json",
+            auth_issuer="https://issuer.example/",
+            auth_audience="galaxy-e2e",
+            safety_identifier_hmac_key="test-hmac-secret-long-enough",
+            allowed_voices=frozenset({"alloy"}),
+            allowed_character_ids=frozenset({"galaxy.default"}),
+            environment="test",
+            lila_provider_id="local-e2e",
+            lila_provider_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            lila_provider_model_id="local-fixture-model",
+            lila_provider_api_key="provider-e2e-secret",
+            lila_database_path=str(tmp_path / "lila.sqlite3"),
+            lila_storage_encryption_key=STORE_KEY,
+            lila_provider_timeout_seconds=5,
+        )
+        app = create_app(settings=settings, authenticator=E2EAuthenticator())
+        payload = {"conversation_id": "e2e-conversation", "message": "Привет, локальная Лила"}
+        headers = {
+            "Authorization": "Bearer e2e-owner-token",
+            "Idempotency-Key": str(uuid4()),
+        }
+
+        with TestClient(app) as client:
+            response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+            assert response.status_code == 200
+            assert "text/event-stream" in response.headers["content-type"]
+            events = [
+                (frame.splitlines()[0][7:], json.loads(next(
+                    line[6:] for line in frame.splitlines() if line.startswith("data: ")
+                )))
+                for frame in response.text.strip().split("\n\n")
+            ]
+            assert [data["text"] for event, data in events if event == "delta"] == [
+                "Local ", "Lila reply"
+            ]
+            completed = next(data["response"] for event, data in events if event == "completed")
+            assert completed["text"] == "Local Lila reply"
+            assert completed["provider_id"] == "local-e2e"
+            assert completed["model_id"] == "local-fixture-model"
+            store = app.state.lila_store
+
+        assert len(LocalOpenAICompatibleProvider.requests) == 1
+        upstream = LocalOpenAICompatibleProvider.requests[0]
+        assert upstream["path"] == "/v1/chat/completions"
+        assert upstream["authorization"] == "Bearer provider-e2e-secret"
+        assert upstream["payload"]["model"] == "local-fixture-model"
+        assert upstream["payload"]["stream"] is True
+        assert upstream["payload"]["messages"][-1] == {
+            "role": "user", "content": "Привет, локальная Лила"
+        }
+        assert "provider-e2e-secret" not in response.text
+
+        messages = asyncio.run(store.load_recent_messages(
+            principal_id="e2e-owner", conversation_id="e2e-conversation", limit=10
+        ))
+        assert [item.content for item in messages] == [
+            "Привет, локальная Лила", "Local Lila reply"
+        ]
+        assert asyncio.run(store.load_recent_messages(
+            principal_id="another-owner", conversation_id="e2e-conversation", limit=10
+        )) == ()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
