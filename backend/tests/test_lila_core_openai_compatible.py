@@ -132,6 +132,42 @@ def test_adapter_rejects_malformed_sse_event_without_exposing_provider_body():
     assert captured["body"]["stream"] is True
 
 
+def test_adapter_cancellation_closes_the_open_provider_stream():
+    class BlockingStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.closed = False
+
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            self.started.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = BlockingStream()
+
+    async def handler(request):
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            task = asyncio.create_task(adapter.generate(make_context()))
+            await asyncio.wait_for(stream.started.wait(), timeout=1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+    assert stream.closed is True
+
+
 def test_adapter_does_not_send_authorization_when_endpoint_has_no_api_key():
     captured = {}
 
