@@ -143,6 +143,81 @@ class OpenAICompatibleModelAdapter:
         self._config = config
         self._endpoint = config.base_url.rstrip("/") + "/chat/completions"
 
+    async def list_models(self) -> list[str]:
+        """Discover model IDs from the configured OpenAI-compatible endpoint.
+
+        The response is bounded and reduced to IDs only: provider metadata,
+        credentials, and raw upstream errors never leave this adapter.
+        """
+        headers = {"Accept": "application/json"}
+        if self._config.api_key:
+            headers["Authorization"] = f"Bearer {self._config.api_key}"
+        endpoint = self._config.base_url.rstrip("/") + "/models"
+        try:
+            async with self._http_client.stream(
+                "GET",
+                endpoint,
+                headers=headers,
+                timeout=httpx.Timeout(float(self._config.timeout_seconds)),
+            ) as response:
+                response.raise_for_status()
+                body = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
+                    if len(body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
+                        raise ModelAdapterContractError(
+                            "The configured Lila model catalog exceeds the supported size"
+                        )
+                    body.extend(chunk)
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if status_code in {408, 425, 429} or 500 <= status_code <= 599:
+                raise ModelProviderUnavailable(
+                    "The configured Lila model provider is temporarily unavailable"
+                ) from None
+            if status_code in {401, 403}:
+                raise ModelProviderConfigurationError("authentication_rejected") from None
+            if status_code == 404:
+                raise ModelProviderConfigurationError("endpoint_or_model_not_found") from None
+            if 300 <= status_code <= 399:
+                raise ModelProviderConfigurationError("redirect_refused") from None
+            if 400 <= status_code <= 499:
+                raise ModelProviderConfigurationError("request_rejected") from None
+            raise ModelProviderUnavailable(
+                "The configured Lila model provider is temporarily unavailable"
+            ) from None
+        except httpx.HTTPError:
+            raise ModelProviderUnavailable(
+                "The configured Lila model provider is temporarily unavailable"
+            ) from None
+
+        try:
+            payload = json.loads(body)
+            entries = payload["data"]
+        except (KeyError, TypeError, ValueError):
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned an unsupported catalog"
+            ) from None
+        if not isinstance(entries, list) or len(entries) > 100:
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned an unsupported catalog"
+            )
+        model_ids = []
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider returned an unsupported catalog"
+                )
+            model_id = entry.get("id")
+            if not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 256:
+                raise ModelAdapterContractError(
+                    "The configured Lila model provider returned an unsupported catalog"
+                )
+            if model_id not in seen:
+                seen.add(model_id)
+                model_ids.append(model_id)
+        return model_ids
+
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}(provider_id={self._config.provider_id!r}, "
