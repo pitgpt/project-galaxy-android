@@ -140,6 +140,7 @@ def create_app(
             )
 
         app.state.lila_store = None
+        app.state.lila_provider_config = None
         app.state.lila_history_reader = lila_history_reader
         if (
             lila_core_service is None
@@ -168,6 +169,7 @@ def create_app(
                 provider_config,
             )
             assembler = ContextAssembler(store, store)
+            app.state.lila_provider_config = provider_config
             app.state.lila_core_service = CoreTurnService(
                 assembler,
                 adapter,
@@ -279,6 +281,52 @@ def create_app(
             messages=[message.model_dump() for message in messages],
             next_before_sequence=next_cursor,
         )
+
+    @app.get("/v1/lila/models")
+    async def list_lila_models(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        # Discovery is read-only and uses only the operator-configured provider.
+        # It never accepts a caller-supplied endpoint or forwards secrets.
+        provider_config = request.app.state.lila_provider_config
+        if provider_config is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila model provider is not configured",
+            )
+        adapter = OpenAICompatibleModelAdapter(
+            request.app.state.http_client,
+            provider_config,
+        )
+        try:
+            model_ids = await adapter.list_models()
+        except ModelProviderConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=exc.public_detail,
+            ) from None
+        except ModelProviderUnavailable:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila model provider is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        except ModelAdapterContractError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Lila model provider returned an invalid catalog",
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila model catalog is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        return {
+            "provider_id": provider_config.provider_id,
+            "models": [{"id": model_id} for model_id in model_ids],
+        }
 
     @app.post("/v1/lila/turns", response_model=CoreTurnResponse)
     async def create_lila_turn(
