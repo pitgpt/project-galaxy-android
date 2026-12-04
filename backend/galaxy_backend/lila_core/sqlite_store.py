@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 import time
 from pathlib import Path
 from threading import Lock
@@ -209,6 +210,16 @@ class SqliteLilaStore:
     async def initialize(self) -> None:
         await asyncio.to_thread(self._ensure_initialized_sync)
 
+    async def backup_to(self, backup_path: str | Path) -> None:
+        """Create a private, standalone SQLite snapshot without replacing files."""
+        destination = Path(backup_path)
+        if not destination.is_absolute() or destination == self._path:
+            raise ValueError("Lila backup path must be absolute and distinct from the database")
+        if destination.name in {"", ".", ".."}:
+            raise ValueError("Lila backup path must identify a file")
+        await self.initialize()
+        await asyncio.to_thread(self._backup_sync, destination)
+
     def _ensure_initialized_sync(self) -> None:
         with self._init_lock:
             if self._initialized:
@@ -225,6 +236,44 @@ class SqliteLilaStore:
         connection.execute("PRAGMA secure_delete=ON")
         connection.execute("PRAGMA temp_store=MEMORY")
         return connection
+
+    def _backup_sync(self, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _check_private_directory(destination.parent)
+        if destination.exists():
+            raise FileExistsError("Lila backup destination already exists")
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".backup.tmp", dir=destination.parent
+        )
+        temporary = Path(temporary_name)
+        os.close(descriptor)
+        if not _is_windows_platform():
+            os.chmod(temporary, 0o600)
+
+        source = None
+        snapshot = None
+        try:
+            if _is_windows_platform():
+                _check_private_directory(temporary)
+            source = self._connect()
+            snapshot = sqlite3.connect(str(temporary), timeout=5.0, isolation_level=None)
+            source.backup(snapshot)
+            result = snapshot.execute("PRAGMA integrity_check").fetchall()
+            if result != [("ok",)]:
+                raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation")
+            snapshot.close()
+            snapshot = None
+            source.close()
+            source = None
+            os.link(temporary, destination)
+        finally:
+            if snapshot is not None:
+                snapshot.close()
+            if source is not None:
+                source.close()
+            temporary.unlink(missing_ok=True)
+            temporary.with_name(temporary.name + "-journal").unlink(missing_ok=True)
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
