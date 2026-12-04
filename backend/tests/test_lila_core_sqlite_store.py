@@ -2,6 +2,7 @@ import asyncio
 import os
 import sqlite3
 import stat
+import subprocess
 
 import pytest
 
@@ -288,6 +289,103 @@ def test_windows_acl_accepts_only_owner_and_trusted_os_principals():
     assert sqlite_store_module._sid_is_private("S-1-15-2-123-456", owner_sid)
     assert not sqlite_store_module._sid_is_private("S-1-5-11", owner_sid)
     assert not sqlite_store_module._sid_is_private("S-1-5-21-100-200-300-513", owner_sid)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows ACL API")
+def test_windows_live_acl_backup_restore(tmp_path):
+    private_path = tmp_path / "private-lila"
+    private_path.mkdir()
+    acl_script = r"""
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:LILA_ACL_TEST_PATH
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }
+$inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$trusted = @($owner, [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+if ($env:LILA_ACL_TEST_BROAD -eq '1') { $trusted += [System.Security.Principal.SecurityIdentifier]::new('S-1-5-11') }
+foreach ($sid in $trusted) {
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritance, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)
+    [void]$acl.AddAccessRule($rule)
+}
+Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
+"""
+
+    def set_acl(path, *, broad=False):
+        environment = os.environ.copy()
+        environment["LILA_ACL_TEST_PATH"] = str(path)
+        environment["LILA_ACL_TEST_BROAD"] = "1" if broad else "0"
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", acl_script],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+
+    set_acl(private_path)
+    assert sqlite_store_module._windows_acl_is_private(private_path)
+
+    store = SqliteLilaStore(private_path / "lila.sqlite3", KEY)
+    run(store.append_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-backup-chat",
+        user_message="history survives a Windows backup",
+        assistant_message="restored from the protected snapshot",
+    ))
+    run(store.save_memory(
+        principal_id="windows-backup-owner",
+        memory=MemorySnippet(memory_id="windows-backup-memory", content="memory survives restore"),
+    ))
+    idempotency_key = "00000000-0000-4000-8000-000000000151"
+    assert run(store.reserve_idempotent_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-replay-chat",
+        idempotency_key=idempotency_key,
+        user_message="replay survives restore",
+    )) is None
+    replay_response = CoreTurnResponse(
+        conversation_id="windows-replay-chat",
+        text="same durable response after restore",
+        provider_id="local-ollama",
+        model_id="qwen-local",
+    )
+    run(store.complete_idempotent_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-replay-chat",
+        idempotency_key=idempotency_key,
+        user_message="replay survives restore",
+        assistant_message=replay_response.text,
+        response=replay_response,
+    ))
+    backup_path = private_path / "backups" / "lila.sqlite3"
+    run(store.backup_to(backup_path))
+    assert sqlite_store_module._windows_acl_is_private(private_path / "lila.sqlite3")
+    assert sqlite_store_module._windows_acl_is_private(backup_path.parent)
+    assert sqlite_store_module._windows_acl_is_private(backup_path)
+    with sqlite3.connect(backup_path) as backup:
+        assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    restored = SqliteLilaStore(backup_path, KEY)
+    assert [item.content for item in run(restored.load_recent_messages(
+        principal_id="windows-backup-owner", conversation_id="windows-backup-chat", limit=10
+    ))] == ["history survives a Windows backup", "restored from the protected snapshot"]
+    assert run(restored.search_relevant_memories(
+        principal_id="windows-backup-owner", query="survives restore", limit=5
+    ))[0].content == "memory survives restore"
+    assert run(restored.reserve_idempotent_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-replay-chat",
+        idempotency_key=idempotency_key,
+        user_message="replay survives restore",
+    )) == replay_response
+
+    broad_path = tmp_path / "broad-lila"
+    broad_path.mkdir()
+    set_acl(broad_path, broad=True)
+    assert not sqlite_store_module._windows_acl_is_private(broad_path)
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        sqlite_store_module._check_private_directory(broad_path)
 
 
 def test_rejects_relative_path_and_wrong_key_length(tmp_path):
