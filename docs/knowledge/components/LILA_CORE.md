@@ -793,3 +793,10 @@ Provider create and update request contracts now reject boolean `timeout_seconds
 The encrypted SQLite MemoryWriter enforces the correction state transition independently of the HTTP layer: a replacement record cannot be submitted already marked `superseded`. This prevents direct internal callers from creating a new record that is born terminal while claiming to supersede an earlier record.
 
 Concurrent corrections of the same owner-scoped source record are serialized by the existing `BEGIN IMMEDIATE` transaction. A regression now races two distinct replacements and verifies exactly one commit, one `MemoryCorrectionConflict`, one surviving replacement, and a superseded original. A separate regression verifies that a rejected terminal replacement leaves the original unchanged and stores no replacement. No schema, endpoint, dependency, or authorization boundary changed.
+
+
+## Memory retrieval-index integrity during backup and restore — 2026-12-04
+
+The encrypted-record verification pass now recomputes each memory's owner-bound HMAC term keys from the authenticated decrypted content and compares them with the complete persisted `lila_memory_terms` set. A missing, extra, or altered retrieval term causes backup/restore verification to fail closed. This protects retrieval correctness against silent index corruption; it does not provide whole-store anti-rollback protection or an independent trusted checkpoint.
+
+A regression tampers a stored term key while leaving the encrypted memory intact and verifies that backup creation rejects the database. The check adds no schema, dependency, API, or new trust authority. Its work is bounded by the existing full-memory verification already performed for backups/restores.
