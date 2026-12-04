@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 import time
 import uuid
@@ -7,6 +9,7 @@ from typing import Annotated, Any
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from .lila_core.contracts import ConversationHistoryPage, CoreTurnRequest, CoreTurnResponse
@@ -343,6 +346,101 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Lila Core is temporarily unavailable",
             ) from exc
+
+    @app.post("/v1/lila/turns/stream")
+    async def stream_lila_turn(
+        payload: CoreTurnRequest,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+    ):
+        service: CoreTurnService | None = request.app.state.lila_core_service
+        if service is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila Core is not configured",
+            )
+        try:
+            await request.app.state.lila_turn_rate_limiter.check(user_id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila turn service temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from exc
+
+        events: asyncio.Queue[tuple[str, object]] = asyncio.Queue(maxsize=8)
+
+        def encode_event(event_type: str, payload: object) -> bytes:
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            return f"event: {event_type}\ndata: {data}\n\n".encode("utf-8")
+
+        async def emit_delta(text: str) -> None:
+            await events.put(("delta", {"text": text}))
+
+        async def run_turn() -> None:
+            try:
+                response = await service.handle(
+                    payload,
+                    principal_id=user_id,
+                    idempotency_key=str(idempotency_key),
+                    emit_delta=emit_delta,
+                )
+            except IdempotencyKeyConflict:
+                error = {
+                    "status": status.HTTP_409_CONFLICT,
+                    "detail": "Idempotency-Key was already used for a different request",
+                }
+            except IdempotentTurnInProgress:
+                error = {
+                    "status": status.HTTP_409_CONFLICT,
+                    "detail": "A turn with this Idempotency-Key is still processing; retry the same request.",
+                }
+            except ModelProviderConfigurationError as exc:
+                error = {"status": status.HTTP_502_BAD_GATEWAY, "detail": exc.public_detail}
+            except ModelProviderUnavailable:
+                error = {
+                    "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "detail": "Lila model provider is temporarily unavailable",
+                }
+            except (ModelAdapterContractError, ValidationError):
+                error = {
+                    "status": status.HTTP_502_BAD_GATEWAY,
+                    "detail": "Lila model returned an invalid response",
+                }
+            except Exception:
+                error = {
+                    "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "detail": "Lila Core is temporarily unavailable",
+                }
+            else:
+                await events.put(("completed", {"response": response.model_dump(mode="json")}))
+                return
+            await events.put(("error", error))
+
+        async def event_stream():
+            producer = asyncio.create_task(run_turn())
+            try:
+                while True:
+                    event_type, payload = await events.get()
+                    yield encode_event(event_type, payload)
+                    if event_type in {"completed", "error"}:
+                        break
+            finally:
+                if not producer.done():
+                    producer.cancel()
+                try:
+                    await producer
+                except asyncio.CancelledError:
+                    pass
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/realtime/sessions", response_model=CreateSessionResponse)
     async def create_realtime_session(

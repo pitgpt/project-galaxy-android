@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 from .adapters import ModelAdapter, ModelAdapterContractError, ModelProviderRejected
 from .context import ContextAssembler
 from .contracts import CoreTurnRequest, CoreTurnResponse
@@ -11,8 +13,9 @@ from .memory import ConversationHistoryWriter
 class CoreTurnService:
     """Assemble context, generate a response, then durably commit the complete turn.
 
-    A response is not returned to the client until both the user message and the
-    assistant response have been committed by the owner-scoped history writer.
+    Without an emit_delta callback, callers receive a response only after both
+    messages are durably committed. Streaming callers receive provisional text
+    as generated, followed by a response only after the owner-scoped commit.
     Authentication and provider execution remain outside the persistence adapter.
     """
 
@@ -32,13 +35,14 @@ class CoreTurnService:
         *,
         principal_id: str,
         idempotency_key: str | None = None,
+        emit_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> CoreTurnResponse:
         if idempotency_key is None:
             context = await self._context_assembler.assemble(
                 request,
                 principal_id=principal_id,
             )
-            response = await self._generate_response(context)
+            response = await self._generate_response(context, emit_delta=emit_delta)
             await self._history_writer.append_turn(
                 principal_id=principal_id,
                 conversation_id=request.conversation_id,
@@ -56,6 +60,8 @@ class CoreTurnService:
             user_message=request.message,
         )
         if cached_response is not None:
+            if emit_delta is not None:
+                await emit_delta(cached_response.text)
             return cached_response
 
         try:
@@ -79,7 +85,7 @@ class CoreTurnService:
         # Once provider execution starts, keep the reservation on any ambiguous
         # failure. A retry must not trigger a second potentially billable call.
         try:
-            response = await self._generate_response(context)
+            response = await self._generate_response(context, emit_delta=emit_delta)
         except ModelProviderRejected:
             # Authentication/model/endpoint rejection is definitive; after the
             # operator fixes configuration, the same key can safely be retried.
@@ -103,11 +109,22 @@ class CoreTurnService:
         )
         return response
 
-    async def _generate_response(self, context) -> CoreTurnResponse:
-        raw_response = await self._model_adapter.generate(context)
+    async def _generate_response(
+        self,
+        context,
+        *,
+        emit_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> CoreTurnResponse:
+        stream = getattr(self._model_adapter, "generate_stream", None)
+        if emit_delta is not None and callable(stream):
+            raw_response = await stream(context, emit_delta=emit_delta)
+        else:
+            raw_response = await self._model_adapter.generate(context)
         response = CoreTurnResponse.model_validate(raw_response)
         if response.conversation_id != context.conversation_id:
             raise ModelAdapterContractError(
                 "The model adapter returned a response for a different conversation."
             )
+        if emit_delta is not None and not callable(stream):
+            await emit_delta(response.text)
         return response

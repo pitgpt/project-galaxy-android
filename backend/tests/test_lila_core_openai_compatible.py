@@ -109,6 +109,35 @@ def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():
     assert response.model_id == "qwen-local"
 
 
+def test_adapter_emits_each_provider_delta_before_returning_the_complete_response():
+    body = b"".join(
+        [
+            b'data: {"choices":[{"delta":{"content":"first "}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"second"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    async def handler(request):
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/event-stream"})
+
+    async def scenario():
+        emitted = []
+
+        async def emit_delta(text):
+            emitted.append(text)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            response = await adapter.generate_stream(make_context(), emit_delta=emit_delta)
+        return response, emitted
+
+    response, emitted = asyncio.run(scenario())
+
+    assert emitted == ["first ", "second"]
+    assert response.text == "first second"
+
+
 def test_adapter_rejects_malformed_sse_event_without_exposing_provider_body():
     captured = {}
 
@@ -156,13 +185,21 @@ def test_adapter_cancellation_closes_the_open_provider_stream():
         )
 
     async def scenario():
+        emitted = []
+
+        async def emit_delta(text):
+            emitted.append(text)
+
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             adapter = OpenAICompatibleModelAdapter(client, make_config())
-            task = asyncio.create_task(adapter.generate(make_context()))
+            task = asyncio.create_task(
+                adapter.generate_stream(make_context(), emit_delta=emit_delta)
+            )
             await asyncio.wait_for(stream.started.wait(), timeout=1)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            assert emitted == ["partial"]
 
     asyncio.run(scenario())
     assert stream.closed is True

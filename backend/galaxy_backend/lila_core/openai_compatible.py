@@ -11,6 +11,7 @@ import codecs
 import ipaddress
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -178,6 +179,14 @@ class OpenAICompatibleModelAdapter:
         return messages
 
     async def generate(self, context: AssembledContext) -> CoreTurnResponse:
+        return await self.generate_stream(context)
+
+    async def generate_stream(
+        self,
+        context: AssembledContext,
+        *,
+        emit_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> CoreTurnResponse:
         headers = {"Accept": "application/json"}
         if self._config.api_key:
             headers["Authorization"] = f"Bearer {self._config.api_key}"
@@ -197,8 +206,9 @@ class OpenAICompatibleModelAdapter:
             ) as response:
                 response.raise_for_status()
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type == "text/event-stream":
-                    content = await self._read_streaming_content(response)
+                is_event_stream = content_type == "text/event-stream"
+                if is_event_stream:
+                    content = await self._read_streaming_content(response, emit_delta=emit_delta)
                 else:
                     response_body = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
@@ -248,6 +258,8 @@ class OpenAICompatibleModelAdapter:
             raise ModelAdapterContractError(
                 "The configured Lila model provider response exceeds the supported text length"
             )
+        if emit_delta is not None and not is_event_stream:
+            await emit_delta(content)
 
         return CoreTurnResponse(
             conversation_id=context.conversation_id,
@@ -274,7 +286,11 @@ class OpenAICompatibleModelAdapter:
         return content
 
     @staticmethod
-    async def _read_streaming_content(response: httpx.Response) -> str:
+    async def _read_streaming_content(
+        response: httpx.Response,
+        *,
+        emit_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> str:
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
         pending = ""
         event_data: list[str] = []
@@ -283,7 +299,7 @@ class OpenAICompatibleModelAdapter:
         received_chars = 0
         completed = False
 
-        def accept_event() -> None:
+        async def accept_event() -> None:
             nonlocal completed, received_chars
             if not event_data or completed:
                 event_data.clear()
@@ -325,10 +341,12 @@ class OpenAICompatibleModelAdapter:
                     "The configured Lila model provider response exceeds the supported text length"
                 )
             output.append(fragment)
+            if emit_delta is not None:
+                await emit_delta(fragment)
 
-        def consume_line(line: str) -> None:
+        async def consume_line(line: str) -> None:
             if line == "":
-                accept_event()
+                await accept_event()
             elif line.startswith(":"):
                 return
             elif line.startswith("data:"):
@@ -349,7 +367,7 @@ class OpenAICompatibleModelAdapter:
                     )
                 while "\n" in pending:
                     line, pending = pending.split("\n", 1)
-                    consume_line(line.removesuffix("\r"))
+                    await consume_line(line.removesuffix("\r"))
             pending += decoder.decode(b"", final=True)
         except UnicodeDecodeError:
             raise ModelAdapterContractError(
@@ -357,8 +375,8 @@ class OpenAICompatibleModelAdapter:
             ) from None
 
         if pending:
-            consume_line(pending.removesuffix("\r"))
-        accept_event()
+            await consume_line(pending.removesuffix("\r"))
+        await accept_event()
         if not completed:
             raise ModelProviderUnavailable(
                 "The configured Lila model provider stream ended before completion"
