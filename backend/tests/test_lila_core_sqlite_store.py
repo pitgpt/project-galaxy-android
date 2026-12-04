@@ -767,3 +767,23 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
     database = sqlite3.connect(path)
     assert database.execute("PRAGMA user_version").fetchone()[0] == 4
     database.close()
+
+
+def test_online_backup_refuses_a_dangling_symlink_destination(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX dangling-symlink semantics are platform-specific")
+
+    store = SqliteLilaStore(tmp_path / "source.sqlite3", KEY)
+    run(store.initialize())
+
+    backup_path = tmp_path / "backup.sqlite3"
+    missing_target = tmp_path / "not-created.sqlite3"
+    backup_path.symlink_to(missing_target)
+
+    with pytest.raises(FileExistsError):
+        run(store.backup_to(backup_path))
+
+    assert backup_path.is_symlink()
+    assert os.readlink(backup_path) == str(missing_target)
+    assert not missing_target.exists()
+    assert not list(tmp_path.glob(".backup.sqlite3.*.backup.tmp"))
