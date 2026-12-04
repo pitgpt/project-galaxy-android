@@ -169,7 +169,6 @@ def test_adapter_cancellation_closes_the_open_provider_stream():
 
         async def __aiter__(self):
             yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
-            self.started.set()
             await asyncio.Event().wait()
 
         async def aclose(self):
@@ -189,6 +188,7 @@ def test_adapter_cancellation_closes_the_open_provider_stream():
 
         async def emit_delta(text):
             emitted.append(text)
+            stream.started.set()
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             adapter = OpenAICompatibleModelAdapter(client, make_config())
