@@ -65,8 +65,6 @@ def _sid_is_private(sid: str, owner_sid: str) -> bool:
         sid == owner_sid.upper()
         or sid in _WINDOWS_ADMINISTRATIVE_SIDS
         or sid in _WINDOWS_OWNER_SIDS
-        or sid.startswith("S-1-15-2-")
-        or sid.startswith("S-1-15-3-")
     )
 
 
