@@ -309,6 +309,7 @@ foreach ($sid in $trusted) {
     [void]$acl.AddAccessRule($rule)
 }
 Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
+(Get-Acl -LiteralPath $env:LILA_ACL_TEST_PATH | Select-Object Owner, Sddl | ConvertTo-Json -Compress)
 """
 
     def set_acl(path, *, broad=False):
@@ -323,9 +324,10 @@ Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
         )
         if result.returncode:
             pytest.fail(f"PowerShell ACL setup failed: {result.stderr.strip()}")
+        return result.stdout.strip()
 
-    set_acl(private_path)
-    assert sqlite_store_module._windows_acl_is_private(private_path)
+    private_acl = set_acl(private_path)
+    assert sqlite_store_module._windows_acl_is_private(private_path), private_acl
 
     store = SqliteLilaStore(private_path / "lila.sqlite3", KEY)
     run(store.append_turn(
