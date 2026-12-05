@@ -78,7 +78,131 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
         {"role": "user", "content": "Продолжим?"},
     ]
     assert captured["body"]["model"] == "qwen-local"
-    assert captured["body"]["stream"] is False
+    assert captured["body"]["stream"] is True
+
+
+def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():
+    captured = {}
+    body = b"".join(
+        [
+            b'data: {"choices":[{"delta":{"content":"\xd0\x9f\xd1\x80"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82"}}]}\n\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    async def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/event-stream"})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            return await adapter.generate(make_context())
+
+    response = asyncio.run(scenario())
+
+    assert captured["body"]["stream"] is True
+    assert response.text == "Привет"
+    assert response.provider_id == "local-dev"
+    assert response.model_id == "qwen-local"
+
+
+def test_adapter_emits_each_provider_delta_before_returning_the_complete_response():
+    body = b"".join(
+        [
+            b'data: {"choices":[{"delta":{"content":"first "}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"second"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    async def handler(request):
+        return httpx.Response(200, content=body, headers={"Content-Type": "text/event-stream"})
+
+    async def scenario():
+        emitted = []
+
+        async def emit_delta(text):
+            emitted.append(text)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            response = await adapter.generate_stream(make_context(), emit_delta=emit_delta)
+        return response, emitted
+
+    response, emitted = asyncio.run(scenario())
+
+    assert emitted == ["first ", "second"]
+    assert response.text == "first second"
+
+
+def test_adapter_rejects_malformed_sse_event_without_exposing_provider_body():
+    captured = {}
+
+    async def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"secret"}}]}\n\n'
+                    b'data: {"private-provider-detail":true}\n\n',
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            with pytest.raises(ModelAdapterContractError) as captured:
+                await adapter.generate(make_context())
+            assert "private-provider-detail" not in str(captured.value)
+
+    asyncio.run(scenario())
+    assert captured["body"]["stream"] is True
+
+
+def test_adapter_cancellation_closes_the_open_provider_stream():
+    class BlockingStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.closed = False
+
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = BlockingStream()
+
+    async def handler(request):
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def scenario():
+        emitted = []
+
+        async def emit_delta(text):
+            emitted.append(text)
+            stream.started.set()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            task = asyncio.create_task(
+                adapter.generate_stream(make_context(), emit_delta=emit_delta)
+            )
+            await asyncio.wait_for(stream.started.wait(), timeout=1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert emitted == ["partial"]
+
+    asyncio.run(scenario())
+    assert stream.closed is True
 
 
 def test_adapter_does_not_send_authorization_when_endpoint_has_no_api_key():
@@ -256,4 +380,35 @@ def test_chunked_provider_response_is_decoded_across_chunk_boundaries():
 
     response = asyncio.run(scenario())
     assert response.text == "Ответ из нескольких частей"
+    assert stream.closed is True
+
+
+def test_incomplete_sse_stream_after_partial_text_is_unavailable_not_success():
+    stream = TrackedChunkStream(
+        [
+            b'data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        ]
+    )
+
+    async def handler(request):
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def scenario():
+        emitted = []
+
+        async def emit_delta(text):
+            emitted.append(text)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            with pytest.raises(ModelProviderUnavailable, match="ended before completion"):
+                await adapter.generate_stream(make_context(), emit_delta=emit_delta)
+        assert emitted == ["partial answer"]
+
+    asyncio.run(scenario())
     assert stream.closed is True
