@@ -225,3 +225,27 @@ def test_authenticated_catalog_sanitizes_provider_error_and_never_returns_creden
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+
+def test_json_turn_rejects_unavailable_model_before_inference(tmp_path):
+    LocalOpenAICompatibleProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/lila/turns",
+                headers={"Authorization": "Bearer e2e-owner-token"},
+                json={"conversation_id": "invalid-json-model", "message": "hello", "model_id": "not-in-catalog"},
+            )
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Selected Lila model is not available in the configured provider catalog"
+        assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == ["GET"]
+        assert LocalOpenAICompatibleProvider.requests[0]["path"] == "/v1/models"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
