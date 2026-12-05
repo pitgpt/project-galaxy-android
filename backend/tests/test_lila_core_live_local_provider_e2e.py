@@ -368,7 +368,7 @@ def test_configured_local_provider_failure_is_sanitized_without_fallback(tmp_pat
 
 
 
-def test_streaming_selected_model_idempotency_replay_skips_provider_calls(tmp_path):
+def test_streaming_selected_model_idempotency_replay_does_not_repeat_inference(tmp_path):
     LocalOpenAICompatibleProvider.requests.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -399,12 +399,17 @@ def test_streaming_selected_model_idempotency_replay_skips_provider_calls(tmp_pa
         completed = next(data["response"] for event, data in replay_events if event == "completed")
         assert completed["text"] == "Local Lila reply"
         assert completed["model_id"] == "secondary-local-model"
-        # Discovery + per-turn catalog validation + one inference for the first
-        # request only. An idempotent replay must not contact the provider again.
+        # Each request validates the selected model against the configured catalog.
+        # Replay may refresh that catalog, but must never trigger a second inference.
         assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
-            "GET", "GET", "POST"
+            "GET", "POST", "GET"
         ]
-        assert LocalOpenAICompatibleProvider.requests[-1]["payload"]["model"] == "secondary-local-model"
+        assert sum(item["method"] == "POST" for item in LocalOpenAICompatibleProvider.requests) == 1
+        assert LocalOpenAICompatibleProvider.requests[1]["payload"]["model"] == "secondary-local-model"
+        assert all(item["path"] == "/v1/models" for item in (
+            LocalOpenAICompatibleProvider.requests[0],
+            LocalOpenAICompatibleProvider.requests[2],
+        ))
     finally:
         server.shutdown()
         server.server_close()
