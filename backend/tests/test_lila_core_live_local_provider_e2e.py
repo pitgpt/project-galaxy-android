@@ -61,11 +61,46 @@ class LocalOpenAICompatibleProvider(BaseHTTPRequestHandler):
         return
 
 
+class ProviderWithPrivateError(LocalOpenAICompatibleProvider):
+    def do_GET(self):
+        self.__class__.requests.append({
+            "method": "GET",
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+        })
+        payload = b'{"error":"credential provider-e2e-secret; private upstream diagnostic"}'
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
 class E2EAuthenticator:
     def authenticate(self, token):
         if token != "e2e-owner-token":
             raise HTTPException(status_code=401, detail="Invalid or expired access token")
         return "e2e-owner"
+
+
+def _settings(tmp_path, server):
+    return Settings(
+        openai_api_key=None,
+        auth_jwks_url="https://issuer.example/.well-known/jwks.json",
+        auth_issuer="https://issuer.example/",
+        auth_audience="galaxy-e2e",
+        safety_identifier_hmac_key="test-hmac-secret-long-enough",
+        allowed_voices=frozenset({"alloy"}),
+        allowed_character_ids=frozenset({"galaxy.default"}),
+        environment="test",
+        lila_provider_id="local-e2e",
+        lila_provider_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        lila_provider_model_id="local-fixture-model",
+        lila_provider_api_key="provider-e2e-secret",
+        lila_database_path=str(tmp_path / "lila.sqlite3"),
+        lila_storage_encryption_key=STORE_KEY,
+        lila_provider_timeout_seconds=5,
+    )
 
 
 def test_authenticated_production_composition_uses_real_local_provider_and_durable_store(tmp_path):
@@ -74,24 +109,7 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     try:
-        settings = Settings(
-            openai_api_key=None,
-            auth_jwks_url="https://issuer.example/.well-known/jwks.json",
-            auth_issuer="https://issuer.example/",
-            auth_audience="galaxy-e2e",
-            safety_identifier_hmac_key="test-hmac-secret-long-enough",
-            allowed_voices=frozenset({"alloy"}),
-            allowed_character_ids=frozenset({"galaxy.default"}),
-            environment="test",
-            lila_provider_id="local-e2e",
-            lila_provider_base_url=f"http://127.0.0.1:{server.server_port}/v1",
-            lila_provider_model_id="local-fixture-model",
-            lila_provider_api_key="provider-e2e-secret",
-            lila_database_path=str(tmp_path / "lila.sqlite3"),
-            lila_storage_encryption_key=STORE_KEY,
-            lila_provider_timeout_seconds=5,
-        )
-        app = create_app(settings=settings, authenticator=E2EAuthenticator())
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
         payload = {"conversation_id": "e2e-conversation", "message": "Привет, локальная Лила"}
         headers = {
             "Authorization": "Bearer e2e-owner-token",
@@ -153,6 +171,34 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
         assert asyncio.run(store.load_recent_messages(
             principal_id="another-owner", conversation_id="e2e-conversation", limit=10
         )) == ()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+def test_authenticated_catalog_sanitizes_provider_error_and_never_returns_credential(tmp_path):
+    ProviderWithPrivateError.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ProviderWithPrivateError)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        with TestClient(app) as client:
+            response = client.get(
+                "/v1/lila/models",
+                headers={"Authorization": "Bearer e2e-owner-token"},
+            )
+        assert response.status_code == 502
+        assert response.json() == {
+            "detail": "Lila model provider rejected the request; verify API compatibility and model configuration."
+        }
+        assert "provider-e2e-secret" not in response.text
+        assert "private upstream diagnostic" not in response.text
+        assert len(ProviderWithPrivateError.requests) == 1
+        upstream = ProviderWithPrivateError.requests[0]
+        assert upstream["path"] == "/v1/models"
+        assert upstream["authorization"] == "Bearer provider-e2e-secret"
     finally:
         server.shutdown()
         server.server_close()
