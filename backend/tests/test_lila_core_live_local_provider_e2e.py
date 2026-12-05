@@ -394,7 +394,7 @@ def test_streaming_selected_model_idempotency_replay_skips_provider_calls(tmp_pa
             (frame.splitlines()[0][7:], json.loads(next(
                 line[6:] for line in frame.splitlines() if line.startswith("data: ")
             )))
-            for frame in replay.text.strip().split("\\n\\n")
+            for frame in replay.text.strip().split("\n\n")
         ]
         completed = next(data["response"] for event, data in replay_events if event == "completed")
         assert completed["text"] == "Local Lila reply"
