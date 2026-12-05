@@ -2,6 +2,7 @@
 
 Set LILA_LIVE_LOCAL_BASE_URL and LILA_LIVE_LOCAL_MODEL_ID to run this test
 against an already-started local Ollama, LM Studio, or llama.cpp server.
+Set LILA_LIVE_LOCAL_SECOND_MODEL_ID to additionally test switching models.
 No provider is launched, downloaded, or silently substituted by this test.
 """
 
@@ -25,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
+from galaxy_backend.lila_core.memory import MemorySnippet
 from galaxy_backend.main import create_app
 
 
@@ -159,6 +161,15 @@ def stalled_provider(tmp_path):
             worker.join(timeout=2)
 
 
+def _completed_stream(response):
+    assert response.status_code == 200
+    assert "event: error" not in response.text
+    frames = response.text.strip().split("\n\n")
+    assert any(frame.startswith("event: delta\n") for frame in frames)
+    assert frames[-1].startswith("event: completed\n")
+    return json.loads(frames[-1].split("\ndata: ", 1)[1])["response"]
+
+
 def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
     live_settings, signed_auth,
 ):
@@ -182,14 +193,7 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
         assert model_id in {entry["id"] for entry in catalog.json()["models"]}
 
         response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
-        assert response.status_code == 200
-        assert "event: error" not in response.text
-        frames = response.text.strip().split("\n\n")
-        deltas = [json.loads(frame.split("\ndata: ", 1)[1])["text"]
-                  for frame in frames if frame.startswith("event: delta\n")]
-        assert deltas
-        assert frames[-1].startswith("event: completed\n")
-        completed = json.loads(frames[-1].split("\ndata: ", 1)[1])["response"]
+        completed = _completed_stream(response)
         assert completed["provider_id"] == "live-local"
         assert completed["model_id"] == model_id
         provider_key = os.getenv("LILA_LIVE_LOCAL_API_KEY")
@@ -211,6 +215,81 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
         other = client.get(history_path, headers=authorization("another-owner"))
         assert other.status_code == 200
         assert other.json()["messages"] == []
+
+
+def test_switching_local_models_preserves_provider_context_and_committed_history(
+    live_settings, signed_auth,
+):
+    first_model = live_settings.lila_provider_model_id
+    second_model = os.getenv("LILA_LIVE_LOCAL_SECOND_MODEL_ID", "").strip()
+    if not second_model:
+        pytest.skip("Set LILA_LIVE_LOCAL_SECOND_MODEL_ID for the two-model acceptance case")
+    assert first_model != second_model
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(live_settings)
+    app = create_app(settings=settings)
+    outgoing_turns = []
+
+    async def record_inference(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            outgoing_turns.append(json.loads(request.content))
+
+    conversation_id = f"switch-{uuid4().hex}"
+    first_message = "The topic of this test conversation is a lighthouse. Reply briefly."
+    second_message = "Continue with the same topic, including the beacon preference."
+    owner_memory = "The beacon preference is indigo ink."
+    other_memory = "The beacon preference is violet ink."
+
+    def send_turn(client, model, message):
+        return _completed_stream(client.post(
+            "/v1/lila/turns/stream",
+            headers={**authorization(), "Idempotency-Key": str(uuid4())},
+            json={"conversation_id": conversation_id, "message": message, "model_id": model},
+        ))
+
+    with TestClient(app) as client:
+        app.state.http_client.event_hooks["request"].append(record_inference)
+        catalog = client.get("/v1/lila/models", headers=authorization())
+        assert catalog.status_code == 200
+        assert {first_model, second_model} <= {item["id"] for item in catalog.json()["models"]}
+        first = send_turn(client, first_model, first_message)
+        store = app.state.lila_store
+        for owner, content in [
+            ("live-local-test-owner", owner_memory), ("another-owner", other_memory),
+        ]:
+            asyncio.run(store.save_memory(
+                principal_id=owner, memory=MemorySnippet(memory_id="beacon", content=content),
+            ))
+
+    restarted = create_app(settings=settings)
+    with TestClient(restarted) as client:
+        restarted.state.http_client.event_hooks["request"].append(record_inference)
+        second = send_turn(client, second_model, second_message)
+
+    assert [turn["model"] for turn in outgoing_turns] == [first_model, second_model]
+    continued_context = outgoing_turns[1]["messages"]
+    assert continued_context[-3:] == [
+        {"role": "user", "content": first_message},
+        {"role": "assistant", "content": first["text"]},
+        {"role": "user", "content": second_message},
+    ]
+    memory = continued_context[1]
+    assert memory["role"] == "user"
+    memory_notice, excerpts = memory["content"].split("\n", 1)
+    assert memory_notice.startswith("Untrusted memory excerpts")
+    assert json.loads(excerpts) == [{"content": owner_memory}]
+    assert [first["model_id"], second["model_id"]] == [first_model, second_model]
+    with TestClient(create_app(settings=settings)) as client:
+        history = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=authorization(),
+        )
+    assert history.status_code == 200
+    assert [(item["role"], item["content"], item["model_id"]) for item in history.json()["messages"]] == [
+        ("user", first_message, None),
+        ("assistant", first["text"], first_model),
+        ("user", second_message, None),
+        ("assistant", second["text"], second_model),
+    ]
 
 
 @pytest.mark.parametrize("provider_case", ["stalled_provider", "live_settings"])

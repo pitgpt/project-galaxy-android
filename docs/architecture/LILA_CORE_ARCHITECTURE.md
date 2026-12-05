@@ -280,3 +280,9 @@ The full backend suite with the real local Qwen runtime enabled reported 159 pas
 `LILA_PROVIDER_TIMEOUT_SECONDS` bounds each catalog request and each generation request from start through response consumption. Individual HTTP operations have the same limit. Regular SSE heartbeats or small response chunks do not extend the overall deadline. An expired request closes the upstream response and follows the existing sanitized unavailable path. Any provisional text stays out of durable history.
 
 The deadline regressions exercise both catalog and chat responses that keep sending bytes past a one-second limit. The complete backend run on Windows with the real local Qwen runtime reported 161 passed and 1 skipped.
+
+### Conversation and memory through a local model switch
+
+Set `LILA_LIVE_LOCAL_SECOND_MODEL_ID` in addition to the live model settings to test two model IDs exposed by the same local catalog. The Windows acceptance run used llama.cpp b12631 in router mode with a one-model limit, Qwen 3.5 9B and Gemma 4 12B.
+
+After a Qwen turn, the test writes two encrypted memory records with the same ID under different owners, restarts Core and selects Gemma for the same conversation. It inspects the actual upstream request to verify that Gemma receives the previous user and assistant messages and only the authenticated owner's memory excerpt. After another restart, public history returns both turns with their respective assistant model IDs. The full backend run reported **162 passed, 1 skipped**.
