@@ -414,3 +414,58 @@ def test_streaming_selected_model_idempotency_replay_does_not_repeat_inference(t
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+
+def test_json_selected_model_idempotency_replay_does_not_repeat_inference(tmp_path):
+    """A committed JSON turn can be replayed without generating a second model response."""
+    LocalOpenAICompatibleProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        payload = {
+            "conversation_id": "json-selected-model-idempotency",
+            "message": "Сохрани один ответ и безопасно повтори запрос",
+            "model_id": "secondary-local-model",
+        }
+        headers = {
+            "Authorization": "Bearer e2e-owner-token",
+            "Idempotency-Key": str(uuid4()),
+        }
+        with TestClient(app) as client:
+            first = client.post("/v1/lila/turns", headers=headers, json=payload)
+            replay = client.post("/v1/lila/turns", headers=headers, json=payload)
+
+        assert first.status_code == 200
+        assert replay.status_code == 200
+        assert replay.json() == first.json()
+        # Catalog is revalidated per request, but replay must not call inference twice.
+        assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
+            "GET", "POST", "GET"
+        ]
+        catalog_first, inference, catalog_replay = LocalOpenAICompatibleProvider.requests
+        assert catalog_first["path"] == catalog_replay["path"] == "/v1/models"
+        assert inference["path"] == "/v1/chat/completions"
+        assert inference["payload"]["model"] == "secondary-local-model"
+        assert sum(item["method"] == "POST" for item in LocalOpenAICompatibleProvider.requests) == 1
+
+        store = app.state.lila_store
+        messages = asyncio.run(store.load_recent_messages(
+            principal_id="e2e-owner",
+            conversation_id=payload["conversation_id"],
+            limit=10,
+        ))
+        assert [item.content for item in messages] == [
+            payload["message"], "Local Lila reply"
+        ]
+        assert asyncio.run(store.load_recent_messages(
+            principal_id="another-owner",
+            conversation_id=payload["conversation_id"],
+            limit=10,
+        )) == ()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
