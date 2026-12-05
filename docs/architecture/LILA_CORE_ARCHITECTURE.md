@@ -245,3 +245,9 @@ The authenticated production-composition E2E submits a streaming turn with an ex
 The streaming feature branch now includes `backend/tests/test_lila_core_configured_local_provider_e2e.py`, an opt-in service-level test against an already-running local OpenAI-compatible runtime. Configure `LILA_LIVE_LOCAL_BASE_URL` (loopback HTTP only), `LILA_LIVE_LOCAL_MODEL_ID`, and optionally `LILA_LIVE_LOCAL_API_KEY` to run it with Ollama's OpenAI-compatible API, LM Studio, or llama.cpp server. Without those explicit environment values, pytest skips the test rather than fabricating a live-provider pass or downloading/starting a model.
 
 The test exercises authenticated model discovery, explicit catalog selection, streamed inference, encrypted durable history and cross-owner isolation through the actual FastAPI lifespan composition root. It never logs or returns the configured credential. This adds a repeatable acceptance hook without a runtime dependency or new provider architecture. No real local runtime was configured in this CI session, so live interoperability remains unverified until this opt-in test is run against each target server.
+
+
+
+## JSON selected-model idempotency replay regression — 2026-12-05
+
+The authenticated non-streaming Core turn now has a service-level regression for replaying a committed request with its original idempotency key and explicit catalog model. Through the existing FastAPI production composition and a loopback OpenAI-compatible provider, the test asserts that both calls return the same committed response, catalog validation may run again, but exactly one inference POST occurs. It also checks the durable conversation contains exactly the user/assistant pair and remains inaccessible to another owner. This is a parity hardening of the existing JSON route contract; no API shape, provider routing, or dependency changes. Fixture limitation: this verifies the local protocol endpoint, not a live vendor runtime.
