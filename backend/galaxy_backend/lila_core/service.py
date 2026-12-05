@@ -97,6 +97,7 @@ class CoreTurnService:
                     conversation_id=request.conversation_id,
                     idempotency_key=idempotency_key,
                     user_message=request.message,
+                    model_id=request.model_id,
                 )
             except Exception:
                 pass
