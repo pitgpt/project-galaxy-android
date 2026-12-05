@@ -656,6 +656,7 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> tuple[str, str, str, str]:
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
@@ -670,7 +671,9 @@ class SqliteLilaStore:
             + bytes((0,))
             + conversation_key.encode("ascii")
             + bytes((0,))
-            + user_message.encode("utf-8"),
+            + user_message.encode("utf-8")
+            + bytes((0,))
+            + (model_id if model_id is not None else "<configured-default>").encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
         return owner_key, conversation_key, request_key, digest
@@ -682,11 +685,12 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> CoreTurnResponse | None:
         ConversationMessage(role="user", content=user_message)
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message
+            principal_id, conversation_id, idempotency_key, user_message, model_id
         )
         return await asyncio.to_thread(
             self._reserve_idempotent_turn_sync,
@@ -768,6 +772,7 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -885,6 +890,7 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> None:
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
