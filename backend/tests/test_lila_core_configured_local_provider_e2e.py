@@ -1,0 +1,444 @@
+"""Core streaming over local TCP with a controlled or real model server.
+
+Set LILA_LIVE_LOCAL_BASE_URL and LILA_LIVE_LOCAL_MODEL_ID to run this test
+against an already-started local Ollama, LM Studio, or llama.cpp server.
+Set LILA_LIVE_LOCAL_SECOND_MODEL_ID to additionally test switching models.
+No provider is launched, downloaded, or silently substituted by this test.
+"""
+
+import asyncio
+from contextlib import AsyncExitStack
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import socket
+from threading import Event, Thread
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+import jwt
+import pytest
+import uvicorn
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi.testclient import TestClient
+
+from galaxy_backend.config import Settings
+from galaxy_backend.lila_core.memory import MemorySnippet
+from galaxy_backend.lila_core.provider_registry import DEFAULT_LOCAL_PROVIDER_PORTS
+from galaxy_backend.main import create_app
+
+
+STORE_KEY = bytes.fromhex(
+    "3031323334353637383961626364656630313233343536373839616263646566"
+)
+
+
+@pytest.fixture
+def signed_auth():
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    public_key.update(kid="local-test-key", alg="ES256", use="sig")
+    jwks = json.dumps({"keys": [public_key]}).encode("utf-8")
+
+    class JwksHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/.well-known/jwks.json":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(jwks)))
+            self.end_headers()
+            self.wfile.write(jwks)
+
+        def log_message(self, _format, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), JwksHandler) as server:
+        issuer = f"http://127.0.0.1:{server.server_port}"
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def configured(settings):
+            return replace(
+                settings, auth_issuer=issuer, auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            )
+
+        def headers(subject="live-local-test-owner", audience="galaxy-live-local"):
+            now = int(time.time())
+            token = jwt.encode(
+                {"iss": issuer, "aud": audience, "sub": subject, "iat": now, "exp": now + 300},
+                private_key, algorithm="ES256", headers={"kid": "local-test-key"},
+            )
+            return {"Authorization": f"Bearer {token}"}
+
+        try:
+            yield configured, headers
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
+
+
+def _settings(tmp_path, base_url, model_id, api_key=None):
+    return Settings(
+        openai_api_key=None,
+        auth_jwks_url="https://issuer.example/.well-known/jwks.json",
+        auth_issuer="https://issuer.example/",
+        auth_audience="galaxy-live-local",
+        safety_identifier_hmac_key="test-hmac-secret-long-enough",
+        allowed_voices=frozenset({"alloy"}),
+        allowed_character_ids=frozenset({"galaxy.default"}),
+        environment="test",
+        lila_provider_id="live-local",
+        lila_provider_base_url=base_url,
+        lila_provider_model_id=model_id,
+        lila_provider_api_key=api_key,
+        lila_database_path=str(tmp_path / "lila-live-local.sqlite3"),
+        lila_storage_encryption_key=STORE_KEY,
+        lila_provider_timeout_seconds=120,
+    )
+
+
+@pytest.fixture
+def live_settings(tmp_path):
+    base_url = os.getenv("LILA_LIVE_LOCAL_BASE_URL", "").strip()
+    model_id = os.getenv("LILA_LIVE_LOCAL_MODEL_ID", "").strip()
+    if not base_url or not model_id:
+        pytest.skip(
+            "Configure LILA_LIVE_LOCAL_BASE_URL and LILA_LIVE_LOCAL_MODEL_ID "
+            "to run against a real local model server"
+        )
+
+    parsed = urlsplit(base_url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        pytest.fail(
+            "Live local-provider E2E accepts only an explicit loopback HTTP endpoint"
+        )
+
+    return _settings(tmp_path, base_url, model_id, os.getenv("LILA_LIVE_LOCAL_API_KEY") or None)
+
+
+@pytest.fixture
+def stalled_provider(tmp_path):
+    peer_closed = Event()
+
+    class StalledProvider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+            self.wfile.flush()
+            self.connection.settimeout(8)
+            try:
+                if self.connection.recv(1) == b"":
+                    peer_closed.set()
+            except ConnectionResetError:
+                peer_closed.set()
+            except TimeoutError:
+                pass
+
+        def log_message(self, _format, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), StalledProvider) as provider:
+        worker = Thread(target=provider.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield _settings(tmp_path, f"http://127.0.0.1:{provider.server_port}/v1", "fixture"), peer_closed
+        finally:
+            provider.shutdown()
+            worker.join(timeout=2)
+
+
+def _completed_stream(response):
+    assert response.status_code == 200
+    assert "event: error" not in response.text
+    frames = response.text.strip().split("\n\n")
+    assert any(frame.startswith("event: delta\n") for frame in frames)
+    assert frames[-1].startswith("event: completed\n")
+    return json.loads(frames[-1].split("\ndata: ", 1)[1])["response"]
+
+
+def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
+    live_settings, signed_auth,
+):
+    configure_auth, authorization = signed_auth
+    live_settings = configure_auth(live_settings)
+    model_id = live_settings.lila_provider_model_id
+    app = create_app(settings=live_settings)
+    payload = {
+        "conversation_id": "live-local-" + uuid4().hex,
+        "message": "Reply briefly in Russian: локальный сервер модели работает.",
+        "model_id": model_id,
+    }
+    headers = {
+        **authorization(),
+        "Idempotency-Key": str(uuid4()),
+    }
+
+    with TestClient(app) as client:
+        catalog = client.get("/v1/lila/models", headers=authorization())
+        assert catalog.status_code == 200
+        assert model_id in {entry["id"] for entry in catalog.json()["models"]}
+
+        response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+        completed = _completed_stream(response)
+        assert completed["provider_id"] == "live-local"
+        assert completed["model_id"] == model_id
+        provider_key = os.getenv("LILA_LIVE_LOCAL_API_KEY")
+        if provider_key:
+            assert provider_key not in response.text
+
+    restarted = create_app(settings=live_settings)
+    history_path = f"/v1/lila/conversations/{payload['conversation_id']}/messages"
+    with TestClient(restarted) as client:
+        history = client.get(history_path, headers=headers)
+        assert history.status_code == 200
+        messages = history.json()["messages"]
+        assert [item["role"] for item in messages] == ["user", "assistant"]
+        assert messages[0]["content"] == payload["message"]
+        assert messages[1]["content"] == completed["text"]
+        assert messages[1]["provider_id"] == "live-local"
+        assert messages[1]["model_id"] == model_id
+
+        other = client.get(history_path, headers=authorization("another-owner"))
+        assert other.status_code == 200
+        assert other.json()["messages"] == []
+
+
+def test_switching_local_models_preserves_provider_context_and_committed_history(
+    live_settings, signed_auth,
+):
+    first_model = live_settings.lila_provider_model_id
+    second_model = os.getenv("LILA_LIVE_LOCAL_SECOND_MODEL_ID", "").strip()
+    if not second_model:
+        pytest.skip("Set LILA_LIVE_LOCAL_SECOND_MODEL_ID for the two-model acceptance case")
+    assert first_model != second_model
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(live_settings)
+    app = create_app(settings=settings)
+    outgoing_turns = []
+
+    async def record_inference(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            outgoing_turns.append(json.loads(request.content))
+
+    conversation_id = f"switch-{uuid4().hex}"
+    first_message = "The topic of this test conversation is a lighthouse. Reply briefly."
+    second_message = "Continue with the same topic, including the beacon preference."
+    owner_memory = "The beacon preference is indigo ink."
+    other_memory = "The beacon preference is violet ink."
+
+    def send_turn(client, model, message):
+        return _completed_stream(client.post(
+            "/v1/lila/turns/stream",
+            headers={**authorization(), "Idempotency-Key": str(uuid4())},
+            json={"conversation_id": conversation_id, "message": message, "model_id": model},
+        ))
+
+    with TestClient(app) as client:
+        app.state.http_client.event_hooks["request"].append(record_inference)
+        catalog = client.get("/v1/lila/models", headers=authorization())
+        assert catalog.status_code == 200
+        assert {first_model, second_model} <= {item["id"] for item in catalog.json()["models"]}
+        first = send_turn(client, first_model, first_message)
+        store = app.state.lila_store
+        for owner, content in [
+            ("live-local-test-owner", owner_memory), ("another-owner", other_memory),
+        ]:
+            asyncio.run(store.save_memory(
+                principal_id=owner, memory=MemorySnippet(memory_id="beacon", content=content),
+            ))
+
+    restarted = create_app(settings=settings)
+    with TestClient(restarted) as client:
+        restarted.state.http_client.event_hooks["request"].append(record_inference)
+        second = send_turn(client, second_model, second_message)
+
+    assert [turn["model"] for turn in outgoing_turns] == [first_model, second_model]
+    continued_context = outgoing_turns[1]["messages"]
+    assert continued_context[-3:] == [
+        {"role": "user", "content": first_message},
+        {"role": "assistant", "content": first["text"]},
+        {"role": "user", "content": second_message},
+    ]
+    memory = continued_context[1]
+    assert memory["role"] == "user"
+    memory_notice, excerpts = memory["content"].split("\n", 1)
+    assert memory_notice.startswith("Untrusted memory excerpts")
+    assert json.loads(excerpts) == [{"content": owner_memory}]
+    assert [first["model_id"], second["model_id"]] == [first_model, second_model]
+    with TestClient(create_app(settings=settings)) as client:
+        history = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=authorization(),
+        )
+    assert history.status_code == 200
+    assert [(item["role"], item["content"], item["model_id"]) for item in history.json()["messages"]] == [
+        ("user", first_message, None),
+        ("assistant", first["text"], first_model),
+        ("user", second_message, None),
+        ("assistant", second["text"], second_model),
+    ]
+
+
+def test_real_local_runtime_streams_through_the_owner_provider_registry(live_settings, signed_auth):
+    endpoint = urlsplit(live_settings.lila_provider_base_url)
+    if endpoint.port not in DEFAULT_LOCAL_PROVIDER_PORTS:
+        pytest.skip("Use a supported loopback port to exercise the owner provider registry")
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(live_settings)
+    model_id = settings.lila_provider_model_id
+    owner_headers = authorization()
+    conversation_id = f"managed-{uuid4().hex}"
+    with TestClient(create_app(settings=settings)) as client:
+        added = client.post(
+            "/v1/lila/providers", headers=owner_headers,
+            json={
+                "provider_id": "real-managed-local", "provider_type": "local",
+                "base_url": settings.lila_provider_base_url, "model_id": model_id,
+                "api_key": settings.lila_provider_api_key, "timeout_seconds": 120,
+                "capabilities": ["chat"], "enabled": True,
+            },
+        )
+        assert added.status_code == 200
+        assert "api_key" not in added.json()
+        assert "base_url" not in added.json()
+        selected = client.put(
+            f"/v1/lila/conversations/{conversation_id}/model", headers=owner_headers,
+            json={"provider_id": "real-managed-local", "model_id": model_id},
+        )
+        assert selected.status_code == 200
+        completed = _completed_stream(client.post(
+            "/v1/lila/turns/stream",
+            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
+            json={"conversation_id": conversation_id, "message": "Reply briefly about the sea."},
+        ))
+        assert completed["provider_id"] == "real-managed-local"
+        assert completed["model_id"] == model_id
+        history = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=owner_headers,
+        )
+        assert history.status_code == 200
+        assert history.json()["messages"][-1]["content"] == completed["text"]
+
+
+@pytest.mark.parametrize("provider_case", ["stalled_provider", "live_settings"])
+def test_disconnecting_from_core_closes_local_stream_without_committing(
+    request, provider_case, signed_auth,
+):
+    configured = request.getfixturevalue(provider_case)
+    if provider_case == "stalled_provider":
+        settings, peer_closed = configured
+    else:
+        settings, peer_closed = configured, None
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(settings)
+
+    async def run():
+        upstream_turns = []
+
+        async def record_upstream(response):
+            if response.request.method == "POST":
+                upstream_turns.append(response)
+
+        async with AsyncExitStack() as stack:
+            upstream = await stack.enter_async_context(httpx.AsyncClient(
+                trust_env=False, event_hooks={"response": [record_upstream]}
+            ))
+            listener = stack.enter_context(socket.socket())
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            app = create_app(settings=settings, http_client=upstream)
+            server = uvicorn.Server(uvicorn.Config(app, lifespan="on", access_log=False))
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        if task.done():
+                            await task
+                            pytest.fail("Core did not start")
+                        await asyncio.sleep(0.01)
+
+                payload = {
+                    "conversation_id": "cancel-" + uuid4().hex,
+                    "message": "Write a detailed 1,000-word story in English about a lighthouse keeper.",
+                }
+                headers = {
+                    **authorization(),
+                    "Idempotency-Key": str(uuid4()),
+                }
+                async with httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{port}", timeout=settings.lila_provider_timeout_seconds,
+                    trust_env=False,
+                ) as client:
+                    async with client.stream(
+                        "POST", "/v1/lila/turns/stream", headers=headers, json=payload,
+                    ) as stream:
+                        assert stream.status_code == 200
+                        lines = stream.aiter_lines()
+                        assert await anext(lines) == "event: delta"
+                        assert json.loads((await anext(lines)).removeprefix("data: "))["text"]
+                        assert len(upstream_turns) == 1
+                        assert not upstream_turns[0].is_closed
+
+                    async with asyncio.timeout(5):
+                        while not upstream_turns[0].is_closed:
+                            await asyncio.sleep(0.01)
+                    if peer_closed is not None:
+                        assert await asyncio.to_thread(peer_closed.wait, 2)
+
+                    replay = await client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+                    assert replay.status_code == 200
+                    assert "event: error" in replay.text
+                    assert json.loads(replay.text.strip().split("\ndata: ", 1)[1])["status"] == 409
+                    assert len(upstream_turns) == 1
+                    history = await client.get(
+                        f"/v1/lila/conversations/{payload['conversation_id']}/messages",
+                        headers=headers,
+                    )
+                    assert history.status_code == 200
+                    assert history.json()["messages"] == []
+            finally:
+                server.should_exit = True
+                await asyncio.wait_for(task, timeout=10)
+
+    asyncio.run(run())
+
+
+def test_local_provider_read_timeout_does_not_commit_partial_output(stalled_provider, signed_auth):
+    settings, peer_closed = stalled_provider
+    configure_auth, authorization = signed_auth
+    app = create_app(settings=configure_auth(replace(settings, lila_provider_timeout_seconds=1)))
+    key = str(uuid4())
+    headers = {**authorization(), "Idempotency-Key": key}
+    payload = {"conversation_id": "read-timeout", "message": "Read-timeout regression"}
+    with TestClient(app) as client:
+        bad_auth = {**authorization(audience="another-service"), "Idempotency-Key": key}
+        denied = client.post("/v1/lila/turns/stream", headers=bad_auth, json=payload)
+        assert denied.status_code == 401
+        response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+        assert response.status_code == 200
+        assert "event: delta" in response.text
+        assert "event: completed" not in response.text
+        assert "event: error" in response.text
+        terminal = response.text.strip().split("\n\n")[-1]
+        assert json.loads(terminal.split("\ndata: ", 1)[1]) == {
+            "status": 503,
+            "detail": "Lila model provider is temporarily unavailable",
+        }
+        assert peer_closed.wait(2)
+        history = client.get("/v1/lila/conversations/read-timeout/messages", headers=headers)
+        assert history.status_code == 200
+        assert history.json()["messages"] == []

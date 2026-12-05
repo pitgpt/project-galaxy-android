@@ -151,12 +151,16 @@ class PinnedAsyncNetworkBackend:
             raise httpcore.ConnectError("Provider DNS resolution returned a disallowed address")
 
         last_error = None
-        for address in addresses:
+        for index, address in enumerate(addresses):
             remaining = None
             if timeout is not None:
                 remaining = timeout - (time.monotonic() - started)
                 if remaining <= 0:
                     raise httpcore.ConnectTimeout("Provider connection timed out") from None
+                if normalized_host == "localhost":
+                    # Preserve time for the other loopback address family when
+                    # one family waits for a connect timeout instead of refusing.
+                    remaining /= len(addresses) - index
             try:
                 return await self._backend.connect_tcp(
                     str(address),

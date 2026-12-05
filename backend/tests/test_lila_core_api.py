@@ -1,5 +1,8 @@
 import asyncio
+import json
 from uuid import uuid4
+
+import httpx
 
 import pytest
 from fastapi import HTTPException
@@ -8,7 +11,7 @@ from fastapi.testclient import TestClient
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.context import ContextAssembler
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
-from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
+from galaxy_backend.lila_core.memory import ConversationMessage, IdempotentTurnInProgress, MemorySnippet
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -112,7 +115,6 @@ class RecordingModelAdapter:
         )
 
 
-
 class RecordingProviderAdapter:
     provider_id = "operator-configured"
     model_id = "configured-model"
@@ -127,6 +129,28 @@ class RecordingProviderAdapter:
         if self.error is not None:
             raise self.error
         return self.models
+
+
+class StreamingRecordingModelAdapter:
+    def __init__(self, *, error_after_delta=None):
+        self.error_after_delta = error_after_delta
+        self.contexts = []
+
+    async def generate(self, context):
+        raise AssertionError("the streaming endpoint must use the adapter stream")
+
+    async def generate_stream(self, context, *, emit_delta):
+        self.contexts.append(context)
+        await emit_delta("Ответ ")
+        if self.error_after_delta is not None:
+            raise self.error_after_delta
+        await emit_delta("Лилы")
+        return CoreTurnResponse(
+            conversation_id=context.conversation_id,
+            text="Ответ Лилы",
+            provider_id="test-provider",
+            model_id="test-model",
+        )
 
 
 def make_settings():
@@ -171,6 +195,16 @@ def turn_payload(**extra):
     }
 
 
+def parse_sse_events(body):
+    events = []
+    for frame in body.strip().split("\n\n"):
+        lines = frame.splitlines()
+        event_type = next(line[7:] for line in lines if line.startswith("event: "))
+        data = next(line[6:] for line in lines if line.startswith("data: "))
+        events.append((event_type, json.loads(data)))
+    return events
+
+
 def test_lila_turn_requires_bearer_token():
     service, history, memories, adapter = build_service()
     limiter = RecordingTurnLimiter()
@@ -181,6 +215,88 @@ def test_lila_turn_requires_bearer_token():
     assert history.calls == []
     assert memories.calls == []
     assert adapter.contexts == []
+
+
+def test_streaming_lila_turn_requires_an_idempotency_key():
+    service, _, _, adapter = build_service()
+    with make_client(service) as client:
+        response = client.post(
+            "/v1/lila/turns/stream",
+            headers={"Authorization": "Bearer user-a-token"},
+            json=turn_payload(),
+        )
+    assert response.status_code == 422
+    assert adapter.contexts == []
+
+
+def test_streaming_lila_turn_emits_deltas_and_replays_the_committed_result(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", STORE_KEY)
+    adapter = StreamingRecordingModelAdapter()
+    service = CoreTurnService(ContextAssembler(store, store), adapter, store)
+    key = str(uuid4())
+    headers = {
+        "Authorization": "Bearer user-a-token",
+        "Idempotency-Key": key,
+    }
+
+    with make_client(service, history_reader=store) as client:
+        first = client.post("/v1/lila/turns/stream", headers=headers, json=turn_payload())
+        replay = client.post("/v1/lila/turns/stream", headers=headers, json=turn_payload())
+
+    assert first.status_code == 200
+    assert "text/event-stream" in first.headers["content-type"]
+    first_events = parse_sse_events(first.text)
+    assert [payload["text"] for event, payload in first_events if event == "delta"] == [
+        "Ответ ", "Лилы"
+    ]
+    first_complete = next(payload["response"] for event, payload in first_events if event == "completed")
+    assert first_complete["text"] == "Ответ Лилы"
+
+    replay_events = parse_sse_events(replay.text)
+    assert [payload["text"] for event, payload in replay_events if event == "delta"] == [
+        "Ответ Лилы"
+    ]
+    assert len(adapter.contexts) == 1
+    assert [item.content for item in asyncio.run(store.load_recent_messages(
+        principal_id="user-a", conversation_id="conversation-1", limit=10
+    ))] == ["Привет, Лила", "Ответ Лилы"]
+
+
+def test_streaming_lila_turn_sanitizes_provider_errors_and_keeps_ambiguous_reservation(tmp_path):
+    from galaxy_backend.lila_core.openai_compatible import ModelProviderUnavailable
+
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", STORE_KEY)
+    adapter = StreamingRecordingModelAdapter(
+        error_after_delta=ModelProviderUnavailable("private upstream diagnostics")
+    )
+    service = CoreTurnService(ContextAssembler(store, store), adapter, store)
+    key = str(uuid4())
+    headers = {
+        "Authorization": "Bearer user-a-token",
+        "Idempotency-Key": key,
+    }
+
+    with make_client(service, history_reader=store) as client:
+        response = client.post("/v1/lila/turns/stream", headers=headers, json=turn_payload())
+
+    assert response.status_code == 200
+    events = parse_sse_events(response.text)
+    assert events[0] == ("delta", {"text": "Ответ "})
+    assert events[-1] == (
+        "error",
+        {"status": 503, "detail": "Lila model provider is temporarily unavailable"},
+    )
+    assert "private upstream diagnostics" not in response.text
+    assert asyncio.run(store.load_recent_messages(
+        principal_id="user-a", conversation_id="conversation-1", limit=10
+    )) == ()
+    with pytest.raises(IdempotentTurnInProgress):
+        asyncio.run(store.reserve_idempotent_turn(
+            principal_id="user-a",
+            conversation_id="conversation-1",
+            idempotency_key=key,
+            user_message="Привет, Лила",
+        ))
 
 
 def test_lila_turn_rejects_invalid_bearer_token():
@@ -747,3 +863,83 @@ def test_lila_provider_probe_sanitizes_provider_failures(
     assert response.status_code == expected_status
     assert response.json()["detail"] == expected_detail
     assert "private-provider-detail" not in response.text
+
+
+def test_authenticated_model_catalog_returns_only_bounded_model_ids(tmp_path):
+    from dataclasses import replace
+    from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig
+
+    settings = replace(
+        make_settings(),
+        lila_provider_id="local-dev",
+        lila_provider_base_url="http://127.0.0.1:1234/v1",
+        lila_provider_model_id="qwen-local",
+        lila_provider_api_key="catalog-secret",
+        lila_database_path=str(tmp_path / "lila.sqlite3"),
+        lila_storage_encryption_key=STORE_KEY,
+    )
+
+    async def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/v1/models"
+        assert request.headers.get("Authorization") == "Bearer catalog-secret"
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "qwen-local", "object": "model", "private": "do-not-return"},
+                    {"id": "llama-local", "object": "model"},
+                    {"id": "qwen-local", "object": "model"},
+                ],
+            },
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with make_client() as api_client:
+            api_client.app.state.settings = settings
+            api_client.app.state.lila_provider_config = OpenAICompatibleConfig(
+                provider_id=settings.lila_provider_id,
+                base_url=settings.lila_provider_base_url,
+                model_id=settings.lila_provider_model_id,
+                api_key=settings.lila_provider_api_key,
+                timeout_seconds=settings.lila_provider_timeout_seconds,
+            )
+            api_client.app.state.http_client = client
+            response = api_client.get(
+                "/v1/lila/models",
+                headers={"Authorization": "Bearer user-a-token"},
+            )
+        await client.aclose()
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 200
+    assert response.json() == {
+        "provider_id": "local-dev",
+        "models": [{"id": "qwen-local"}, {"id": "llama-local"}],
+    }
+    assert "private" not in response.text
+    assert "catalog-secret" not in response.text
+
+
+def test_model_catalog_requires_authentication_and_does_not_call_provider(tmp_path):
+    called = False
+
+    async def handler(request):
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"data": []})
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with make_client() as api_client:
+            api_client.app.state.http_client = client
+            response = api_client.get("/v1/lila/models")
+        await client.aclose()
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 401
+    assert called is False

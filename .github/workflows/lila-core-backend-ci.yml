@@ -14,6 +14,8 @@ on:
       - feature/lila-provider-model-discovery
       - feature/lila-encrypted-provider-registry
       - feature/galaxy-lila-core-chat-client
+      - codex/lila-core-provider-streaming
+      - codex/lila-core-provider-integration
     paths:
       - "backend/**"
       - ".github/workflows/lila-core-backend-ci.yml"
@@ -21,8 +23,10 @@ on:
     branches:
       - "feature/lila-core-*"
       - "feature/lila-provider-*"
+      - feature/lila-encrypted-provider-registry
     paths:
       - "backend/**"
+      - ".github/workflows/lila-core-backend-ci.yml"
 
 jobs:
   backend-test:
@@ -76,3 +80,32 @@ jobs:
       - name: Remove temporary Compose environment
         if: always()
         run: rm -f .env
+
+  windows-lila-store:
+    name: Windows Lila ACL and backup validation
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install pinned backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Exercise real Windows ACL enforcement and backup restore
+        run: python -m pytest -q tests/test_lila_core_sqlite_store.py -k windows
+
+      - name: Exercise pinned provider loopback connections
+        run: python -m pytest -q tests/test_lila_provider_egress.py

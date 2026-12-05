@@ -24,7 +24,7 @@ class FakeHistoryReader:
         self.reservations = set()
 
     async def reserve_idempotent_turn(
-        self, *, principal_id, conversation_id, idempotency_key, user_message
+        self, *, principal_id, conversation_id, idempotency_key, user_message, model_id=None
     ):
         key = (principal_id, conversation_id, idempotency_key)
         if key in self.reservations:
@@ -34,7 +34,7 @@ class FakeHistoryReader:
 
     async def complete_idempotent_turn(
         self, *, principal_id, conversation_id, idempotency_key,
-        user_message, assistant_message, response
+        user_message, assistant_message, response, model_id=None
     ):
         self.reservations.discard((principal_id, conversation_id, idempotency_key))
         await self.append_turn(
@@ -47,7 +47,7 @@ class FakeHistoryReader:
         )
 
     async def release_idempotent_turn(
-        self, *, principal_id, conversation_id, idempotency_key, user_message
+        self, *, principal_id, conversation_id, idempotency_key, user_message, model_id=None
     ):
         self.reservations.discard((principal_id, conversation_id, idempotency_key))
 
