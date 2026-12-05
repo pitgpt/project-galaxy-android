@@ -296,3 +296,7 @@ When a selected local provider cannot connect, the SSE request reports a safe re
 The opt-in acceptance suite also registers an actual local runtime when it is on one of the registry's supported loopback ports. It selects a model through the owner API, streams a turn with signed credentials, checks its provider and model IDs, then reads the committed response from history.
 
 The integrated backend suite passed on local Windows with a real llama.cpp router serving Qwen and Gemma: **261 passed, 1 skipped**. This includes the live owner-managed route. The separate pinned-socket fixture binds its port exclusively so it can also run while the model server is active.
+
+Native Ollama streams NDJSON from `/api/chat` through the same Core SSE endpoint. Core emits only assistant text and commits it after the provider's final `done: true` record. Truncation, provider errors, cancellation and expired deadlines never commit partial text. Catalog and chat requests have a total deadline. The JSON turn and connection check both retain Ollama's non-streaming request mode.
+
+The native protocol and registry tests exercise early chunks, split UTF-8, cancellation, timeout, response size, truncated replies, durable completion and idempotent retry. The full local Windows backend run reported **265 passed, 5 skipped**. This uses controlled Ollama protocol responses. A live Ollama executable is still required for runtime acceptance.

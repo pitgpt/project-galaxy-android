@@ -1601,7 +1601,8 @@ def test_turn_result_status_survives_store_recreation(tmp_path):
 
 
 
-def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(tmp_path):
+@pytest.mark.parametrize("mode", ["json", "sse", "sse-truncated"])
+def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(tmp_path, mode):
     outbound = []
     generation_calls = 0
 
@@ -1616,6 +1617,16 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
         if request.method == "POST" and request.url.path == "/api/chat":
             generation_calls += 1
             body = json.loads(request.content)
+            assert body["stream"] is (mode != "json" and generation_calls > 1)
+            if body["stream"]:
+                frames = [{"done": False, "message": {"content": "Ответ от "}}]
+                if mode == "sse":
+                    frames.append({"done": True, "message": {"content": "Ollama"}})
+                return httpx.Response(
+                    200,
+                    content="".join(json.dumps(frame) + "\n" for frame in frames).encode(),
+                    headers={"Content-Type": "application/x-ndjson"},
+                )
             return httpx.Response(
                 200,
                 json={
@@ -1647,6 +1658,7 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
         "conversation_id": "conversation-ollama",
         "message": "Привет, Лила",
     }
+    turn_route = "/v1/lila/turns" if mode == "json" else "/v1/lila/turns/stream"
 
     with client:
         created = client.post("/v1/lila/providers", headers=auth(), json=provider_payload)
@@ -1661,12 +1673,12 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
             headers=auth(),
         )
         first_turn = client.post(
-            "/v1/lila/turns",
+            turn_route,
             headers=turn_headers,
             json=turn_payload,
         )
         replay = client.post(
-            "/v1/lila/turns",
+            turn_route,
             headers=turn_headers,
             json=turn_payload,
         )
@@ -1684,18 +1696,40 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
     assert selected.json()["model_id"] == "qwen3:8b"
     assert chat_test.status_code == 200
     assert chat_test.json()["chat_completion_verified"] is True
-    assert first_turn.status_code == 200
-    assert first_turn.json()["text"] == "Ответ от Ollama"
-    assert first_turn.json()["provider_id"] == "ollama-local"
-    assert first_turn.json()["model_id"] == "qwen3:8b"
-    assert replay.status_code == 200
-    assert replay.json() == first_turn.json()
+    assert first_turn.status_code == replay.status_code == 200
+    if mode == "json":
+        completed = first_turn.json()
+        assert replay.json() == completed
+    else:
+        def events(response):
+            return [
+                (event.removeprefix("event: "), json.loads(data))
+                for event, data in (
+                    frame.split("\ndata: ", 1) for frame in response.text.strip().split("\n\n")
+                )
+            ]
+
+        first_events, replay_events = events(first_turn), events(replay)
+        if mode == "sse":
+            assert [event for event, _ in first_events] == ["delta", "delta", "completed"]
+            assert [payload["text"] for _, payload in first_events[:2]] == ["Ответ от ", "Ollama"]
+            assert [event for event, _ in replay_events] == ["delta", "completed"]
+            completed = first_events[-1][1]["response"]
+            assert replay_events[-1][1]["response"] == completed
+        else:
+            assert [event for event, _ in first_events] == ["delta", "error"]
+            assert first_events[-1][1]["status"] == 503
+            assert [event for event, _ in replay_events] == ["error"]
+            assert replay_events[0][1]["status"] == 409
+            completed = None
+    if completed is not None:
+        assert completed["text"] == "Ответ от Ollama"
+        assert completed["provider_id"] == "ollama-local"
+        assert completed["model_id"] == "qwen3:8b"
     assert history.status_code == 200
-    assert [item["content"] for item in history.json()["messages"]] == [
-        "Привет, Лила",
-        "Ответ от Ollama",
-    ]
-    assert generation_calls == 2  # explicit test-chat plus one committed turn
+    expected_history = [] if completed is None else ["Привет, Лила", "Ответ от Ollama"]
+    assert [item["content"] for item in history.json()["messages"]] == expected_history
+    assert generation_calls == 2  # explicit test-chat plus one generation attempt
     assert [path for method, path, _ in outbound] == [
         "/api/tags",
         "/api/tags",
