@@ -985,6 +985,7 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
     assert [(item["provider_id"], item["model_id"]) for item in messages if item["role"] == "assistant"] == [
         ("cloud-main", "cloud-model"),
         ("local-main", "local-model"),
+        ("local-main", "local-model"),
     ]
     assert [item[:2] for item in outbound] == [
         ("GET", "/v1/models"),
