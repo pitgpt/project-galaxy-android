@@ -110,7 +110,7 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
     worker.start()
     try:
         app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
-        payload = {"conversation_id": "e2e-conversation", "message": "Привет, локальная Лила"}
+        payload = {"conversation_id": "e2e-conversation", "message": "Привет, локальная Лила", "model_id": "secondary-local-model"}
         headers = {
             "Authorization": "Bearer e2e-owner-token",
             "Idempotency-Key": str(uuid4()),
@@ -148,14 +148,14 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
             completed = next(data["response"] for event, data in events if event == "completed")
             assert completed["text"] == "Local Lila reply"
             assert completed["provider_id"] == "local-e2e"
-            assert completed["model_id"] == "local-fixture-model"
+            assert completed["model_id"] == "secondary-local-model"
             store = app.state.lila_store
 
         assert len(LocalOpenAICompatibleProvider.requests) == 2
         upstream = LocalOpenAICompatibleProvider.requests[1]
         assert upstream["path"] == "/v1/chat/completions"
         assert upstream["authorization"] == "Bearer provider-e2e-secret"
-        assert upstream["payload"]["model"] == "local-fixture-model"
+        assert upstream["payload"]["model"] == "secondary-local-model"
         assert upstream["payload"]["stream"] is True
         assert upstream["payload"]["messages"][-1] == {
             "role": "user", "content": "Привет, локальная Лила"
@@ -171,6 +171,25 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
         assert asyncio.run(store.load_recent_messages(
             principal_id="another-owner", conversation_id="e2e-conversation", limit=10
         )) == ()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+def test_turn_rejects_model_not_in_configured_catalog_before_inference(tmp_path):
+    LocalOpenAICompatibleProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        with TestClient(app) as client:
+            response = client.post("/v1/lila/turns/stream", headers={"Authorization": "Bearer e2e-owner-token", "Idempotency-Key": str(uuid4())}, json={"conversation_id": "invalid-model", "message": "hello", "model_id": "not-in-catalog"})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Selected Lila model is not available in the configured provider catalog"
+        assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == ["GET"]
+        assert all(item["path"] == "/v1/models" for item in LocalOpenAICompatibleProvider.requests)
     finally:
         server.shutdown()
         server.server_close()

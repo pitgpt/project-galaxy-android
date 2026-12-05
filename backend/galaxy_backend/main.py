@@ -3,6 +3,7 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import replace
 from uuid import UUID
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -142,6 +143,28 @@ def create_app(
         app.state.lila_store = None
         app.state.lila_provider_config = None
         app.state.lila_history_reader = lila_history_reader
+
+    async def service_for_model(request: Request, payload: CoreTurnRequest):
+        """Resolve a requested model against the operator-configured provider catalog."""
+        service = request.app.state.lila_core_service
+        if payload.model_id is None:
+            return service
+        provider_config = request.app.state.lila_provider_config
+        store = request.app.state.lila_store
+        if provider_config is None or store is None:
+            raise HTTPException(status_code=503, detail="Lila model provider is not configured")
+        adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, provider_config)
+        try:
+            available = await adapter.list_models()
+        except ModelProviderConfigurationError as exc:
+            raise HTTPException(status_code=502, detail=exc.public_detail) from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="Lila model catalog is temporarily unavailable", headers={"Retry-After": "5"}) from None
+        if payload.model_id not in available:
+            raise HTTPException(status_code=422, detail="Selected Lila model is not available in the configured provider catalog")
+        selected_config = replace(provider_config, model_id=payload.model_id)
+        selected_adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, selected_config)
+        return CoreTurnService(ContextAssembler(store, store), selected_adapter, store)
         if (
             lila_core_service is None
             and app.state.settings.lila_configuration_requested
@@ -335,7 +358,7 @@ def create_app(
         user_id: Annotated[str, Depends(current_user)],
         idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
     ):
-        service: CoreTurnService | None = request.app.state.lila_core_service
+        service: CoreTurnService | None = await service_for_model(request, payload)
         if service is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
