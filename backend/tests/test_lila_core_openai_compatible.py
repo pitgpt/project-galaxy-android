@@ -205,6 +205,44 @@ def test_adapter_cancellation_closes_the_open_provider_stream():
     assert stream.closed is True
 
 
+@pytest.mark.parametrize("operation", ["generate", "list_models"])
+def test_provider_deadline_expires_even_while_bytes_keep_arriving(operation):
+    class TrickleStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            if operation == "generate":
+                yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            for _ in range(14):
+                await asyncio.sleep(0.1)
+                yield b": heartbeat\n\n" if operation == "generate" else b" "
+            if operation == "generate":
+                yield b"data: [DONE]\n\n"
+            else:
+                yield b'{"data":[{"id":"qwen-local"}]}'
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = TrickleStream()
+
+    async def handler(_request):
+        mime = "text/event-stream" if operation == "generate" else "application/json"
+        return httpx.Response(200, stream=stream, headers={"Content-Type": mime})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OpenAICompatibleModelAdapter(client, make_config(timeout_seconds=1))
+            with pytest.raises(ModelProviderUnavailable):
+                if operation == "generate":
+                    await adapter.generate(make_context())
+                else:
+                    await adapter.list_models()
+
+    asyncio.run(scenario())
+    assert stream.closed
+
+
 def test_adapter_does_not_send_authorization_when_endpoint_has_no_api_key():
     captured = {}
 

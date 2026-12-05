@@ -7,6 +7,7 @@ only typed assistant content plus non-secret provider/model identifiers.
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import ipaddress
 import json
@@ -153,13 +154,12 @@ class OpenAICompatibleModelAdapter:
         if self._config.api_key:
             headers["Authorization"] = f"Bearer {self._config.api_key}"
         endpoint = self._config.base_url.rstrip("/") + "/models"
+        timeout = float(self._config.timeout_seconds)
         try:
-            async with self._http_client.stream(
-                "GET",
-                endpoint,
-                headers=headers,
-                timeout=httpx.Timeout(float(self._config.timeout_seconds)),
-            ) as response:
+            async with (
+                asyncio.timeout(timeout),
+                self._http_client.stream("GET", endpoint, headers=headers, timeout=timeout) as response,
+            ):
                 response.raise_for_status()
                 body = bytearray()
                 async for chunk in response.aiter_bytes(chunk_size=16 * 1024):
@@ -185,7 +185,7 @@ class OpenAICompatibleModelAdapter:
             raise ModelProviderUnavailable(
                 "The configured Lila model provider is temporarily unavailable"
             ) from None
-        except httpx.HTTPError:
+        except (httpx.HTTPError, TimeoutError):
             raise ModelProviderUnavailable(
                 "The configured Lila model provider is temporarily unavailable"
             ) from None
@@ -271,14 +271,14 @@ class OpenAICompatibleModelAdapter:
             "messages": self._messages(context),
             "stream": True,
         }
+        timeout = float(self._config.timeout_seconds)
         try:
-            async with self._http_client.stream(
-                "POST",
-                self._endpoint,
-                json=body,
-                headers=headers,
-                timeout=httpx.Timeout(float(self._config.timeout_seconds)),
-            ) as response:
+            async with (
+                asyncio.timeout(timeout),
+                self._http_client.stream(
+                    "POST", self._endpoint, json=body, headers=headers, timeout=timeout,
+                ) as response,
+            ):
                 response.raise_for_status()
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 is_event_stream = content_type == "text/event-stream"
@@ -318,7 +318,7 @@ class OpenAICompatibleModelAdapter:
             raise ModelProviderUnavailable(
                 "The configured Lila model provider is temporarily unavailable"
             ) from None
-        except httpx.HTTPError:
+        except (httpx.HTTPError, TimeoutError):
             # Transport, timeout, and protocol failures are transient from the
             # application's perspective. Keep their diagnostics private.
             raise ModelProviderUnavailable(

@@ -274,3 +274,9 @@ Both turn routes now check for an existing explicitly selected request in SQLite
 The Core integration tests send a turn over the local provider connection, stop the provider, restart Core against the same encrypted database, and replay the response via JSON and SSE. The fixture records one catalog request and one inference request for each completed turn. The earlier descriptions of catalog refresh during replay refer to the prior route ordering.
 
 The full backend suite with the real local Qwen runtime enabled reported 159 passed and 1 skipped on Windows. The llama.cpp log reported cancellation of the generation and release of its slot.
+
+### Provider deadline
+
+`LILA_PROVIDER_TIMEOUT_SECONDS` bounds each catalog request and each generation request from start through response consumption. Individual HTTP operations have the same limit. Regular SSE heartbeats or small response chunks do not extend the overall deadline. An expired request closes the upstream response and follows the existing sanitized unavailable path. Any provisional text stays out of durable history.
+
+The deadline regressions exercise both catalog and chat responses that keep sending bytes past a one-second limit. The complete backend run on Windows with the real local Qwen runtime reported 161 passed and 1 skipped.
