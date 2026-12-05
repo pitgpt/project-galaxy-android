@@ -783,7 +783,7 @@ class SqliteLilaStore:
             raise ValueError("idempotent response conversation does not match the request")
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message
+            principal_id, conversation_id, idempotency_key, user_message, model_id
         )
         response_payload = bytearray(validated_response.model_dump_json().encode("utf-8"))
         try:
