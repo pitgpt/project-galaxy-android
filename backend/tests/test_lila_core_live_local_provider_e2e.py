@@ -365,3 +365,47 @@ def test_configured_local_provider_failure_is_sanitized_without_fallback(tmp_pat
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+
+def test_streaming_selected_model_idempotency_replay_skips_provider_calls(tmp_path):
+    LocalOpenAICompatibleProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        payload = {
+            "conversation_id": "idempotent-selected-model",
+            "message": "Повтори этот ответ безопасно",
+            "model_id": "secondary-local-model",
+        }
+        headers = {
+            "Authorization": "Bearer e2e-owner-token",
+            "Idempotency-Key": str(uuid4()),
+        }
+        with TestClient(app) as client:
+            first = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+            replay = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+
+        assert first.status_code == 200
+        assert replay.status_code == 200
+        replay_events = [
+            (frame.splitlines()[0][7:], json.loads(next(
+                line[6:] for line in frame.splitlines() if line.startswith("data: ")
+            )))
+            for frame in replay.text.strip().split("\\n\\n")
+        ]
+        completed = next(data["response"] for event, data in replay_events if event == "completed")
+        assert completed["text"] == "Local Lila reply"
+        assert completed["model_id"] == "secondary-local-model"
+        # Discovery + per-turn catalog validation + one inference for the first
+        # request only. An idempotent replay must not contact the provider again.
+        assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
+            "GET", "GET", "POST"
+        ]
+        assert LocalOpenAICompatibleProvider.requests[-1]["payload"]["model"] == "secondary-local-model"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
