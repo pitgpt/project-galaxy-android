@@ -13,13 +13,15 @@ import json
 import os
 import socket
 from threading import Event, Thread
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+import jwt
 import pytest
 import uvicorn
-from fastapi import HTTPException
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
@@ -31,11 +33,50 @@ STORE_KEY = bytes.fromhex(
 )
 
 
-class LiveLocalAuthenticator:
-    def authenticate(self, token):
-        if token not in {"live-local-test-owner", "another-owner"}:
-            raise HTTPException(status_code=401, detail="Invalid or expired access token")
-        return token
+@pytest.fixture
+def signed_auth():
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_key = jwt.algorithms.ECAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    public_key.update(kid="local-test-key", alg="ES256", use="sig")
+    jwks = json.dumps({"keys": [public_key]}).encode("utf-8")
+
+    class JwksHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/.well-known/jwks.json":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(jwks)))
+            self.end_headers()
+            self.wfile.write(jwks)
+
+        def log_message(self, _format, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), JwksHandler) as server:
+        issuer = f"http://127.0.0.1:{server.server_port}"
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def configured(settings):
+            return replace(
+                settings, auth_issuer=issuer, auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            )
+
+        def headers(subject="live-local-test-owner", audience="galaxy-live-local"):
+            now = int(time.time())
+            token = jwt.encode(
+                {"iss": issuer, "aud": audience, "sub": subject, "iat": now, "exp": now + 300},
+                private_key, algorithm="ES256", headers={"kid": "local-test-key"},
+            )
+            return {"Authorization": f"Bearer {token}"}
+
+        try:
+            yield configured, headers
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)
 
 
 def _settings(tmp_path, base_url, model_id, api_key=None):
@@ -118,24 +159,25 @@ def stalled_provider(tmp_path):
             worker.join(timeout=2)
 
 
-def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(live_settings):
+def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
+    live_settings, signed_auth,
+):
+    configure_auth, authorization = signed_auth
+    live_settings = configure_auth(live_settings)
     model_id = live_settings.lila_provider_model_id
-    app = create_app(settings=live_settings, authenticator=LiveLocalAuthenticator())
+    app = create_app(settings=live_settings)
     payload = {
         "conversation_id": "live-local-" + uuid4().hex,
         "message": "Reply briefly in Russian: локальный сервер модели работает.",
         "model_id": model_id,
     }
     headers = {
-        "Authorization": "Bearer live-local-test-owner",
+        **authorization(),
         "Idempotency-Key": str(uuid4()),
     }
 
     with TestClient(app) as client:
-        catalog = client.get(
-            "/v1/lila/models",
-            headers={"Authorization": "Bearer live-local-test-owner"},
-        )
+        catalog = client.get("/v1/lila/models", headers=authorization())
         assert catalog.status_code == 200
         assert model_id in {entry["id"] for entry in catalog.json()["models"]}
 
@@ -154,7 +196,7 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(l
         if provider_key:
             assert provider_key not in response.text
 
-    restarted = create_app(settings=live_settings, authenticator=LiveLocalAuthenticator())
+    restarted = create_app(settings=live_settings)
     history_path = f"/v1/lila/conversations/{payload['conversation_id']}/messages"
     with TestClient(restarted) as client:
         history = client.get(history_path, headers=headers)
@@ -166,18 +208,22 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(l
         assert messages[1]["provider_id"] == "live-local"
         assert messages[1]["model_id"] == model_id
 
-        other = client.get(history_path, headers={"Authorization": "Bearer another-owner"})
+        other = client.get(history_path, headers=authorization("another-owner"))
         assert other.status_code == 200
         assert other.json()["messages"] == []
 
 
 @pytest.mark.parametrize("provider_case", ["stalled_provider", "live_settings"])
-def test_disconnecting_from_core_closes_local_stream_without_committing(request, provider_case):
+def test_disconnecting_from_core_closes_local_stream_without_committing(
+    request, provider_case, signed_auth,
+):
     configured = request.getfixturevalue(provider_case)
     if provider_case == "stalled_provider":
         settings, peer_closed = configured
     else:
         settings, peer_closed = configured, None
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(settings)
 
     async def run():
         upstream_turns = []
@@ -193,11 +239,7 @@ def test_disconnecting_from_core_closes_local_stream_without_committing(request,
             listener = stack.enter_context(socket.socket())
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-            app = create_app(
-                settings=settings,
-                authenticator=LiveLocalAuthenticator(),
-                http_client=upstream,
-            )
+            app = create_app(settings=settings, http_client=upstream)
             server = uvicorn.Server(uvicorn.Config(app, lifespan="on", access_log=False))
             task = asyncio.create_task(server.serve(sockets=[listener]))
             try:
@@ -213,7 +255,7 @@ def test_disconnecting_from_core_closes_local_stream_without_committing(request,
                     "message": "Write a detailed 1,000-word story in English about a lighthouse keeper.",
                 }
                 headers = {
-                    "Authorization": "Bearer live-local-test-owner",
+                    **authorization(),
                     "Idempotency-Key": str(uuid4()),
                 }
                 async with httpx.AsyncClient(
@@ -254,18 +296,17 @@ def test_disconnecting_from_core_closes_local_stream_without_committing(request,
     asyncio.run(run())
 
 
-def test_local_provider_read_timeout_does_not_commit_partial_output(stalled_provider):
+def test_local_provider_read_timeout_does_not_commit_partial_output(stalled_provider, signed_auth):
     settings, peer_closed = stalled_provider
-    app = create_app(
-        settings=replace(settings, lila_provider_timeout_seconds=1),
-        authenticator=LiveLocalAuthenticator(),
-    )
-    headers = {
-        "Authorization": "Bearer live-local-test-owner",
-        "Idempotency-Key": str(uuid4()),
-    }
+    configure_auth, authorization = signed_auth
+    app = create_app(settings=configure_auth(replace(settings, lila_provider_timeout_seconds=1)))
+    key = str(uuid4())
+    headers = {**authorization(), "Idempotency-Key": key}
     payload = {"conversation_id": "read-timeout", "message": "Read-timeout regression"}
     with TestClient(app) as client:
+        bad_auth = {**authorization(audience="another-service"), "Idempotency-Key": key}
+        denied = client.post("/v1/lila/turns/stream", headers=bad_auth, json=payload)
+        assert denied.status_code == 401
         response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
         assert response.status_code == 200
         assert "event: delta" in response.text

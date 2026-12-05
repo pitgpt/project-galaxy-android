@@ -250,7 +250,7 @@ The tests in `backend/tests/test_lila_core_configured_local_provider_e2e.py` acc
 
 The live tests check model discovery, explicit selection, streaming and history through the public API after Core restarts. A second owner sees an empty conversation. The cancellation test closes a real HTTP connection to Core after the first delta. Core cancels its upstream request and waits for cleanup even when the response scope has been cancelled. Neither client disconnect nor upstream read timeout publishes a partial turn. A cancelled request stays reserved because inference may already have run. Retrying its key does not start another generation.
 
-Local acceptance on Windows with llama.cpp build b12631 and the installed Qwen 3.5 9B GGUF passed all four cases, including the two opt-in tests. The llama.cpp log confirmed cancellation and release of its generation slot. Ollama and LM Studio require separate live runs.
+The tests exercise the normal Core JWT verifier with ES256 tokens and an ephemeral loopback JWKS issuer. They use distinct signed owner subjects and assert that Core rejects a signed token with a different audience. Local acceptance on Windows with llama.cpp build b12631 and the installed Qwen 3.5 9B GGUF passed all four cases, including the two opt-in tests. The full backend run reported 159 passed and 1 skipped. The llama.cpp log confirmed cancellation and release of its generation slot. Ollama, LM Studio and the deployed identity provider require separate live runs.
 
 
 
