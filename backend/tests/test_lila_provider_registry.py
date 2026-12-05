@@ -869,6 +869,7 @@ def test_turn_uses_selected_owner_provider_model_and_replays_without_second_gene
 def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provider(tmp_path):
     outbound = []
     factory_calls = []
+    fail_local_generation = False
 
     async def handler(request):
         if request.method == "GET":
@@ -876,6 +877,8 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
             return httpx.Response(200, json={"data": [{"id": "cloud-model"}, {"id": "local-model"}]})
         payload = json.loads(request.content)
         outbound.append(("POST", request.url.path, request.headers.get("authorization"), payload["model"]))
+        if fail_local_generation and payload["model"] == "local-model":
+            raise httpx.ConnectError("local provider is unavailable", request=request)
         response_text = (
             "Ответ облачной модели"
             if payload["model"] == "cloud-model"
@@ -934,6 +937,21 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
             headers={**auth(), "Idempotency-Key": "f4b8dd5d-8d30-41d3-a6ec-34085fbe0602"},
             json={"conversation_id": conversation_id, "message": "Второй вопрос"},
         )
+        fail_local_generation = True
+        failed_local = client.post(
+            "/v1/lila/turns",
+            headers={**auth(), "Idempotency-Key": "c36f8d62-67e0-4c57-a44b-2acd6394629a"},
+            json={"conversation_id": conversation_id, "message": "Третий вопрос"},
+        )
+        history_after_failure = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=auth()
+        )
+        fail_local_generation = False
+        retried_local = client.post(
+            "/v1/lila/turns",
+            headers={**auth(), "Idempotency-Key": "c36f8d62-67e0-4c57-a44b-2acd6394629a"},
+            json={"conversation_id": conversation_id, "message": "Третий вопрос"},
+        )
         final_history = client.get(
             f"/v1/lila/conversations/{conversation_id}/messages", headers=auth()
         )
@@ -941,17 +959,28 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
     assert cloud.status_code == local.status_code == 200
     assert selected_cloud.status_code == selected_local.status_code == 200
     assert first.status_code == second.status_code == 200, (first.text, second.text)
+    assert failed_local.status_code == 503
+    assert failed_local.headers["X-Lila-Retry-Safe"] == "true"
+    assert "provider-secret-value" not in failed_local.text
+    assert "local-provider-secret" not in failed_local.text
+    assert retried_local.status_code == 200
     assert history_before_switch.status_code == history_after_switch.status_code == 200
     assert [item["content"] for item in history_before_switch.json()["messages"]] == [
         "Первый вопрос", "Ответ облачной модели"
     ]
     assert history_after_switch.json()["messages"] == history_before_switch.json()["messages"]
+    assert [item["content"] for item in history_after_failure.json()["messages"]] == [
+        "Первый вопрос", "Ответ облачной модели", "Второй вопрос", "Ответ локальной модели"
+    ]
     assert second.json()["text"] == "Ответ локальной модели"
     assert second.json()["provider_id"] == "local-main"
     assert second.json()["model_id"] == "local-model"
+    assert retried_local.json()["text"] == "Ответ локальной модели"
+    assert retried_local.json()["provider_id"] == "local-main"
     messages = final_history.json()["messages"]
     assert [item["content"] for item in messages] == [
-        "Первый вопрос", "Ответ облачной модели", "Второй вопрос", "Ответ локальной модели"
+        "Первый вопрос", "Ответ облачной модели", "Второй вопрос", "Ответ локальной модели",
+        "Третий вопрос", "Ответ локальной модели",
     ]
     assert [(item["provider_id"], item["model_id"]) for item in messages if item["role"] == "assistant"] == [
         ("cloud-main", "cloud-model"),
@@ -962,10 +991,17 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
         ("POST", "/v1/chat/completions"),
         ("GET", "/v1/models"),
         ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/chat/completions"),
+    ]
+    assert [item[3] for item in outbound if item[0] == "POST"] == [
+        "cloud-model", "local-model", "local-model", "local-model"
     ]
     assert factory_calls == [
         ("cloud", 30.0),
         ("cloud", 30.0),
+        ("local", 30.0),
+        ("local", 30.0),
         ("local", 30.0),
         ("local", 30.0),
     ]
