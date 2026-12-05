@@ -1,0 +1,342 @@
+"""Tkinter shell for the shared Lila Core; no credentials are written to disk."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+import uuid
+
+from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
+
+
+class LilaDesktopApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Lila — Galaxy")
+        self.root.geometry("920x700")
+        self.events: queue.Queue = queue.Queue()
+        self.client: LilaClient | None = None
+        self.conversation_id: str | None = None
+        self.providers: list[dict] = []
+        self.pending: tuple[str, str] | None = None
+        self._build()
+        self.root.after(75, self._drain_events)
+
+    def _build(self) -> None:
+        connection = ttk.LabelFrame(self.root, text="Подключение к Galaxy Core")
+        connection.pack(fill="x", padx=12, pady=(12, 6))
+        self.core_url = tk.StringVar(value="https://")
+        self.supabase_url = tk.StringVar(value="https://")
+        self.publishable_key = tk.StringVar()
+        self.email = tk.StringVar()
+        self.password = tk.StringVar()
+        fields = (
+            ("Core API", self.core_url, 0),
+            ("Supabase URL", self.supabase_url, 1),
+            ("Publishable / anon key", self.publishable_key, 2),
+            ("Email", self.email, 3),
+            ("Пароль", self.password, 4),
+        )
+        for label, variable, row in fields:
+            ttk.Label(connection, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
+            entry = ttk.Entry(connection, textvariable=variable, show="•" if row == 4 else "")
+            entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3)
+        connection.columnconfigure(1, weight=1)
+        self.connect_button = ttk.Button(connection, text="Войти и подключиться", command=self._connect)
+        self.connect_button.grid(row=0, column=2, rowspan=2, padx=8, pady=3)
+        self.status = tk.StringVar(value="Не подключено")
+        ttk.Label(connection, textvariable=self.status).grid(row=2, column=2, rowspan=3, padx=8)
+
+        model_row = ttk.Frame(self.root)
+        model_row.pack(fill="x", padx=12, pady=6)
+        ttk.Label(model_row, text="Провайдер / модель:").pack(side="left")
+        self.model_choice = tk.StringVar()
+        self.model_picker = ttk.Combobox(model_row, textvariable=self.model_choice, state="disabled")
+        self.model_picker.pack(side="left", fill="x", expand=True, padx=8)
+        self.model_picker.bind("<<ComboboxSelected>>", lambda _event: self._select_model())
+        self.refresh_button = ttk.Button(model_row, text="Обновить список", command=self._load_catalog, state="disabled")
+        self.refresh_button.pack(side="left")
+        self.memory_button = ttk.Button(model_row, text="Общая память", command=self._open_memory, state="disabled")
+        self.memory_button.pack(side="left", padx=(8, 0))
+
+        self.transcript = ScrolledText(self.root, wrap="word", state="disabled", font=("Segoe UI", 10))
+        self.transcript.pack(fill="both", expand=True, padx=12, pady=6)
+        input_row = ttk.Frame(self.root)
+        input_row.pack(fill="x", padx=12, pady=(6, 12))
+        self.message = tk.StringVar()
+        self.message_entry = ttk.Entry(input_row, textvariable=self.message, state="disabled")
+        self.message_entry.pack(side="left", fill="x", expand=True)
+        self.message_entry.bind("<Return>", lambda _event: self._send())
+        self.send_button = ttk.Button(input_row, text="Отправить", command=self._send, state="disabled")
+        self.send_button.pack(side="left", padx=(8, 0))
+        self.retry_button = ttk.Button(input_row, text="Повторить", command=self._retry, state="disabled")
+        self.retry_button.pack(side="left", padx=(8, 0))
+
+    def _connect(self) -> None:
+        self._busy(True, "Входим…")
+        fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
+        email, password = self.email.get(), self.password.get()
+
+        def work():
+            try:
+                client = LilaClient(ConnectionSettings(*fields))
+                session = client.login(email, password)
+                conversation_id = stable_conversation_id(session.user_id)
+                providers = client.list_providers()
+                selection = client.get_selected_model(conversation_id)
+                history = client.get_history(conversation_id)
+                self.events.put(("connected", client, conversation_id, providers, selection, history))
+            except Exception as error:
+                self.events.put(("failure", "Не удалось подключиться", _safe_message(error)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _load_catalog(self) -> None:
+        if not self.client:
+            return
+        self._busy(True, "Загружаю провайдеры…")
+        self._run_api("catalog", self.client.list_providers)
+
+    def _open_memory(self) -> None:
+        if not self.client:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Общая память Lila")
+        window.geometry("620x460")
+        query = tk.StringVar()
+        ttk.Label(window, text="Поиск по памяти этого аккаунта:").pack(anchor="w", padx=10, pady=(10, 4))
+        row = ttk.Frame(window)
+        row.pack(fill="x", padx=10)
+        search = ttk.Entry(row, textvariable=query)
+        search.pack(side="left", fill="x", expand=True)
+        results = tk.Listbox(window, activestyle="dotbox")
+        results.pack(fill="both", expand=True, padx=10, pady=10)
+        records: list[dict] = []
+
+        def display(found: list[dict]) -> None:
+            nonlocal records
+            if not window.winfo_exists():
+                return
+            records = found
+            results.delete(0, "end")
+            for item in records:
+                results.insert("end", item["content"])
+
+        def run_search() -> None:
+            search_query = query.get().strip()
+            if not search_query:
+                return
+            self.status.set("Ищу в общей памяти…")
+
+            def work():
+                try:
+                    found = self.client.search_memories(search_query)
+                    self.events.put(("memory_results", found, display))
+                except Exception as error:
+                    self.events.put(("failure", "Поиск памяти не выполнен", _safe_message(error)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def delete_selected() -> None:
+            selected = results.curselection()
+            if not selected:
+                return
+            item = records[selected[0]]
+            if not messagebox.askyesno("Удалить воспоминание?", "Воспоминание будет удалено из общей памяти аккаунта.", parent=window):
+                return
+
+            def work():
+                try:
+                    ok = self.client.delete_memory(item["memory_id"])
+                    if not ok:
+                        raise LilaApiError(None, "Core не подтвердил удаление воспоминания.")
+                    self.events.put(("memory_deleted", item["memory_id"], run_search))
+                except Exception as error:
+                    self.events.put(("failure", "Удаление не выполнено", _safe_message(error)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        ttk.Button(row, text="Искать", command=run_search).pack(side="left", padx=(8, 0))
+        ttk.Button(window, text="Удалить выбранное", command=delete_selected).pack(anchor="e", padx=10, pady=(0, 10))
+        search.bind("<Return>", lambda _event: run_search())
+
+    def _select_model(self) -> None:
+        if not self.client or not self.conversation_id:
+            return
+        selected = self._selected_provider()
+        if selected is None:
+            return
+        self._busy(True, "Сохраняю выбор модели…")
+        self._run_api(
+            "model_selected",
+            lambda: self.client.select_model(self.conversation_id, selected["provider_id"], selected["model_id"]),
+        )
+
+    def _run_api(self, event_name: str, action) -> None:
+        def work():
+            try:
+                self.events.put((event_name, action()))
+            except Exception as error:
+                self.events.put(("failure", "Запрос не выполнен", _safe_message(error)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _send(self) -> None:
+        if not self.client or not self.conversation_id or self.pending:
+            return
+        message = self.message.get().strip()
+        if not message:
+            return
+        self.pending = (message, str(uuid.uuid4()))
+        self.message.set("")
+        self._transcript("Вы", message)
+        self._submit_pending()
+
+    def _retry(self) -> None:
+        if self.pending:
+            self._submit_pending()
+
+    def _submit_pending(self) -> None:
+        assert self.client is not None and self.conversation_id is not None and self.pending is not None
+        message, key = self.pending
+        self._busy(True, "Лила отвечает…")
+        self._transcript("Лила", "")
+
+        def work():
+            try:
+                result = self.client.stream_turn(
+                    self.conversation_id,
+                    message,
+                    key,
+                    lambda text: self.events.put(("delta", text)),
+                )
+                history = self.client.get_history(self.conversation_id)
+                self.events.put(("turn_complete", result, history))
+            except Exception as error:
+                self.events.put(("turn_failed", _safe_message(error)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _drain_events(self) -> None:
+        try:
+            while True:
+                event = self.events.get_nowait()
+                name = event[0]
+                if name == "connected":
+                    _, self.client, self.conversation_id, providers, selection, history = event
+                    self.password.set("")
+                    self.providers = providers
+                    self._render_history(history)
+                    self._set_providers(providers)
+                    if selection.get("selected"):
+                        for item in providers:
+                            if item["provider_id"] == selection.get("provider_id") and item["model_id"] == selection.get("model_id"):
+                                self.model_choice.set(_provider_label(item))
+                                break
+                    else:
+                        self.model_choice.set("По умолчанию Core")
+                    self.refresh_button.configure(state="normal")
+                    self.memory_button.configure(state="normal")
+                    self.model_picker.configure(state="readonly" if providers else "disabled")
+                    self.message_entry.configure(state="normal")
+                    self.send_button.configure(state="normal")
+                    self._busy(False, "Подключено")
+                elif name == "catalog":
+                    self.providers = event[1]
+                    self._set_providers(self.providers)
+                    self.model_picker.configure(state="readonly" if self.providers else "disabled")
+                    self._busy(False, "Список обновлён")
+                elif name == "memory_results":
+                    _, found, display = event
+                    display(found)
+                    self.status.set(f"В памяти найдено: {len(found)}")
+                elif name == "memory_deleted":
+                    _, _memory_id, refresh = event
+                    refresh()
+                    self.status.set("Воспоминание удалено из общей памяти")
+                elif name == "model_selected":
+                    self._busy(False, "Выбор модели сохранён для общего диалога")
+                elif name == "delta":
+                    self._append_delta(event[1])
+                elif name == "turn_complete":
+                    _, _result, history = event
+                    self.pending = None
+                    self.retry_button.configure(state="disabled")
+                    self._render_history(history)
+                    self._busy(False, "Ответ сохранён в истории")
+                elif name == "turn_failed":
+                    self.retry_button.configure(state="normal")
+                    self._busy(False, "Ошибка. Повтор доступен с тем же ключом")
+                    messagebox.showerror("Lila Core", event[1])
+                elif name == "failure":
+                    _, title, detail = event
+                    self._busy(False, "Ошибка соединения")
+                    messagebox.showerror(title, detail)
+        except queue.Empty:
+            pass
+        self.root.after(75, self._drain_events)
+
+    def _selected_provider(self):
+        value = self.model_choice.get()
+        for item in self.providers:
+            if value == _provider_label(item):
+                return item
+        return None
+
+    def _set_providers(self, providers: list[dict]) -> None:
+        values = [_provider_label(item) for item in providers]
+        self.model_picker.configure(values=values)
+
+    def _render_history(self, history: list[dict]) -> None:
+        self.transcript.configure(state="normal")
+        self.transcript.delete("1.0", "end")
+        for item in history:
+            self.transcript.insert("end", f"{'Вы' if item.get('role') == 'user' else 'Лила'}\n{item.get('content', '')}\n\n")
+        self.transcript.configure(state="disabled")
+        self.transcript.see("end")
+
+    def _transcript(self, speaker: str, content: str) -> None:
+        self.transcript.configure(state="normal")
+        self.transcript.insert("end", f"{speaker}\n{content}")
+        if content:
+            self.transcript.insert("end", "\n\n")
+        self.transcript.configure(state="disabled")
+        self.transcript.see("end")
+
+    def _append_delta(self, content: str) -> None:
+        self.transcript.configure(state="normal")
+        self.transcript.insert("end", content)
+        self.transcript.configure(state="disabled")
+        self.transcript.see("end")
+
+    def _busy(self, busy: bool, text: str) -> None:
+        self.status.set(text)
+        if self.client is None:
+            self.connect_button.configure(state="disabled" if busy else "normal")
+        self.send_button.configure(state="disabled" if busy or self.pending else "normal")
+        self.model_picker.configure(state="disabled" if busy or not self.providers else "readonly")
+
+
+def _provider_label(item: dict) -> str:
+    return f"{item['provider_id']} — {item['provider_type']} — {item['model_id']}"
+
+
+def _safe_message(error: Exception) -> str:
+    if isinstance(error, LilaApiError):
+        return error.detail[:300]
+    if isinstance(error, ValueError):
+        return str(error)[:300]
+    return "Не удалось выполнить запрос. Проверь настройки и состояние Core."
+
+
+def main() -> None:
+    root = tk.Tk()
+    LilaDesktopApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,309 @@
+"""Small standard-library client for the authenticated Lila Core API."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Callable, Iterator
+from urllib.parse import urlsplit
+
+
+MAX_JSON_BYTES = 1_048_576
+MAX_SSE_LINE_BYTES = 262_144
+CHARACTER_ID = "galaxy.default"
+
+
+@dataclass(frozen=True)
+class ConnectionSettings:
+    core_url: str
+    supabase_url: str
+    publishable_key: str = field(repr=False)
+
+    def validated(self) -> "ConnectionSettings":
+        core = _validate_url(self.core_url, "Core URL", allow_path=True)
+        auth = _validate_url(self.supabase_url, "Supabase URL", allow_path=False)
+        key = self.publishable_key.strip()
+        if not key or len(key) > 4096 or any(ord(char) < 32 for char in key):
+            raise ValueError("Укажи корректный публичный Supabase key.")
+        if key.startswith("sb_secret_") or not (
+            key.startswith("sb_publishable_") or _is_legacy_anon_jwt(key)
+        ):
+            raise ValueError("Разрешён только Supabase publishable key или legacy anon key.")
+        return ConnectionSettings(core, auth, key)
+
+
+@dataclass(frozen=True)
+class AuthSession:
+    access_token: str = field(repr=False)
+    user_id: str
+
+
+class LilaApiError(Exception):
+    def __init__(self, status: int | None, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _validate_url(value: str, label: str, *, allow_path: bool) -> str:
+    candidate = value.strip().rstrip("/")
+    parsed = urlsplit(candidate)
+    if (
+        len(candidate) > 2048
+        or parsed.scheme not in {"https", "http"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or (not allow_path and parsed.path not in {"", "/"})
+    ):
+        raise ValueError(f"{label} должен быть безопасным URL без учётных данных и параметров.")
+    try:
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"{label} содержит некорректный порт.") from None
+    if parsed.scheme == "http" and parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(f"{label}: HTTP разрешён только для localhost.")
+    if parsed.hostname.lower() in {"invalid"} or parsed.hostname.lower().endswith(".invalid"):
+        raise ValueError(f"{label} указывает на тестовый placeholder-домен.")
+    return candidate
+
+
+def _is_legacy_anon_jwt(value: str) -> bool:
+    parts = value.split(".")
+    if len(parts) != 3 or not all(parts):
+        return False
+    try:
+        import base64
+
+        header = json.loads(base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4)))
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        signature = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
+        return bool(signature) and header.get("typ") == "JWT" and header.get("alg") == "HS256" and claims.get("role") == "anon"
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def owner_partition_key(user_id: str) -> str:
+    """Match Galaxy Android's ownerPartitionKey (first 16 SHA-256 bytes)."""
+    if not user_id or len(user_id) > 128:
+        raise ValueError("Некорректный идентификатор владельца.")
+    return hashlib.sha256(user_id.encode("utf-8")).digest()[:16].hex()
+
+
+def stable_conversation_id(user_id: str, character_id: str = CHARACTER_ID) -> str:
+    """Match Android's stableLilaConversationId for a signed-in owner."""
+    if not character_id or len(character_id) > 128:
+        raise ValueError("Некорректный идентификатор персонажа.")
+    owner_key = owner_partition_key(user_id)
+    digest = hashlib.sha256(f"lila-conversation-v1\0{owner_key}\0{character_id}".encode("utf-8")).digest()
+    raw = bytearray(digest[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x50
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(raw)))
+
+
+def iter_sse_events(response) -> Iterator[tuple[str, dict]]:
+    """Read bounded Server-Sent Events, supporting CRLF and multi-line data."""
+    event_type = "message"
+    data: list[str] = []
+    total = 0
+    for raw_line in response:
+        total += len(raw_line)
+        if len(raw_line) > MAX_SSE_LINE_BYTES or total > MAX_JSON_BYTES:
+            raise LilaApiError(None, "Ответ Core превысил допустимый размер.")
+        line = raw_line.decode("utf-8", errors="strict").rstrip("\r\n")
+        if not line:
+            if data:
+                try:
+                    payload = json.loads("\n".join(data))
+                except json.JSONDecodeError:
+                    raise LilaApiError(None, "Core прислал некорректное потоковое событие.") from None
+                if isinstance(payload, dict):
+                    yield event_type, payload
+            event_type, data, total = "message", [], 0
+        elif line.startswith(":"):
+            continue
+        elif line.startswith("event:"):
+            event_type = line[6:].strip() or "message"
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip())
+    if data:
+        try:
+            payload = json.loads("\n".join(data))
+        except json.JSONDecodeError:
+            raise LilaApiError(None, "Core прислал некорректное потоковое событие.") from None
+        if isinstance(payload, dict):
+            yield event_type, payload
+
+
+class LilaClient:
+    def __init__(
+        self,
+        settings: ConnectionSettings,
+        *,
+        opener: Callable = urllib.request.urlopen,
+    ):
+        self.settings = settings.validated()
+        self._opener = opener
+        self.session: AuthSession | None = None
+
+    def login(self, email: str, password: str) -> AuthSession:
+        if not email.strip() or not password:
+            raise LilaApiError(None, "Укажи email и пароль.")
+        body = json.dumps({"email": email.strip(), "password": password}).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.settings.supabase_url}/auth/v1/token?grant_type=password",
+            data=body,
+            headers={"apikey": self.settings.publishable_key, "Content-Type": "application/json"},
+            method="POST",
+        )
+        payload = self._read_json(request, auth_error=True)
+        access_token = payload.get("access_token")
+        user = payload.get("user")
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if not isinstance(access_token, str) or not access_token or not isinstance(user_id, str):
+            raise LilaApiError(None, "Supabase не вернул действительную сессию.")
+        self.session = AuthSession(access_token, user_id)
+        return self.session
+
+    def _api_request(self, method: str, path: str, payload: dict | None = None):
+        if self.session is None:
+            raise LilaApiError(401, "Сначала войди в аккаунт Galaxy.")
+        body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Authorization": f"Bearer {self.session.access_token}", "Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return urllib.request.Request(self.settings.core_url + path, data=body, headers=headers, method=method)
+
+    def _read_json(self, request, *, auth_error: bool = False) -> dict:
+        try:
+            with self._opener(request, timeout=30) as response:
+                raw = response.read(MAX_JSON_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            detail = "Вход не выполнен. Проверь адрес Supabase и данные аккаунта." if auth_error else _error_detail(error)
+            raise LilaApiError(error.code, detail) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise LilaApiError(None, "Не удалось подключиться к сервису. Проверь соединение и адрес.") from None
+        if len(raw) > MAX_JSON_BYTES:
+            raise LilaApiError(None, "Ответ сервиса превысил допустимый размер.")
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise LilaApiError(None, "Сервис вернул некорректный ответ.") from None
+        if not isinstance(value, dict):
+            raise LilaApiError(None, "Сервис вернул некорректный ответ.")
+        return value
+
+    def list_providers(self) -> list[dict]:
+        value = self._read_json(self._api_request("GET", "/v1/lila/providers"))
+        providers = value.get("providers")
+        if not isinstance(providers, list) or len(providers) > 20:
+            raise LilaApiError(None, "Core вернул некорректный список провайдеров.")
+        result = []
+        for item in providers:
+            if not isinstance(item, dict):
+                continue
+            provider_id, model_id = item.get("provider_id"), item.get("model_id")
+            if item.get("enabled") and isinstance(provider_id, str) and isinstance(model_id, str):
+                result.append({"provider_id": provider_id, "model_id": model_id, "provider_type": item.get("provider_type")})
+        return result
+
+    def get_selected_model(self, conversation_id: str) -> dict:
+        path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/model"
+        return self._read_json(self._api_request("GET", path))
+
+    def select_model(self, conversation_id: str, provider_id: str, model_id: str) -> dict:
+        path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/model"
+        return self._read_json(self._api_request("PUT", path, {"provider_id": provider_id, "model_id": model_id}))
+
+    def get_history(self, conversation_id: str) -> list[dict]:
+        path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/messages?limit=20"
+        payload = self._read_json(self._api_request("GET", path))
+        messages = payload.get("messages")
+        if payload.get("conversation_id") != conversation_id or not isinstance(messages, list) or len(messages) > 20:
+            raise LilaApiError(None, "Core вернул некорректную историю диалога.")
+        return messages
+
+    def search_memories(self, query: str, limit: int = 8) -> list[dict]:
+        value = query.strip()
+        if not value or len(value) > 512 or not 1 <= limit <= 20:
+            raise ValueError("Введи запрос от 1 до 512 символов.")
+        path = "/v1/lila/memories/search?" + urllib.parse.urlencode({"query": value, "limit": limit})
+        payload = self._read_json(self._api_request("GET", path))
+        memories = payload.get("memories")
+        if not isinstance(memories, list) or len(memories) > 20:
+            raise LilaApiError(None, "Core вернул некорректный список воспоминаний.")
+        return [item for item in memories if isinstance(item, dict) and isinstance(item.get("memory_id"), str) and isinstance(item.get("content"), str)]
+
+    def delete_memory(self, memory_id: str) -> bool:
+        if not memory_id or len(memory_id) > 128:
+            raise ValueError("Некорректный идентификатор воспоминания.")
+        path = "/v1/lila/memories/" + urllib.parse.quote(memory_id, safe="")
+        payload = self._read_json(self._api_request("DELETE", path))
+        return payload.get("memory_id") == memory_id and payload.get("deleted") is True
+
+    def stream_turn(
+        self,
+        conversation_id: str,
+        message: str,
+        idempotency_key: str,
+        on_delta: Callable[[str], None],
+    ) -> dict:
+        try:
+            parsed_key = uuid.UUID(idempotency_key)
+        except (ValueError, AttributeError):
+            parsed_key = None
+        if parsed_key is None or str(parsed_key) != idempotency_key.lower():
+            raise ValueError("Idempotency key must be a UUID")
+        request = self._api_request(
+            "POST",
+            "/v1/lila/turns/stream",
+            {"conversation_id": conversation_id, "message": message},
+        )
+        request.add_header("Accept", "text/event-stream")
+        request.add_header("Idempotency-Key", idempotency_key)
+        try:
+            response = self._opener(request, timeout=130)
+        except urllib.error.HTTPError as error:
+            raise LilaApiError(error.code, _error_detail(error)) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise LilaApiError(None, "Соединение оборвалось. Повтори отправку тем же ключом.") from None
+        with response:
+            for event, payload in iter_sse_events(response):
+                if event == "delta":
+                    delta = payload.get("text")
+                    if isinstance(delta, str):
+                        on_delta(delta)
+                elif event == "error":
+                    detail = payload.get("detail")
+                    raise LilaApiError(payload.get("status"), detail if isinstance(detail, str) else "Core не смог обработать сообщение.")
+                elif event == "completed":
+                    result = payload.get("response")
+                    if (
+                        not isinstance(result, dict)
+                        or result.get("conversation_id") != conversation_id
+                        or not isinstance(result.get("text"), str)
+                    ):
+                        raise LilaApiError(None, "Core вернул некорректный результат диалога.")
+                    return result
+        raise LilaApiError(None, "Поток завершился до подтверждения сохранённого ответа. Повтори отправку тем же ключом.")
+
+
+def _error_detail(error: urllib.error.HTTPError) -> str:
+    try:
+        raw = error.read(8192)
+        payload = json.loads(raw.decode("utf-8"))
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, str) and 0 < len(detail) <= 300:
+            return detail
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return f"Core отклонил запрос (HTTP {error.code})."
