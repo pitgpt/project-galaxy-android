@@ -305,3 +305,63 @@ def test_json_turn_uses_selected_catalog_model_through_production_composition(tm
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+
+class UnavailableLocalProvider(LocalOpenAICompatibleProvider):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.__class__.requests.append({
+            "method": "POST",
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+            "payload": json.loads(body),
+        })
+        payload = b'{"error":"private local runtime diagnostic; provider-e2e-secret"}'
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def test_configured_local_provider_failure_is_sanitized_without_fallback(tmp_path):
+    UnavailableLocalProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), UnavailableLocalProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        payload = {
+            "conversation_id": "local-provider-failure-no-fallback",
+            "message": "Use only the configured local model",
+            "model_id": "secondary-local-model",
+        }
+        headers = {
+            "Authorization": "Bearer e2e-owner-token",
+            "Idempotency-Key": str(uuid4()),
+        }
+        with TestClient(app) as client:
+            response = client.post("/v1/lila/turns", headers=headers, json=payload)
+
+        assert response.status_code == 503
+        assert response.json() == {
+            "detail": "Lila model provider is temporarily unavailable"
+        }
+        assert "provider-e2e-secret" not in response.text
+        assert "private local runtime diagnostic" not in response.text
+
+        # The configured endpoint receives catalog validation and one inference request.
+        # No retry or alternate/cloud provider request is made by Core.
+        assert [item["method"] for item in UnavailableLocalProvider.requests] == [
+            "GET", "POST"
+        ]
+        catalog, inference = UnavailableLocalProvider.requests
+        assert catalog["path"] == "/v1/models"
+        assert inference["path"] == "/v1/chat/completions"
+        assert inference["payload"]["model"] == "secondary-local-model"
+        assert inference["authorization"] == "Bearer provider-e2e-secret"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
