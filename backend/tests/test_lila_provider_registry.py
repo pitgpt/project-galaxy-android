@@ -874,7 +874,7 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
         if request.method == "GET":
             outbound.append(("GET", request.url.path, request.headers.get("authorization")))
             return httpx.Response(200, json={"data": [{"id": "cloud-model"}, {"id": "local-model"}]})
-        payload = request.json()
+        payload = json.loads(request.content)
         outbound.append(("POST", request.url.path, request.headers.get("authorization"), payload["model"]))
         response_text = (
             "Ответ облачной модели"
@@ -940,7 +940,7 @@ def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provid
 
     assert cloud.status_code == local.status_code == 200
     assert selected_cloud.status_code == selected_local.status_code == 200
-    assert first.status_code == second.status_code == 200
+    assert first.status_code == second.status_code == 200, (first.text, second.text)
     assert history_before_switch.status_code == history_after_switch.status_code == 200
     assert [item["content"] for item in history_before_switch.json()["messages"]] == [
         "Первый вопрос", "Ответ облачной модели"
