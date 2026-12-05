@@ -125,7 +125,7 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
             assert catalog.status_code == 200
             assert catalog.json() == {
                 "provider_id": "local-e2e",
-                "models": ["local-fixture-model", "secondary-local-model"],
+                "models": [{"id": "local-fixture-model"}, {"id": "secondary-local-model"}],
             }
             assert "provider-e2e-secret" not in catalog.text
             catalog_request = LocalOpenAICompatibleProvider.requests[0]
