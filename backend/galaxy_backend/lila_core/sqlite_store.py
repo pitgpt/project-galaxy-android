@@ -721,20 +721,18 @@ class SqliteLilaStore:
         owner_key = self._owner_key(principal_id)
         conversation_key = self._resource_key("conversation", conversation_id, 128)
         request_key = self._resource_key("turn", idempotency_key, 128)
-        digest = hmac.new(
-            self._index_key,
-            b"lila-idempotency-request-v1"
-            + bytes((0,))
-            + owner_key.encode("ascii")
-            + bytes((0,))
-            + conversation_key.encode("ascii")
-            + bytes((0,))
-            + user_message.encode("utf-8")
-            + bytes((0,))
-            + (model_id if model_id is not None else "<configured-default>").encode("utf-8"),
+        selected = model_id if model_id is not None else "<configured-default>"
+        digest = self._sign_turn_request(
+            owner_key, conversation_key, f"{user_message}\0{selected}",
+        )
+        return owner_key, conversation_key, request_key, digest
+
+    def _sign_turn_request(self, owner_key: str, conversation_key: str, body: str) -> str:
+        message = "\0".join(("lila-idempotency-request-v1", owner_key, conversation_key, body))
+        return hmac.new(
+            self._index_key, message.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        return owner_key, conversation_key, request_key, digest
 
     async def reserve_idempotent_turn(
         self,
@@ -750,6 +748,13 @@ class SqliteLilaStore:
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
             principal_id, conversation_id, idempotency_key, user_message, model_id
         )
+        # Older stores did not include model selection in the signed request.
+        # Match those rows only for a default-model retry whose message cannot
+        # be mistaken for a model suffix in the newer encoding.
+        legacy_digest = (
+            self._sign_turn_request(owner_key, conversation_key, user_message)
+            if model_id is None and "\0" not in user_message else None
+        )
         return await asyncio.to_thread(
             self._reserve_idempotent_turn_sync,
             owner_key,
@@ -757,6 +762,7 @@ class SqliteLilaStore:
             request_key,
             digest,
             conversation_id,
+            legacy_digest,
         )
 
     def _reserve_idempotent_turn_sync(
@@ -766,6 +772,7 @@ class SqliteLilaStore:
         request_key: str,
         request_digest: str,
         conversation_id: str,
+        legacy_digest: str | None,
     ) -> CoreTurnResponse | None:
         cached: tuple[bytes, bytes] | None = None
         connection = self._connect()
@@ -788,10 +795,11 @@ class SqliteLilaStore:
                     connection.execute("COMMIT")
                     return None
 
-                if (
-                    row["conversation_key"] != conversation_key
-                    or not hmac.compare_digest(str(row["request_digest"]), request_digest)
-                ):
+                stored_digest = str(row["request_digest"])
+                digest_matches = hmac.compare_digest(stored_digest, request_digest) or (
+                    legacy_digest is not None and hmac.compare_digest(stored_digest, legacy_digest)
+                )
+                if row["conversation_key"] != conversation_key or not digest_matches:
                     raise IdempotencyKeyConflict(
                         "Idempotency key was already used for a different request"
                     )

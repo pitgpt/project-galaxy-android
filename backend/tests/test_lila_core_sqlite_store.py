@@ -1,5 +1,7 @@
 import asyncio
 from contextlib import closing
+import hashlib
+import hmac
 import os
 import shutil
 import sqlite3
@@ -695,6 +697,62 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
     assert page[0].provider_id is None and page[0].model_id is None
     assert page[1].provider_id == "cloud-primary"
     assert page[1].model_id == "model-a"
+
+
+def test_reopens_legacy_idempotency_rows_created_before_model_selection(tmp_path, monkeypatch):
+    database = tmp_path / "legacy-turns.sqlite3"
+    old_store = SqliteLilaStore(database, KEY)
+    material = old_store._idempotency_material
+
+    def legacy_material(principal_id, conversation_id, idempotency_key, user_message, model_id=None):
+        assert model_id is None
+        owner, conversation, request, _ = material(
+            principal_id, conversation_id, idempotency_key, user_message
+        )
+        # Reproduce the on-disk digest from the schema v3/v4 writer before
+        # model selection. Keep the actual encryption and SQL commit paths.
+        signed = "\0".join(("lila-idempotency-request-v1", owner, conversation, user_message))
+        digest = hmac.new(old_store._index_key, signed.encode("utf-8"), hashlib.sha256).hexdigest()
+        return owner, conversation, request, digest
+
+    turn = {
+        "principal_id": "legacy-owner",
+        "conversation_id": "legacy-turns",
+        "idempotency_key": "00000000-0000-4000-8000-000000000126",
+        "user_message": "Запрос до обновления",
+    }
+    pending = {**turn, "idempotency_key": "00000000-0000-4000-8000-000000000127"}
+    response = CoreTurnResponse(
+        conversation_id=turn["conversation_id"],
+        text="Сохранённый ответ",
+        provider_id="test-local",
+        model_id="old-default",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(old_store, "_idempotency_material", legacy_material)
+        assert run(old_store.reserve_idempotent_turn(**turn)) is None
+        assert run(old_store.reserve_idempotent_turn(**pending)) is None
+        run(old_store.complete_idempotent_turn(
+            **turn, assistant_message=response.text, response=response,
+        ))
+
+    reopened = SqliteLilaStore(database, KEY)
+    assert run(reopened.reserve_idempotent_turn(**turn)) == response
+    with pytest.raises(IdempotentTurnInProgress):
+        run(reopened.reserve_idempotent_turn(**pending))
+    with pytest.raises(IdempotencyKeyConflict):
+        run(reopened.reserve_idempotent_turn(**turn, model_id="old-default"))
+    with pytest.raises(IdempotencyKeyConflict):
+        run(reopened.reserve_idempotent_turn(**{**turn, "user_message": "Другой запрос"}))
+
+    explicit = {
+        **turn,
+        "idempotency_key": "00000000-0000-4000-8000-000000000128",
+        "user_message": "explicit selection",
+    }
+    assert run(reopened.reserve_idempotent_turn(**explicit, model_id="model-a")) is None
+    with pytest.raises(IdempotencyKeyConflict):
+        run(reopened.reserve_idempotent_turn(**{**explicit, "user_message": "explicit selection\0model-a"}))
 
 
 def test_provider_model_identity_is_persisted_with_assistant_history_after_restart(tmp_path):
