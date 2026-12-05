@@ -181,6 +181,10 @@ The encrypted SQLite backup publisher uses a same-directory temporary snapshot a
 
 A POSIX regression in `backend/tests/test_lila_core_sqlite_store.py` verifies that a dangling destination symlink is preserved, its target is not created, and the temporary backup is cleaned up. This is path-publication hardening only; it does not provide whole-store anti-rollback protection or an independent trusted checkpoint.
 
+On Windows, run Core as the account that owns the storage directory, or provision it with SYSTEM or Administrators as owner and grant the Core account access. The store rejects other owners, broader allow entries, and reparse points at the objects it checks. Keep the database and backup directories under an administrator-controlled local NTFS path. The backup operation rechecks the source directory and file permissions each time and requires a private destination directory on a filesystem that supports hard links.
+
+To validate recovery, copy the standalone snapshot into a separate private directory and open it with the same storage key. Check SQLite integrity and read known history, memory and idempotent replies with the expected owner. Keep the key available through the existing secret management process. Treat the live database and its SQLite sidecars as active files during backup.
+
 
 ## Exact-head backend CI refresh — 2026-12-05
 

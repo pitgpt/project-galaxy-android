@@ -23,7 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 from threading import Lock
-from typing import Sequence
+from typing import Callable, Sequence
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -59,18 +59,66 @@ def _check_private_directory(path: Path) -> None:
         raise RuntimeError("Lila database directory must be private to the service account")
 
 
-def _sid_is_private(sid: str, owner_sid: str) -> bool:
+def _sid_is_private(sid: str, owner_sid: str, service_sid: str | None = None) -> bool:
     sid = sid.upper()
     return (
         sid == owner_sid.upper()
+        or (service_sid is not None and sid == service_sid.upper())
         or sid in _WINDOWS_ADMINISTRATIVE_SIDS
         or sid in _WINDOWS_OWNER_SIDS
     )
 
 
+def _windows_process_user_sid(
+    sid_to_string: Callable[[ctypes.c_void_p], str | None],
+) -> str | None:
+    """Read TokenUser of the Core process."""
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_process = kernel32.GetCurrentProcess
+    get_process.argtypes = []
+    get_process.restype = ctypes.c_void_p
+    open_token = advapi32.OpenProcessToken
+    open_token.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+    ]
+    open_token.restype = ctypes.c_int
+    get_token_info = advapi32.GetTokenInformation
+    get_token_info.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    get_token_info.restype = ctypes.c_int
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+
+    token = ctypes.c_void_p()
+    if not open_token(get_process(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+        return None
+    try:
+        size = ctypes.c_uint32()
+        get_token_info(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        if not size.value:
+            return None
+        info = ctypes.create_string_buffer(size.value)
+        if not get_token_info(token, 1, info, size.value, ctypes.byref(size)):
+            return None
+        # TOKEN_USER begins with SID_AND_ATTRIBUTES, whose first field is PSID.
+        user_sid = ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p)).contents
+        return sid_to_string(user_sid) if user_sid else None
+    finally:
+        close_handle(token)
+
+
 def _windows_acl_is_private(path: Path) -> bool:
-    """Check the effective inherited DACL without changing existing permissions."""
+    """Check ownership and the inherited DACL without changing permissions."""
     if not _is_windows_platform():
+        return False
+    try:
+        if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    except OSError:
         return False
 
     class AclSizeInformation(ctypes.Structure):
@@ -135,6 +183,12 @@ def _windows_acl_is_private(path: Path) -> bool:
         owner_sid = sid_to_string(owner)
         if not owner_sid:
             return False
+        # An object owner can normally rewrite its DACL without an explicit ACE.
+        service_sid = _windows_process_user_sid(sid_to_string)
+        if not service_sid or (
+            owner_sid != service_sid and owner_sid not in _WINDOWS_ADMINISTRATIVE_SIDS
+        ):
+            return False
         acl_info = AclSizeInformation()
         if not get_acl_information(
             dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
@@ -158,7 +212,7 @@ def _windows_acl_is_private(path: Path) -> bool:
             sid_string = sid_to_string(sid)
             if not sid_string:
                 return False
-            if not _sid_is_private(sid_string, owner_sid):
+            if not _sid_is_private(sid_string, owner_sid, service_sid):
                 return False
     except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
         return False
@@ -236,6 +290,10 @@ class SqliteLilaStore:
         return connection
 
     def _backup_sync(self, destination: Path) -> None:
+        if _is_windows_platform():
+            # Initialization is cached; permissions may have changed since then.
+            _check_private_directory(self._path.parent)
+            _check_private_directory(self._path)
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _check_private_directory(destination.parent)
         if destination.exists():

@@ -13,6 +13,7 @@ on:
       - feature/lila-core-openai-compatible-composition
       - feature/lila-provider-model-discovery
       - feature/galaxy-lila-core-chat-client
+      - codex/lila-core-provider-streaming
     paths:
       - "backend/**"
       - ".github/workflows/lila-core-backend-ci.yml"
@@ -21,6 +22,7 @@ on:
       - "feature/lila-core-*"
     paths:
       - "backend/**"
+      - ".github/workflows/lila-core-backend-ci.yml"
 
 jobs:
   backend-test:
@@ -95,4 +97,4 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Exercise real Windows ACL enforcement and backup restore
-        run: python -m pytest -q tests/test_lila_core_sqlite_store.py -k windows_live_acl_backup_restore
+        run: python -m pytest -q tests/test_lila_core_sqlite_store.py -k windows
