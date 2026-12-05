@@ -151,8 +151,11 @@ def test_authenticated_production_composition_uses_real_local_provider_and_durab
             assert completed["model_id"] == "secondary-local-model"
             store = app.state.lila_store
 
-        assert len(LocalOpenAICompatibleProvider.requests) == 2
-        upstream = LocalOpenAICompatibleProvider.requests[1]
+        assert len(LocalOpenAICompatibleProvider.requests) == 3
+        turn_catalog_request = LocalOpenAICompatibleProvider.requests[1]
+        assert turn_catalog_request["method"] == "GET"
+        assert turn_catalog_request["path"] == "/v1/models"
+        upstream = LocalOpenAICompatibleProvider.requests[2]
         assert upstream["path"] == "/v1/chat/completions"
         assert upstream["authorization"] == "Bearer provider-e2e-secret"
         assert upstream["payload"]["model"] == "secondary-local-model"
