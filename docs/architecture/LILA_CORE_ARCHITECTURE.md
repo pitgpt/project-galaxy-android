@@ -232,3 +232,9 @@ The service-level local HTTP provider E2E now verifies the positive path for opt
 ## Configured local-provider failure is fail-closed — 2026-12-05
 
 A service-level regression uses the existing FastAPI production composition with a loopback OpenAI-compatible provider that returns HTTP 503 and a deliberately private diagnostic during inference. The authenticated Core returns its stable sanitized 503 response, does not expose the upstream diagnostic or server-held credential, and issues only the expected catalog GET plus one inference POST to the configured endpoint. The test records the provider request sequence to guard against accidental alternate-provider/cloud fallback or implicit retry. This proves the configured-endpoint failure boundary in the protocol fixture; it does not claim live LM Studio/Ollama/llama.cpp interoperability or inspect a user's external provider configuration. No runtime dependency or new routing behavior is introduced.
+
+
+
+## Streaming model-selection idempotency replay regression — 2026-12-05
+
+The authenticated production-composition E2E now submits a streaming turn with an explicitly selected catalog model and repeats the same request using its original idempotency key. The replay must return the committed assistant response/model identity while making no second provider inference. The provider request trace is constrained to the initial catalog discovery, per-turn catalog validation, and one chat-completion POST. This guards against duplicate billable/local inference and duplicate durable turn commits on client retry. It is tested against the existing loopback OpenAI-compatible SSE fixture; it does not claim live LM Studio/Ollama/llama.cpp validation.
