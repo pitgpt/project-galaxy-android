@@ -866,6 +866,111 @@ def test_turn_uses_selected_owner_provider_model_and_replays_without_second_gene
     ))) == 2
 
 
+def test_switching_provider_preserves_history_and_routes_next_turn_to_new_provider(tmp_path):
+    outbound = []
+    factory_calls = []
+
+    async def handler(request):
+        if request.method == "GET":
+            outbound.append(("GET", request.url.path, request.headers.get("authorization")))
+            return httpx.Response(200, json={"data": [{"id": "cloud-model"}, {"id": "local-model"}]})
+        payload = request.json()
+        outbound.append(("POST", request.url.path, request.headers.get("authorization"), payload["model"]))
+        response_text = (
+            "Ответ облачной модели"
+            if payload["model"] == "cloud-model"
+            else "Ответ локальной модели"
+        )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": response_text}}]},
+        )
+
+    client, _ = make_client(
+        tmp_path,
+        provider_http_client_factory=make_provider_http_client_factory(handler, factory_calls),
+    )
+    conversation_id = "provider-switch-chat"
+    with client:
+        cloud = client.post(
+            "/v1/lila/providers",
+            headers=auth(),
+            json=create_payload(model_id="cloud-model"),
+        )
+        local = client.post(
+            "/v1/lila/providers",
+            headers=auth(),
+            json=create_payload(
+                provider_id="local-main",
+                provider_type="local",
+                base_url="http://127.0.0.1:11434/v1",
+                model_id="local-model",
+                api_key="local-provider-secret",
+            ),
+        )
+        selected_cloud = client.put(
+            f"/v1/lila/conversations/{conversation_id}/model",
+            headers=auth(),
+            json={"provider_id": "cloud-main", "model_id": "cloud-model"},
+        )
+        first = client.post(
+            "/v1/lila/turns",
+            headers={**auth(), "Idempotency-Key": "b9f6e621-c6f4-4c08-8b36-5a7fd6c8eb01"},
+            json={"conversation_id": conversation_id, "message": "Первый вопрос"},
+        )
+        history_before_switch = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=auth()
+        )
+        selected_local = client.put(
+            f"/v1/lila/conversations/{conversation_id}/model",
+            headers=auth(),
+            json={"provider_id": "local-main", "model_id": "local-model"},
+        )
+        history_after_switch = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=auth()
+        )
+        second = client.post(
+            "/v1/lila/turns",
+            headers={**auth(), "Idempotency-Key": "f4b8dd5d-8d30-41d3-a6ec-34085fbe0602"},
+            json={"conversation_id": conversation_id, "message": "Второй вопрос"},
+        )
+        final_history = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=auth()
+        )
+
+    assert cloud.status_code == local.status_code == 200
+    assert selected_cloud.status_code == selected_local.status_code == 200
+    assert first.status_code == second.status_code == 200
+    assert history_before_switch.status_code == history_after_switch.status_code == 200
+    assert [item["content"] for item in history_before_switch.json()["messages"]] == [
+        "Первый вопрос", "Ответ облачной модели"
+    ]
+    assert history_after_switch.json()["messages"] == history_before_switch.json()["messages"]
+    assert second.json()["text"] == "Ответ локальной модели"
+    assert second.json()["provider_id"] == "local-main"
+    assert second.json()["model_id"] == "local-model"
+    messages = final_history.json()["messages"]
+    assert [item["content"] for item in messages] == [
+        "Первый вопрос", "Ответ облачной модели", "Второй вопрос", "Ответ локальной модели"
+    ]
+    assert [(item["provider_id"], item["model_id"]) for item in messages if item["role"] == "assistant"] == [
+        ("cloud-main", "cloud-model"),
+        ("local-main", "local-model"),
+    ]
+    assert [item[:2] for item in outbound] == [
+        ("GET", "/v1/models"),
+        ("POST", "/v1/chat/completions"),
+        ("GET", "/v1/models"),
+        ("POST", "/v1/chat/completions"),
+    ]
+    assert factory_calls == [
+        ("cloud", 30.0),
+        ("cloud", 30.0),
+        ("local", 30.0),
+        ("local", 30.0),
+    ]
+
+
 def test_pre_send_connection_failure_is_retry_safe_and_reuses_idempotency_key(tmp_path):
     outbound = []
     factory_calls = []
