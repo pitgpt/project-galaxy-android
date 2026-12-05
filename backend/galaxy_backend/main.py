@@ -8,6 +8,7 @@ from uuid import UUID
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
@@ -509,10 +510,14 @@ def create_app(
             finally:
                 if not producer.done():
                     producer.cancel()
-                try:
-                    await producer
-                except asyncio.CancelledError:
-                    pass
+                # The response scope is cancelled on client disconnect. Shield
+                # the join so it cannot interrupt the producer's HTTP cleanup
+                # with a second cancellation.
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await producer
+                    except asyncio.CancelledError:
+                        pass
 
         return StreamingResponse(
             event_stream(),

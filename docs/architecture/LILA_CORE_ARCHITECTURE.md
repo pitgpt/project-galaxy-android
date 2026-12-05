@@ -246,9 +246,11 @@ The authenticated production-composition E2E submits a streaming turn with an ex
 
 ## Opt-in real local-runtime acceptance — 2026-12-05
 
-The streaming feature branch now includes `backend/tests/test_lila_core_configured_local_provider_e2e.py`, an opt-in service-level test against an already-running local OpenAI-compatible runtime. Configure `LILA_LIVE_LOCAL_BASE_URL` (loopback HTTP only), `LILA_LIVE_LOCAL_MODEL_ID`, and optionally `LILA_LIVE_LOCAL_API_KEY` to run it with Ollama's OpenAI-compatible API, LM Studio, or llama.cpp server. Without those explicit environment values, pytest skips the test rather than fabricating a live-provider pass or downloading/starting a model.
+The tests in `backend/tests/test_lila_core_configured_local_provider_e2e.py` accept an already-running local OpenAI-compatible runtime. Configure `LILA_LIVE_LOCAL_BASE_URL` (loopback HTTP only), `LILA_LIVE_LOCAL_MODEL_ID`, and optionally `LILA_LIVE_LOCAL_API_KEY` to run the two opt-in cases against it. From `backend`, run `python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py`. The two controlled TCP cases also run without an installed model.
 
-The test exercises authenticated model discovery, explicit catalog selection, streamed inference, encrypted durable history and cross-owner isolation through the actual FastAPI lifespan composition root. It never logs or returns the configured credential. This adds a repeatable acceptance hook without a runtime dependency or new provider architecture. No real local runtime was configured in this CI session, so live interoperability remains unverified until this opt-in test is run against each target server.
+The live tests check model discovery, explicit selection, streaming and history through the public API after Core restarts. A second owner sees an empty conversation. The cancellation test closes a real HTTP connection to Core after the first delta. Core cancels its upstream request and waits for cleanup even when the response scope has been cancelled. Neither client disconnect nor upstream read timeout publishes a partial turn. A cancelled request stays reserved because inference may already have run. Retrying its key does not start another generation.
+
+Local acceptance on Windows with llama.cpp build b12631 and the installed Qwen 3.5 9B GGUF passed all four cases, including the two opt-in tests. The llama.cpp log confirmed cancellation and release of its generation slot. Ollama and LM Studio require separate live runs.
 
 
 
