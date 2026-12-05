@@ -220,3 +220,9 @@ Research check against the official OpenAI Chat Completions streaming reference 
 ## JSON turn model-selection rejection regression — 2026-12-05
 
 The service-level local-provider fixture also covers the non-streaming authenticated `POST /v1/lila/turns` route: an unknown requested `model_id` must return the stable 422 selection error after catalog GET and before any inference POST. This complements the streaming-route regression and prevents route-specific bypass or accidental inference on an invalid selection. It uses the existing configured provider endpoint and server-held credential only; no new API surface or dependency.
+
+
+
+## JSON turn successful model-selection regression — 2026-12-05
+
+The service-level local HTTP provider E2E now verifies the positive path for optional `model_id` on authenticated non-streaming `POST /v1/lila/turns`, complementing the existing invalid-model rejection test. Through the FastAPI production composition root it asserts catalog discovery, the selected model ID on the upstream inference request, the sanitized Core response, durable user/assistant history and cross-owner isolation. The fixture uses the existing loopback OpenAI-compatible SSE provider and server-held credential; it adds no runtime dependency and does not claim live LM Studio/Ollama/llama.cpp interoperability.

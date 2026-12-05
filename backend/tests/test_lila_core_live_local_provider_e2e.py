@@ -249,3 +249,59 @@ def test_json_turn_rejects_unavailable_model_before_inference(tmp_path):
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+
+def test_json_turn_uses_selected_catalog_model_through_production_composition(tmp_path):
+    LocalOpenAICompatibleProvider.requests.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        app = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        payload = {
+            "conversation_id": "json-model-selection",
+            "message": "Use the selected local model",
+            "model_id": "secondary-local-model",
+        }
+        headers = {
+            "Authorization": "Bearer e2e-owner-token",
+            "Idempotency-Key": str(uuid4()),
+        }
+        with TestClient(app) as client:
+            response = client.post("/v1/lila/turns", headers=headers, json=payload)
+            assert response.status_code == 200
+            result = response.json()
+            assert result["conversation_id"] == payload["conversation_id"]
+            assert result["text"] == "Local Lila reply"
+            assert result["provider_id"] == "local-e2e"
+            assert result["model_id"] == "secondary-local-model"
+
+        assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
+            "GET", "POST"
+        ]
+        catalog, inference = LocalOpenAICompatibleProvider.requests
+        assert catalog["path"] == "/v1/models"
+        assert inference["path"] == "/v1/chat/completions"
+        assert inference["authorization"] == "Bearer provider-e2e-secret"
+        assert inference["payload"]["model"] == "secondary-local-model"
+        assert inference["payload"]["stream"] is True
+        assert inference["payload"]["messages"][-1] == {
+            "role": "user", "content": payload["message"]
+        }
+        assert "provider-e2e-secret" not in response.text
+
+        store = app.state.lila_store
+        messages = asyncio.run(store.load_recent_messages(
+            principal_id="e2e-owner", conversation_id=payload["conversation_id"], limit=10
+        ))
+        assert [item.content for item in messages] == [
+            payload["message"], "Local Lila reply"
+        ]
+        assert asyncio.run(store.load_recent_messages(
+            principal_id="another-owner", conversation_id=payload["conversation_id"], limit=10
+        )) == ()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
