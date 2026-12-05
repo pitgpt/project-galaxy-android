@@ -208,3 +208,10 @@ Core turn requests accept an optional `model_id`. If omitted, the operator-confi
 ## Streaming composition lifecycle regression — 2026-12-05
 
 The authenticated model-selection helper is a normal async function, not an async generator. Provider/store initialization and the FastAPI lifespan `yield`/resource cleanup remain owned by the lifespan context. Keep request-scoped adapter resolution outside the lifespan generator so Python can import the production composition root and backend tests can collect normally. Exact-head Backend CI on the preceding model-selection commit exposed this syntax regression during pytest collection; it was corrected in the same Draft branch. The corrected commit must receive its own terminal Backend CI before acceptance is claimed.
+
+
+## Live local-provider E2E request accounting — 2026-12-05
+
+Backend CI on HEAD `61eb82c4795abf0540347607b5226e063fb1ec7d` reached the full suite (147 passed, 1 skipped) but failed the authenticated production-composition E2E because it expected two upstream requests. The implemented model-selection contract intentionally validates the selected model against the configured catalog before inference, so this scenario performs three requests: initial authenticated catalog discovery, per-turn catalog validation, and streaming chat completion. The regression now asserts all three calls and separately checks the per-turn catalog GET before inspecting the final POST. This changes test accounting only; no caching behavior is added.
+
+Research check against the official OpenAI Chat Completions streaming reference confirms SSE chunk objects carry incremental `choices[].delta` data, with optional empty choices for usage-only final chunks. This supports the current parser's delta-oriented design; it does not prove all OpenAI-compatible local servers implement identical edge cases. Keep compatibility covered with local protocol fixtures and avoid assuming vendor-specific extensions. Source: https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events/ . No SDK/dependency copied or added.
