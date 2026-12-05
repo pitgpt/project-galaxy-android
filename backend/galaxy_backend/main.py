@@ -358,7 +358,7 @@ def create_app(
         user_id: Annotated[str, Depends(current_user)],
         idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
     ):
-        service: CoreTurnService | None = await service_for_model(request, payload)
+        service: CoreTurnService | None = request.app.state.lila_core_service
         if service is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -375,6 +375,9 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from exc
 
+        service = await service_for_model(request, payload)
+        if service is None:
+            raise HTTPException(status_code=503, detail="Lila Core is not configured")
         try:
             if idempotency_key is None:
                 return await service.handle(payload, principal_id=user_id)
@@ -442,6 +445,9 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from exc
 
+        service = await service_for_model(request, payload)
+        if service is None:
+            raise HTTPException(status_code=503, detail="Lila Core is not configured")
         events: asyncio.Queue[tuple[str, object]] = asyncio.Queue(maxsize=8)
 
         def encode_event(event_type: str, payload: object) -> bytes:
