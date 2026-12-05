@@ -756,16 +756,42 @@ class SqliteLilaStore:
             if model_id is None and "\0" not in user_message else None
         )
         return await asyncio.to_thread(
-            self._reserve_idempotent_turn_sync,
+            self._load_or_reserve_idempotent_turn_sync,
             owner_key,
             conversation_key,
             request_key,
             digest,
             conversation_id,
             legacy_digest,
+            reserve_if_missing=True,
         )
 
-    def _reserve_idempotent_turn_sync(
+    async def lookup_selected_turn_replay(
+        self,
+        *,
+        principal_id: str,
+        conversation_id: str,
+        idempotency_key: str,
+        user_message: str,
+        model_id: str,
+    ) -> CoreTurnResponse | None:
+        """Check an explicitly selected turn without creating a reservation."""
+        await self.initialize()
+        owner_key, conversation_key, request_key, digest = self._idempotency_material(
+            principal_id, conversation_id, idempotency_key, user_message, model_id
+        )
+        return await asyncio.to_thread(
+            self._load_or_reserve_idempotent_turn_sync,
+            owner_key,
+            conversation_key,
+            request_key,
+            digest,
+            conversation_id,
+            None,
+            reserve_if_missing=False,
+        )
+
+    def _load_or_reserve_idempotent_turn_sync(
         self,
         owner_key: str,
         conversation_key: str,
@@ -773,11 +799,13 @@ class SqliteLilaStore:
         request_digest: str,
         conversation_id: str,
         legacy_digest: str | None,
+        *,
+        reserve_if_missing: bool,
     ) -> CoreTurnResponse | None:
         cached: tuple[bytes, bytes] | None = None
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN IMMEDIATE" if reserve_if_missing else "BEGIN")
             try:
                 row = connection.execute(
                     "SELECT conversation_key, request_digest, state, response_nonce, response_ciphertext "
@@ -785,13 +813,14 @@ class SqliteLilaStore:
                     (owner_key, request_key),
                 ).fetchone()
                 if row is None:
-                    now = int(time.time() * 1000)
-                    connection.execute(
-                        "INSERT INTO lila_turn_requests(owner_key, request_key, conversation_key, "
-                        "request_digest, state, response_nonce, response_ciphertext, created_at_ms, updated_at_ms) "
-                        "VALUES(?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)",
-                        (owner_key, request_key, conversation_key, request_digest, now, now),
-                    )
+                    if reserve_if_missing:
+                        now = int(time.time() * 1000)
+                        connection.execute(
+                            "INSERT INTO lila_turn_requests(owner_key, request_key, conversation_key, "
+                            "request_digest, state, response_nonce, response_ciphertext, created_at_ms, updated_at_ms) "
+                            "VALUES(?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)",
+                            (owner_key, request_key, conversation_key, request_digest, now, now),
+                        )
                     connection.execute("COMMIT")
                     return None
 

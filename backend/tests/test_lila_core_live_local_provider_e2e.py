@@ -368,7 +368,7 @@ def test_configured_local_provider_failure_is_sanitized_without_fallback(tmp_pat
 
 
 
-def test_streaming_selected_model_idempotency_replay_does_not_repeat_inference(tmp_path):
+def test_streaming_selected_model_idempotency_replay_survives_provider_outage(tmp_path):
     LocalOpenAICompatibleProvider.requests.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -386,6 +386,11 @@ def test_streaming_selected_model_idempotency_replay_does_not_repeat_inference(t
         }
         with TestClient(app) as client:
             first = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
+
+        server.shutdown()
+        server.server_close()
+        restarted = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        with TestClient(restarted) as client:
             replay = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
 
         assert first.status_code == 200
@@ -399,17 +404,12 @@ def test_streaming_selected_model_idempotency_replay_does_not_repeat_inference(t
         completed = next(data["response"] for event, data in replay_events if event == "completed")
         assert completed["text"] == "Local Lila reply"
         assert completed["model_id"] == "secondary-local-model"
-        # Each request validates the selected model against the configured catalog.
-        # Replay may refresh that catalog, but must never trigger a second inference.
         assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
-            "GET", "POST", "GET"
+            "GET", "POST"
         ]
         assert sum(item["method"] == "POST" for item in LocalOpenAICompatibleProvider.requests) == 1
         assert LocalOpenAICompatibleProvider.requests[1]["payload"]["model"] == "secondary-local-model"
-        assert all(item["path"] == "/v1/models" for item in (
-            LocalOpenAICompatibleProvider.requests[0],
-            LocalOpenAICompatibleProvider.requests[2],
-        ))
+        assert LocalOpenAICompatibleProvider.requests[0]["path"] == "/v1/models"
     finally:
         server.shutdown()
         server.server_close()
@@ -417,8 +417,7 @@ def test_streaming_selected_model_idempotency_replay_does_not_repeat_inference(t
 
 
 
-def test_json_selected_model_idempotency_replay_does_not_repeat_inference(tmp_path):
-    """A committed JSON turn can be replayed without generating a second model response."""
+def test_json_selected_model_idempotency_replay_survives_provider_outage(tmp_path):
     LocalOpenAICompatibleProvider.requests.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -436,17 +435,21 @@ def test_json_selected_model_idempotency_replay_does_not_repeat_inference(tmp_pa
         }
         with TestClient(app) as client:
             first = client.post("/v1/lila/turns", headers=headers, json=payload)
+
+        server.shutdown()
+        server.server_close()
+        restarted = create_app(settings=_settings(tmp_path, server), authenticator=E2EAuthenticator())
+        with TestClient(restarted) as client:
             replay = client.post("/v1/lila/turns", headers=headers, json=payload)
 
         assert first.status_code == 200
         assert replay.status_code == 200
         assert replay.json() == first.json()
-        # Catalog is revalidated per request, but replay must not call inference twice.
         assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
-            "GET", "POST", "GET"
+            "GET", "POST"
         ]
-        catalog_first, inference, catalog_replay = LocalOpenAICompatibleProvider.requests
-        assert catalog_first["path"] == catalog_replay["path"] == "/v1/models"
+        catalog_first, inference = LocalOpenAICompatibleProvider.requests
+        assert catalog_first["path"] == "/v1/models"
         assert inference["path"] == "/v1/chat/completions"
         assert inference["payload"]["model"] == "secondary-local-model"
         assert sum(item["method"] == "POST" for item in LocalOpenAICompatibleProvider.requests) == 1
@@ -496,13 +499,12 @@ def test_json_idempotency_key_conflicts_when_selected_model_changes(tmp_path):
         assert first.status_code == 200
         assert conflict.status_code == 409
         assert conflict.json()["detail"] == "Idempotency-Key was already used for a different request"
-        # Model catalog is checked per request, but the changed request must never infer.
+        # A conflicting retry should be rejected before attempting to contact the model.
         assert [item["method"] for item in LocalOpenAICompatibleProvider.requests] == [
-            "GET", "POST", "GET"
+            "GET", "POST"
         ]
         inference = LocalOpenAICompatibleProvider.requests[1]
         assert inference["payload"]["model"] == "secondary-local-model"
-        assert LocalOpenAICompatibleProvider.requests[2]["path"] == "/v1/models"
         store = app.state.lila_store
         messages = asyncio.run(store.load_recent_messages(
             principal_id="e2e-owner", conversation_id="idempotency-model-binding", limit=10

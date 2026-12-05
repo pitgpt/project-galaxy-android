@@ -215,6 +215,23 @@ def create_app(
         selected_adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, selected_config)
         return CoreTurnService(ContextAssembler(store, store), selected_adapter, store)
 
+    async def lookup_selected_turn(
+        request: Request,
+        payload: CoreTurnRequest,
+        user_id: str,
+        idempotency_key: UUID | None,
+    ) -> CoreTurnResponse | None:
+        store: SqliteLilaStore | None = request.app.state.lila_store
+        if store is None or payload.model_id is None or idempotency_key is None:
+            return None
+        return await store.lookup_selected_turn_replay(
+            principal_id=user_id,
+            conversation_id=payload.conversation_id,
+            idempotency_key=str(idempotency_key),
+            user_message=payload.message,
+            model_id=payload.model_id,
+        )
+
     app = FastAPI(title="Galaxy Backend", version="0.2.0", lifespan=lifespan)
     app.state.lila_core_service = lila_core_service
     app.state.lila_history_reader = lila_history_reader
@@ -377,10 +394,13 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from exc
 
-        service = await service_for_model(request, payload)
-        if service is None:
-            raise HTTPException(status_code=503, detail="Lila Core is not configured")
         try:
+            replay = await lookup_selected_turn(request, payload, user_id, idempotency_key)
+            if replay is not None:
+                return replay
+            service = await service_for_model(request, payload)
+            if service is None:
+                raise HTTPException(status_code=503, detail="Lila Core is not configured")
             if idempotency_key is None:
                 return await service.handle(payload, principal_id=user_id)
             return await service.handle(
@@ -388,6 +408,8 @@ def create_app(
                 principal_id=user_id,
                 idempotency_key=str(idempotency_key),
             )
+        except HTTPException:
+            raise
         except IdempotencyKeyConflict:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -447,9 +469,19 @@ def create_app(
                 headers={"Retry-After": "5"},
             ) from exc
 
-        service = await service_for_model(request, payload)
-        if service is None:
-            raise HTTPException(status_code=503, detail="Lila Core is not configured")
+        replay = None
+        replay_error = None
+        try:
+            replay = await lookup_selected_turn(request, payload, user_id, idempotency_key)
+        except (IdempotencyKeyConflict, IdempotentTurnInProgress) as exc:
+            replay_error = exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Lila Core is temporarily unavailable") from exc
+
+        if replay is None and replay_error is None:
+            service = await service_for_model(request, payload)
+            if service is None:
+                raise HTTPException(status_code=503, detail="Lila Core is not configured")
         events: asyncio.Queue[tuple[str, object]] = asyncio.Queue(maxsize=8)
 
         def encode_event(event_type: str, payload: object) -> bytes:
@@ -461,12 +493,18 @@ def create_app(
 
         async def run_turn() -> None:
             try:
-                response = await service.handle(
-                    payload,
-                    principal_id=user_id,
-                    idempotency_key=str(idempotency_key),
-                    emit_delta=emit_delta,
-                )
+                if replay_error is not None:
+                    raise replay_error
+                if replay is not None:
+                    response = replay
+                    await emit_delta(replay.text)
+                else:
+                    response = await service.handle(
+                        payload,
+                        principal_id=user_id,
+                        idempotency_key=str(idempotency_key),
+                        emit_delta=emit_delta,
+                    )
             except IdempotencyKeyConflict:
                 error = {
                     "status": status.HTTP_409_CONFLICT,
