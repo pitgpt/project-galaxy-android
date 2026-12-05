@@ -1,9 +1,16 @@
 import asyncio
+from contextlib import closing
+import hashlib
+import hmac
+import os
+import shutil
 import sqlite3
 import stat
+import subprocess
 
 import pytest
 
+import galaxy_backend.lila_core.sqlite_store as sqlite_store_module
 from galaxy_backend.lila_core.contracts import CoreTurnResponse
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
@@ -209,11 +216,218 @@ def test_database_uses_wal_and_private_file_mode(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
     run(store.initialize())
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     database = sqlite3.connect(path)
     assert database.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     assert database.execute("PRAGMA synchronous").fetchone()[0] == 2
     database.close()
+
+
+def test_online_backup_can_be_reopened_with_history_and_memory_intact(tmp_path):
+    database_path = tmp_path / "lila.sqlite3"
+    backup_path = tmp_path / "backups" / "lila-2026-12-04.sqlite3"
+    store = SqliteLilaStore(database_path, KEY)
+    run(store.append_turn(
+        principal_id="backup-owner",
+        conversation_id="backup-conversation",
+        user_message="message before backup",
+        assistant_message="response before backup",
+    ))
+    run(store.save_memory(
+        principal_id="backup-owner",
+        memory=MemorySnippet(memory_id="backup-memory", content="memory before backup"),
+    ))
+
+    run(store.backup_to(backup_path))
+
+    restored = SqliteLilaStore(backup_path, KEY)
+    assert [item.content for item in run(restored.load_recent_messages(
+        principal_id="backup-owner", conversation_id="backup-conversation", limit=10
+    ))] == ["message before backup", "response before backup"]
+    assert run(restored.search_relevant_memories(
+        principal_id="backup-owner", query="memory before", limit=5
+    ))[0].content == "memory before backup"
+
+
+def test_online_backup_never_overwrites_an_existing_destination(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    run(store.initialize())
+    backup_path = tmp_path / "existing-backup.sqlite3"
+    backup_path.write_bytes(b"preserve existing file")
+
+    with pytest.raises(FileExistsError):
+        run(store.backup_to(backup_path))
+
+    assert backup_path.read_bytes() == b"preserve existing file"
+
+
+def test_windows_database_directory_privacy_uses_acl_validation(tmp_path, monkeypatch):
+    checked = []
+    monkeypatch.setattr(sqlite_store_module, "_is_windows_platform", lambda: True)
+    monkeypatch.setattr(
+        sqlite_store_module,
+        "_windows_acl_is_private",
+        lambda path: checked.append(path) or True,
+    )
+
+    sqlite_store_module._check_private_directory(tmp_path)
+
+    assert checked == [tmp_path]
+
+
+def test_windows_database_directory_rejects_broad_acl(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite_store_module, "_is_windows_platform", lambda: True)
+    monkeypatch.setattr(sqlite_store_module, "_windows_acl_is_private", lambda path: False)
+
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        sqlite_store_module._check_private_directory(tmp_path)
+
+
+def test_windows_acl_accepts_only_owner_and_trusted_os_principals():
+    owner_sid = "S-1-5-21-100-200-300-1001"
+
+    assert sqlite_store_module._sid_is_private(owner_sid, owner_sid)
+    assert sqlite_store_module._sid_is_private("S-1-5-18", owner_sid)
+    assert sqlite_store_module._sid_is_private("S-1-3-0", owner_sid)
+    assert sqlite_store_module._sid_is_private(owner_sid, "S-1-5-32-544", owner_sid)
+    assert not sqlite_store_module._sid_is_private("S-1-15-2-123-456", owner_sid)
+    assert not sqlite_store_module._sid_is_private("S-1-15-3-1", owner_sid)
+    assert not sqlite_store_module._sid_is_private("S-1-5-11", owner_sid)
+    assert not sqlite_store_module._sid_is_private("S-1-5-21-100-200-300-513", owner_sid)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the Windows ACL API")
+def test_windows_live_acl_backup_restore(tmp_path, monkeypatch):
+    private_path = tmp_path / "private-lila"
+    private_path.mkdir()
+    acl_script = r"""
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:LILA_ACL_TEST_PATH
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl.SetOwner($user)
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }
+$inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$trusted = @($user, [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+if ($env:LILA_ACL_TEST_BROAD -eq '1') { $trusted += [System.Security.Principal.SecurityIdentifier]::new('S-1-5-11') }
+foreach ($sid in $trusted) {
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inheritance, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)
+    [void]$acl.AddAccessRule($rule)
+}
+Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
+(Get-Acl -LiteralPath $env:LILA_ACL_TEST_PATH | Select-Object Owner, Sddl | ConvertTo-Json -Compress)
+"""
+
+    def set_acl(path, *, broad=False):
+        environment = os.environ.copy()
+        environment["LILA_ACL_TEST_PATH"] = str(path)
+        environment["LILA_ACL_TEST_BROAD"] = "1" if broad else "0"
+        result = subprocess.run(
+            ["pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", acl_script],
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        if result.returncode:
+            pytest.fail(f"PowerShell ACL setup failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    private_acl = set_acl(private_path)
+    assert sqlite_store_module._windows_acl_is_private(private_path), private_acl
+    with monkeypatch.context() as patch:
+        # A different Core account must not trust a directory owned by this user.
+        patch.setattr(
+            sqlite_store_module, "_windows_process_user_sid", lambda convert: "S-1-5-19"
+        )
+        assert not sqlite_store_module._windows_acl_is_private(private_path)
+
+    store = SqliteLilaStore(private_path / "lila.sqlite3", KEY)
+    run(store.append_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-backup-chat",
+        user_message="history survives a Windows backup",
+        assistant_message="restored from the protected snapshot",
+    ))
+    idempotency_key = "00000000-0000-4000-8000-000000000151"
+    assert run(store.reserve_idempotent_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-replay-chat",
+        idempotency_key=idempotency_key,
+        user_message="replay survives restore",
+    )) is None
+    replay_response = CoreTurnResponse(
+        conversation_id="windows-replay-chat",
+        text="same durable response after restore",
+        provider_id="local-ollama",
+        model_id="qwen-local",
+    )
+    run(store.complete_idempotent_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-replay-chat",
+        idempotency_key=idempotency_key,
+        user_message="replay survives restore",
+        assistant_message=replay_response.text,
+        response=replay_response,
+    ))
+    backup_path = private_path / "backups" / "lila.sqlite3"
+    with closing(sqlite3.connect(private_path / "lila.sqlite3")) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM lila_memories").fetchone()
+        run(store.save_memory(
+            principal_id="windows-backup-owner",
+            memory=MemorySnippet(memory_id="windows-backup-memory", content="memory survives restore"),
+        ))
+        assert (private_path / "lila.sqlite3-wal").stat().st_size > 32
+        run(store.backup_to(backup_path))
+    assert sqlite_store_module._windows_acl_is_private(private_path / "lila.sqlite3")
+    assert sqlite_store_module._windows_acl_is_private(backup_path.parent)
+    assert sqlite_store_module._windows_acl_is_private(backup_path)
+    backup_uri = backup_path.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(backup_uri, uri=True)) as backup:
+        assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    restore_dir = private_path / "restore"
+    restore_dir.mkdir()
+    restored_path = restore_dir / "lila.sqlite3"
+    shutil.copyfile(backup_path, restored_path)
+    with pytest.raises(LilaStoreIntegrityError):
+        run(SqliteLilaStore(restored_path, bytes(32)).initialize())
+    restored = SqliteLilaStore(restored_path, KEY)
+    assert [item.content for item in run(restored.load_recent_messages(
+        principal_id="windows-backup-owner", conversation_id="windows-backup-chat", limit=10
+    ))] == ["history survives a Windows backup", "restored from the protected snapshot"]
+    assert run(restored.search_relevant_memories(
+        principal_id="windows-backup-owner", query="survives restore", limit=5
+    ))[0].content == "memory survives restore"
+    assert run(restored.reserve_idempotent_turn(
+        principal_id="windows-backup-owner",
+        conversation_id="windows-replay-chat",
+        idempotency_key=idempotency_key,
+        user_message="replay survives restore",
+    )) == replay_response
+
+    broad_path = tmp_path / "broad-lila"
+    broad_path.mkdir()
+    set_acl(broad_path, broad=True)
+    assert not sqlite_store_module._windows_acl_is_private(broad_path)
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        sqlite_store_module._check_private_directory(broad_path)
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        run(store.backup_to(broad_path / "blocked.sqlite3"))
+    assert not list(broad_path.iterdir())
+    with pytest.raises(FileExistsError):
+        run(store.backup_to(backup_path))
+    assert sorted(path.name for path in backup_path.parent.iterdir()) == [backup_path.name]
+
+    # Changing the source directory ACL after initialization must also block backup.
+    subprocess.run(
+        ["icacls.exe", str(private_path), "/grant", "*S-1-5-11:(RX)"],
+        check=True, capture_output=True, timeout=15,
+    )
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        run(store.backup_to(tmp_path / "blocked-backups" / "blocked.sqlite3"))
+    assert not (tmp_path / "blocked-backups").exists()
 
 
 def test_rejects_relative_path_and_wrong_key_length(tmp_path):
@@ -485,6 +699,62 @@ def test_idempotent_turn_replays_encrypted_response_and_rejects_key_reuse(tmp_pa
     assert page[1].model_id == "model-a"
 
 
+def test_reopens_legacy_idempotency_rows_created_before_model_selection(tmp_path, monkeypatch):
+    database = tmp_path / "legacy-turns.sqlite3"
+    old_store = SqliteLilaStore(database, KEY)
+    material = old_store._idempotency_material
+
+    def legacy_material(principal_id, conversation_id, idempotency_key, user_message, model_id=None):
+        assert model_id is None
+        owner, conversation, request, _ = material(
+            principal_id, conversation_id, idempotency_key, user_message
+        )
+        # Reproduce the on-disk digest from the schema v3/v4 writer before
+        # model selection. Keep the actual encryption and SQL commit paths.
+        signed = "\0".join(("lila-idempotency-request-v1", owner, conversation, user_message))
+        digest = hmac.new(old_store._index_key, signed.encode("utf-8"), hashlib.sha256).hexdigest()
+        return owner, conversation, request, digest
+
+    turn = {
+        "principal_id": "legacy-owner",
+        "conversation_id": "legacy-turns",
+        "idempotency_key": "00000000-0000-4000-8000-000000000126",
+        "user_message": "Запрос до обновления",
+    }
+    pending = {**turn, "idempotency_key": "00000000-0000-4000-8000-000000000127"}
+    response = CoreTurnResponse(
+        conversation_id=turn["conversation_id"],
+        text="Сохранённый ответ",
+        provider_id="test-local",
+        model_id="old-default",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(old_store, "_idempotency_material", legacy_material)
+        assert run(old_store.reserve_idempotent_turn(**turn)) is None
+        assert run(old_store.reserve_idempotent_turn(**pending)) is None
+        run(old_store.complete_idempotent_turn(
+            **turn, assistant_message=response.text, response=response,
+        ))
+
+    reopened = SqliteLilaStore(database, KEY)
+    assert run(reopened.reserve_idempotent_turn(**turn)) == response
+    with pytest.raises(IdempotentTurnInProgress):
+        run(reopened.reserve_idempotent_turn(**pending))
+    with pytest.raises(IdempotencyKeyConflict):
+        run(reopened.reserve_idempotent_turn(**turn, model_id="old-default"))
+    with pytest.raises(IdempotencyKeyConflict):
+        run(reopened.reserve_idempotent_turn(**{**turn, "user_message": "Другой запрос"}))
+
+    explicit = {
+        **turn,
+        "idempotency_key": "00000000-0000-4000-8000-000000000128",
+        "user_message": "explicit selection",
+    }
+    assert run(reopened.reserve_idempotent_turn(**explicit, model_id="model-a")) is None
+    with pytest.raises(IdempotencyKeyConflict):
+        run(reopened.reserve_idempotent_turn(**{**explicit, "user_message": "explicit selection\0model-a"}))
+
+
 def test_provider_model_identity_is_persisted_with_assistant_history_after_restart(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
@@ -592,3 +862,23 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
     database = sqlite3.connect(path)
     assert database.execute("PRAGMA user_version").fetchone()[0] == 4
     database.close()
+
+
+def test_online_backup_refuses_a_dangling_symlink_destination(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX dangling-symlink semantics are platform-specific")
+
+    store = SqliteLilaStore(tmp_path / "source.sqlite3", KEY)
+    run(store.initialize())
+
+    backup_path = tmp_path / "backup.sqlite3"
+    missing_target = tmp_path / "not-created.sqlite3"
+    backup_path.symlink_to(missing_target)
+
+    with pytest.raises(FileExistsError):
+        run(store.backup_to(backup_path))
+
+    assert backup_path.is_symlink()
+    assert os.readlink(backup_path) == str(missing_target)
+    assert not missing_target.exists()
+    assert not list(tmp_path.glob(".backup.sqlite3.*.backup.tmp"))

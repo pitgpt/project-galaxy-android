@@ -26,6 +26,7 @@ class CoreTurnRequest(BaseModel):
 
     conversation_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=12_000)
+    model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
     @field_validator("message")
     @classmethod

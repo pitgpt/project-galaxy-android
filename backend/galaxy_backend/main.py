@@ -1,12 +1,17 @@
+import asyncio
+import json
 import logging
 import time
 import uuid
+from dataclasses import replace
 from uuid import UUID
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from .lila_core.contracts import ConversationHistoryPage, CoreTurnRequest, CoreTurnResponse
@@ -137,7 +142,9 @@ def create_app(
             )
 
         app.state.lila_store = None
+        app.state.lila_provider_config = None
         app.state.lila_history_reader = lila_history_reader
+
         if (
             lila_core_service is None
             and app.state.settings.lila_configuration_requested
@@ -165,6 +172,7 @@ def create_app(
                 provider_config,
             )
             assembler = ContextAssembler(store, store)
+            app.state.lila_provider_config = provider_config
             app.state.lila_core_service = CoreTurnService(
                 assembler,
                 adapter,
@@ -184,6 +192,45 @@ def create_app(
             await app.state.redis.aclose()
         if app.state.owns_http_client:
             await app.state.http_client.aclose()
+
+    async def service_for_model(request: Request, payload: CoreTurnRequest):
+        """Resolve a requested model against the operator-configured provider catalog."""
+        service = request.app.state.lila_core_service
+        if payload.model_id is None:
+            return service
+        provider_config = request.app.state.lila_provider_config
+        store = request.app.state.lila_store
+        if provider_config is None or store is None:
+            raise HTTPException(status_code=503, detail="Lila model provider is not configured")
+        adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, provider_config)
+        try:
+            available = await adapter.list_models()
+        except ModelProviderConfigurationError as exc:
+            raise HTTPException(status_code=502, detail=exc.public_detail) from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="Lila model catalog is temporarily unavailable", headers={"Retry-After": "5"}) from None
+        if payload.model_id not in available:
+            raise HTTPException(status_code=422, detail="Selected Lila model is not available in the configured provider catalog")
+        selected_config = replace(provider_config, model_id=payload.model_id)
+        selected_adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, selected_config)
+        return CoreTurnService(ContextAssembler(store, store), selected_adapter, store)
+
+    async def lookup_selected_turn(
+        request: Request,
+        payload: CoreTurnRequest,
+        user_id: str,
+        idempotency_key: UUID | None,
+    ) -> CoreTurnResponse | None:
+        store: SqliteLilaStore | None = request.app.state.lila_store
+        if store is None or payload.model_id is None or idempotency_key is None:
+            return None
+        return await store.lookup_selected_turn_replay(
+            principal_id=user_id,
+            conversation_id=payload.conversation_id,
+            idempotency_key=str(idempotency_key),
+            user_message=payload.message,
+            model_id=payload.model_id,
+        )
 
     app = FastAPI(title="Galaxy Backend", version="0.2.0", lifespan=lifespan)
     app.state.lila_core_service = lila_core_service
@@ -277,6 +324,52 @@ def create_app(
             next_before_sequence=next_cursor,
         )
 
+    @app.get("/v1/lila/models")
+    async def list_lila_models(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        # Discovery is read-only and uses only the operator-configured provider.
+        # It never accepts a caller-supplied endpoint or forwards secrets.
+        provider_config = request.app.state.lila_provider_config
+        if provider_config is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila model provider is not configured",
+            )
+        adapter = OpenAICompatibleModelAdapter(
+            request.app.state.http_client,
+            provider_config,
+        )
+        try:
+            model_ids = await adapter.list_models()
+        except ModelProviderConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=exc.public_detail,
+            ) from None
+        except ModelProviderUnavailable:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila model provider is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        except ModelAdapterContractError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Lila model provider returned an invalid catalog",
+            ) from None
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila model catalog is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        return {
+            "provider_id": provider_config.provider_id,
+            "models": [{"id": model_id} for model_id in model_ids],
+        }
+
     @app.post("/v1/lila/turns", response_model=CoreTurnResponse)
     async def create_lila_turn(
         payload: CoreTurnRequest,
@@ -302,6 +395,12 @@ def create_app(
             ) from exc
 
         try:
+            replay = await lookup_selected_turn(request, payload, user_id, idempotency_key)
+            if replay is not None:
+                return replay
+            service = await service_for_model(request, payload)
+            if service is None:
+                raise HTTPException(status_code=503, detail="Lila Core is not configured")
             if idempotency_key is None:
                 return await service.handle(payload, principal_id=user_id)
             return await service.handle(
@@ -309,6 +408,8 @@ def create_app(
                 principal_id=user_id,
                 idempotency_key=str(idempotency_key),
             )
+        except HTTPException:
+            raise
         except IdempotencyKeyConflict:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -343,6 +444,124 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Lila Core is temporarily unavailable",
             ) from exc
+
+    @app.post("/v1/lila/turns/stream")
+    async def stream_lila_turn(
+        payload: CoreTurnRequest,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+    ):
+        service: CoreTurnService | None = request.app.state.lila_core_service
+        if service is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila Core is not configured",
+            )
+        try:
+            await request.app.state.lila_turn_rate_limiter.check(user_id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila turn service temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from exc
+
+        replay = None
+        replay_error = None
+        try:
+            replay = await lookup_selected_turn(request, payload, user_id, idempotency_key)
+        except (IdempotencyKeyConflict, IdempotentTurnInProgress) as exc:
+            replay_error = exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Lila Core is temporarily unavailable") from exc
+
+        if replay is None and replay_error is None:
+            service = await service_for_model(request, payload)
+            if service is None:
+                raise HTTPException(status_code=503, detail="Lila Core is not configured")
+        events: asyncio.Queue[tuple[str, object]] = asyncio.Queue(maxsize=8)
+
+        def encode_event(event_type: str, payload: object) -> bytes:
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            return f"event: {event_type}\ndata: {data}\n\n".encode("utf-8")
+
+        async def emit_delta(text: str) -> None:
+            await events.put(("delta", {"text": text}))
+
+        async def run_turn() -> None:
+            try:
+                if replay_error is not None:
+                    raise replay_error
+                if replay is not None:
+                    response = replay
+                    await emit_delta(replay.text)
+                else:
+                    response = await service.handle(
+                        payload,
+                        principal_id=user_id,
+                        idempotency_key=str(idempotency_key),
+                        emit_delta=emit_delta,
+                    )
+            except IdempotencyKeyConflict:
+                error = {
+                    "status": status.HTTP_409_CONFLICT,
+                    "detail": "Idempotency-Key was already used for a different request",
+                }
+            except IdempotentTurnInProgress:
+                error = {
+                    "status": status.HTTP_409_CONFLICT,
+                    "detail": "A turn with this Idempotency-Key is still processing; retry the same request.",
+                }
+            except ModelProviderConfigurationError as exc:
+                error = {"status": status.HTTP_502_BAD_GATEWAY, "detail": exc.public_detail}
+            except ModelProviderUnavailable:
+                error = {
+                    "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "detail": "Lila model provider is temporarily unavailable",
+                }
+            except (ModelAdapterContractError, ValidationError):
+                error = {
+                    "status": status.HTTP_502_BAD_GATEWAY,
+                    "detail": "Lila model returned an invalid response",
+                }
+            except Exception:
+                error = {
+                    "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "detail": "Lila Core is temporarily unavailable",
+                }
+            else:
+                await events.put(("completed", {"response": response.model_dump(mode="json")}))
+                return
+            await events.put(("error", error))
+
+        async def event_stream():
+            producer = asyncio.create_task(run_turn())
+            try:
+                while True:
+                    event_type, payload = await events.get()
+                    yield encode_event(event_type, payload)
+                    if event_type in {"completed", "error"}:
+                        break
+            finally:
+                if not producer.done():
+                    producer.cancel()
+                # The response scope is cancelled on client disconnect. Shield
+                # the join so it cannot interrupt the producer's HTTP cleanup
+                # with a second cancellation.
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await producer
+                    except asyncio.CancelledError:
+                        pass
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/realtime/sessions", response_model=CreateSessionResponse)
     async def create_realtime_session(
