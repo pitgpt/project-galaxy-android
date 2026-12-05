@@ -226,3 +226,9 @@ The service-level local-provider fixture also covers the non-streaming authentic
 ## JSON turn successful model-selection regression — 2026-12-05
 
 The service-level local HTTP provider E2E now verifies the positive path for optional `model_id` on authenticated non-streaming `POST /v1/lila/turns`, complementing the existing invalid-model rejection test. Through the FastAPI production composition root it asserts catalog discovery, the selected model ID on the upstream inference request, the sanitized Core response, durable user/assistant history and cross-owner isolation. The fixture uses the existing loopback OpenAI-compatible SSE provider and server-held credential; it adds no runtime dependency and does not claim live LM Studio/Ollama/llama.cpp interoperability.
+
+
+
+## Configured local-provider failure is fail-closed — 2026-12-05
+
+A service-level regression uses the existing FastAPI production composition with a loopback OpenAI-compatible provider that returns HTTP 503 and a deliberately private diagnostic during inference. The authenticated Core returns its stable sanitized 503 response, does not expose the upstream diagnostic or server-held credential, and issues only the expected catalog GET plus one inference POST to the configured endpoint. The test records the provider request sequence to guard against accidental alternate-provider/cloud fallback or implicit retry. This proves the configured-endpoint failure boundary in the protocol fixture; it does not claim live LM Studio/Ollama/llama.cpp interoperability or inspect a user's external provider configuration. No runtime dependency or new routing behavior is introduced.
