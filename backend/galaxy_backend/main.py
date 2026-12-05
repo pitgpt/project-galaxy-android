@@ -187,7 +187,10 @@ def create_app(
             app.state.lila_core_service = None
 
         yield
-
+        if app.state.redis is not None:
+            await app.state.redis.aclose()
+        if app.state.owns_http_client:
+            await app.state.http_client.aclose()
 
     async def service_for_model(request: Request, payload: CoreTurnRequest):
         """Resolve a requested model against the operator-configured provider catalog."""
@@ -210,10 +213,6 @@ def create_app(
         selected_config = replace(provider_config, model_id=payload.model_id)
         selected_adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, selected_config)
         return CoreTurnService(ContextAssembler(store, store), selected_adapter, store)
-        if app.state.redis is not None:
-            await app.state.redis.aclose()
-        if app.state.owns_http_client:
-            await app.state.http_client.aclose()
 
     app = FastAPI(title="Galaxy Backend", version="0.2.0", lifespan=lifespan)
     app.state.lila_core_service = lila_core_service
