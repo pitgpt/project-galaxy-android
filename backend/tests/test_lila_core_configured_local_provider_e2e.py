@@ -94,7 +94,9 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(t
         assert "event: error" not in response.text
         assert "provider_id" in response.text
         assert "model_id" in response.text
-        assert os.getenv("LILA_LIVE_LOCAL_API_KEY", "not-configured") not in response.text
+        provider_key = os.getenv("LILA_LIVE_LOCAL_API_KEY")
+        if provider_key:
+            assert provider_key not in response.text
 
         store = app.state.lila_store
         messages = asyncio.run(
