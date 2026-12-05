@@ -58,6 +58,7 @@ class CoreTurnService:
             conversation_id=request.conversation_id,
             idempotency_key=idempotency_key,
             user_message=request.message,
+            model_id=request.model_id,
         )
         if cached_response is not None:
             if emit_delta is not None:
@@ -77,6 +78,7 @@ class CoreTurnService:
                     conversation_id=request.conversation_id,
                     idempotency_key=idempotency_key,
                     user_message=request.message,
+                    model_id=request.model_id,
                 )
             except Exception:
                 pass
@@ -104,6 +106,7 @@ class CoreTurnService:
             conversation_id=request.conversation_id,
             idempotency_key=idempotency_key,
             user_message=request.message,
+            model_id=request.model_id,
             assistant_message=response.text,
             response=response,
         )
