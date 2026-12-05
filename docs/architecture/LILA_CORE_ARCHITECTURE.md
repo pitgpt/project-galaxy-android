@@ -163,7 +163,6 @@ The response contains the non-secret configured provider ID and model IDs only. 
 This is discovery for the single configured endpoint, not a multi-provider CRUD registry or a model router. Persisted provider switching, client-selected model execution, endpoint probing across arbitrary user URLs, and per-provider credential storage remain outside this increment. The endpoint contract is compatible with OpenAI-style `/v1/models` responses and can be used by configured local OpenAI-compatible servers, but live Ollama/LM Studio/llama.cpp catalog behavior is not claimed until service-level E2E is run against each real server.
 
 
-
 ## Streaming completion integrity regression — 2026-12-04
 
 The OpenAI-compatible SSE adapter must not treat a provider stream that emits partial assistant text and then closes without the protocol `[DONE]` marker as a completed model response. It raises the existing sanitized `ModelProviderUnavailable` path instead. A regression now asserts that provisional deltas may have been emitted, no successful final response is returned, and the HTTPX stream is closed. This preserves the Core's existing durable-turn/idempotency boundary: provisional UI text is not evidence that the assistant turn committed.
@@ -194,3 +193,8 @@ A POSIX regression in `backend/tests/test_lila_core_sqlite_store.py` verifies th
 ## Authenticated provider catalog through production composition — 2026-12-05
 
 The existing service-level local HTTP provider E2E now verifies model discovery on the same FastAPI production composition root used for authenticated streaming turns. The loopback provider exposes a bounded OpenAI-compatible `GET /v1/models` fixture; the test proves unauthenticated Core discovery returns 401 without upstream egress, authenticated discovery returns only configured provider ID and model IDs, and the server-held provider credential is used only on the provider hop and is absent from the Core response. The same test then streams a turn through that provider and checks durable owner-scoped history. This adds coverage for the existing discovery contract; it does not introduce client-supplied endpoints, multi-provider routing, or new dependencies. The fixture is a protocol-level local HTTP service, not a live vendor server.
+
+
+## Provider catalog error redaction regression — 2026-12-05
+
+Added a service-level regression against the same production composition root using a loopback provider that responds to authenticated `GET /v1/models` with HTTP 400 and a deliberately sensitive upstream diagnostic. The Core must return its stable sanitized 502 response while the credential and upstream diagnostic remain absent from the client response. The test also confirms the request reaches only the configured catalog path with the server-held credential. This verifies the existing error-sanitization contract under an adversarial provider response; no new API, runtime dependency, or provider behavior was introduced.
