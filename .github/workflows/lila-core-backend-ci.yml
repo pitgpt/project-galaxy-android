@@ -77,6 +77,12 @@ jobs:
       - name: Run complete backend regression suite
         run: python -m pytest -q
 
+      - name: Verify production-mode restart against Compose Redis
+        run: |
+          trap 'docker compose stop redis' EXIT
+          docker compose up -d --wait --wait-timeout 60 redis
+          docker compose run --rm --no-deps +            -e LILA_TEST_REDIS_URL=redis://redis:6379/0 +            -v "$PWD/tests:/tmp/galaxy-tests:ro" +            backend python -m pytest -p no:cacheprovider -q +            /tmp/galaxy-tests/test_lila_core_configured_local_provider_e2e.py +            -k production_restart
+
       - name: Remove temporary Compose environment
         if: always()
         run: rm -f .env

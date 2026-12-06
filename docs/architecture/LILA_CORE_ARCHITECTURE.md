@@ -304,3 +304,5 @@ The native protocol and registry tests exercise early chunks, split UTF-8, cance
 An operator-configured provider on localhost, a literal private or loopback IP, or the Docker host gateway uses a direct HTTP client. The catalog, probe and both turn routes share this client. An ambient proxy setting cannot receive the local provider credential or chat payload. HTTPS still uses the configured CA trust. The regression runs separate loopback provider and proxy servers and verifies that the proxy sees no requests.
 
 The local Windows run with real Qwen and Gemma via llama.cpp and the proxy regression reported **270 passed, 1 skipped**.
+
+The Compose workflow also exercises production-mode Core with real Redis. After Core restarts against the same SQLite file and Redis service, an owner at the daily turn limit still receives 429 before any provider request. Their committed history remains accessible, a second signed owner has no access to it, and that owner's quota is independent. The test isolates these storage and rate-limit behaviors with a controlled model response and an ephemeral identity issuer.

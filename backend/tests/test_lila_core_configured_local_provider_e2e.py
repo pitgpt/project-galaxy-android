@@ -7,7 +7,7 @@ No provider is launched, downloaded, or silently substituted by this test.
 """
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -442,3 +442,65 @@ def test_local_provider_read_timeout_does_not_commit_partial_output(stalled_prov
         history = client.get("/v1/lila/conversations/read-timeout/messages", headers=headers)
         assert history.status_code == 200
         assert history.json()["messages"] == []
+
+
+def test_production_restart_preserves_redis_owner_limits_and_sqlite_history(tmp_path, signed_auth):
+    redis_url = os.getenv("LILA_TEST_REDIS_URL")
+    if not redis_url:
+        pytest.skip("Set LILA_TEST_REDIS_URL to run against disposable Redis")
+
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(replace(
+        _settings(tmp_path, "http://127.0.0.1:1234/v1", "fixture"),
+        environment="production",
+        redis_url=redis_url,
+        lila_turns_per_minute=5,
+        lila_turns_per_day=1,
+    ))
+    upstream = []
+
+    async def provider(request):
+        body = json.loads(request.content)
+        upstream.append(body["messages"][-1]["content"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Ready"}}]})
+
+    @contextmanager
+    def app_client():
+        upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        with TestClient(create_app(settings=settings, http_client=upstream_client)) as client:
+            try:
+                yield client
+            finally:
+                client.portal.call(upstream_client.aclose)
+
+    owner = authorization(f"redis-owner-{uuid4().hex}")
+    other_owner = authorization(f"redis-owner-{uuid4().hex}")
+    route = "/v1/lila/turns/stream"
+    history_route = "/v1/lila/conversations/production-restart/messages"
+
+    def turn(client, auth, message):
+        return client.post(
+            route,
+            headers={**auth, "Idempotency-Key": str(uuid4())},
+            json={"conversation_id": "production-restart", "message": message},
+        )
+
+    with app_client() as client:
+        assert client.get("/ready").status_code == 200
+        assert _completed_stream(turn(client, owner, "First durable turn"))["text"] == "Ready"
+
+    with app_client() as client:
+        assert client.get("/ready").status_code == 200
+        limited = turn(client, owner, "Must not reach the provider")
+        assert limited.status_code == 429
+        assert limited.json()["detail"] == "Daily Lila turn limit exceeded"
+        assert int(limited.headers["Retry-After"]) > 0
+        history = client.get(history_route, headers=owner)
+        assert history.status_code == 200
+        assert [item["content"] for item in history.json()["messages"]] == ["First durable turn", "Ready"]
+        other_history = client.get(history_route, headers=other_owner)
+        assert other_history.status_code == 200
+        assert other_history.json()["messages"] == []
+        assert _completed_stream(turn(client, other_owner, "Isolated owner turn"))["text"] == "Ready"
+
+    assert upstream == ["First durable turn", "Isolated owner turn"]
