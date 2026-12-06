@@ -31,9 +31,19 @@ python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k rea
 
 The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
 
-## Verify a backup before restore
+## Create, verify, and stage a backup
 
-Run the check from `backend` under the account that will read the restored database. Use the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
+Run these commands from `backend`. Supply the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
+
+Run backup creation under the account that reads the existing database. Use its absolute `LILA_DATABASE_PATH` as the first argument and a new filename in private storage as the second.
+
+```powershell
+python -m galaxy_backend.lila_core.create_backup "C:\LilaData\lila.sqlite3" "C:\LilaBackups\lila.sqlite3"
+```
+
+Core may keep running while SQLite takes the snapshot, including committed writes in the write-ahead log. The command opens the existing database read-only, preserves its schema version, and publishes the snapshot after validating its structure and encrypted records.
+
+Verify the finished snapshot under the account that will read the restored database.
 
 ```powershell
 python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3"

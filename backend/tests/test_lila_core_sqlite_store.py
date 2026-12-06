@@ -339,6 +339,11 @@ def test_verify_backup_is_read_only_for_a_legacy_snapshot(tmp_path):
     assert backup_path.read_bytes() == before
     assert list(backup_path.parent.iterdir()) == [backup_path]
 
+    legacy_copy = backup_path.parent / "legacy-copy.sqlite3"
+    assert SqliteLilaStore(backup_path, KEY).backup_existing_to(legacy_copy) == 2
+    assert SqliteLilaStore(legacy_copy, KEY).verify_backup() == 2
+    assert backup_path.read_bytes() == before
+
     restore_path = backup_path.parent / "restored.sqlite3"
     assert SqliteLilaStore(backup_path, KEY).stage_restore(restore_path) == 2
     assert restore_path.read_bytes() == before
@@ -385,6 +390,75 @@ def test_verify_backup_rejects_missing_table_for_claimed_schema(tmp_path):
         assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     with pytest.raises(LilaStoreIntegrityError, match="Lila backup failed authenticated data validation"):
         SqliteLilaStore(backup_path, KEY).verify_backup()
+
+
+def test_create_backup_command_copies_committed_wal_without_overwriting(tmp_path):
+    source_path = tmp_path / "source.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    secret_path = tmp_path / "fixture-storage-key"
+    secret_path.write_text(KEY.hex() + "\n", encoding="ascii")
+    env = os.environ.copy()
+    env.pop("LILA_STORAGE_ENCRYPTION_KEY", None)
+    env["LILA_STORAGE_ENCRYPTION_KEY_FILE"] = str(secret_path)
+    module = [sys.executable, "-B", "-m", "galaxy_backend.lila_core.create_backup"]
+    backend = Path(__file__).resolve().parents[1]
+
+    def create(source):
+        return subprocess.run(
+            module + [str(source), str(backup_path)], cwd=backend, env=env,
+            capture_output=True, text=True, timeout=15,
+        )
+
+    missing = create(source_path)
+    assert missing.returncode == 1
+    assert "Could not access" in missing.stderr
+    assert not source_path.exists()
+    assert not backup_path.parent.exists()
+
+    store = SqliteLilaStore(source_path, KEY)
+    run(store.initialize())
+    with closing(sqlite3.connect(source_path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN")
+        assert writer.execute("SELECT COUNT(*) FROM lila_messages").fetchone() == (0,)
+        original = source_path.read_bytes()
+        run(store.append_turn(
+            principal_id="owner", conversation_id="chat",
+            user_message="live WAL question", assistant_message="live WAL reply",
+        ))
+        assert source_path.with_name(source_path.name + "-wal").stat().st_size > 32
+        assert source_path.read_bytes() == original
+
+        rejected_key = bytes(32).hex()
+        secret_path.write_text(rejected_key + "\n", encoding="ascii")
+        rejected = create(source_path)
+        assert rejected.returncode == 1
+        assert "failed authenticated data validation" in rejected.stderr
+        assert rejected_key not in rejected.stdout + rejected.stderr
+        assert not list(backup_path.parent.iterdir())
+        assert source_path.read_bytes() == original
+
+        secret_path.write_text(KEY.hex() + "\n", encoding="ascii")
+        success = create(source_path)
+        assert success.returncode == 0, success.stderr
+        assert "Lila backup created" in success.stdout
+        assert KEY.hex() not in success.stdout + success.stderr
+        assert source_path.read_bytes() == original
+
+        published = backup_path.read_bytes()
+        existing = create(source_path)
+        assert existing.returncode == 1
+        assert "destination already exists" in existing.stderr
+        assert backup_path.read_bytes() == published
+    assert list(backup_path.parent.iterdir()) == [backup_path]
+    verified = SqliteLilaStore(backup_path, KEY)
+    assert verified.verify_backup() == SqliteLilaStore._SCHEMA_VERSION
+    restored_path = backup_path.parent / "restored.sqlite3"
+    verified.stage_restore(restored_path)
+    history = run(SqliteLilaStore(restored_path, KEY).load_recent_messages(
+        principal_id="owner", conversation_id="chat", limit=10,
+    ))
+    assert [message.content for message in history] == ["live WAL question", "live WAL reply"]
 
 
 def test_verify_backup_command_reads_mounted_key_and_rejects_mismatch(tmp_path):

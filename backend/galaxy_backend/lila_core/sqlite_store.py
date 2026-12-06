@@ -289,13 +289,22 @@ class SqliteLilaStore:
 
     async def backup_to(self, backup_path: str | Path) -> None:
         """Create a private, standalone SQLite snapshot without replacing files."""
+        destination = self._backup_destination(backup_path)
+        await self.initialize()
+        await asyncio.to_thread(self._backup_sync, destination, require_current_schema=True)
+
+    def backup_existing_to(self, backup_path: str | Path) -> int:
+        """Snapshot an existing database without initializing or migrating it."""
+        destination = self._backup_destination(backup_path)
+        return self._backup_sync(destination, require_current_schema=False)
+
+    def _backup_destination(self, backup_path: str | Path) -> Path:
         destination = Path(backup_path)
         if not destination.is_absolute() or destination == self._path:
             raise ValueError("Lila backup path must be absolute and distinct from the database")
         if destination.name in {"", ".", ".."}:
             raise ValueError("Lila backup path must identify a file")
-        await self.initialize()
-        await asyncio.to_thread(self._backup_sync, destination)
+        return destination
 
     def verify_backup(self) -> int:
         """Verify an offline standalone snapshot without migrations or file changes."""
@@ -334,13 +343,16 @@ class SqliteLilaStore:
             temporary.unlink(missing_ok=True)
 
     def _check_backup_file(self) -> None:
-        file_stat = self._path.lstat()
-        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
-            raise LilaStoreIntegrityError("Lila backup must be a private regular file")
-        _check_private_directory(self._path.parent)
-        _check_private_directory(self._path)
+        self._check_private_database_file()
         if _has_sqlite_sidecars(self._path):
             raise LilaStoreIntegrityError("Lila backup must be standalone without SQLite sidecars")
+
+    def _check_private_database_file(self) -> None:
+        file_stat = self._path.lstat()
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+            raise LilaStoreIntegrityError("Lila database must be a private regular file")
+        _check_private_directory(self._path.parent)
+        _check_private_directory(self._path)
 
     def _verify_backup_file(self, path: Path) -> int:
         uri = path.as_uri() + "?mode=ro&immutable=1"
@@ -364,43 +376,35 @@ class SqliteLilaStore:
         connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
-    def _backup_sync(self, destination: Path) -> None:
-        if _is_windows_platform():
-            # Initialization is cached; permissions may have changed since then.
-            _check_private_directory(self._path.parent)
-            _check_private_directory(self._path)
+    def _backup_sync(self, destination: Path, *, require_current_schema: bool) -> int:
+        self._check_private_database_file()
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _check_private_directory(destination.parent)
-        if destination.exists():
-            raise FileExistsError("Lila backup destination already exists")
+        if os.path.lexists(destination) or _has_sqlite_sidecars(destination):
+            raise FileExistsError("Lila backup destination already exists or has SQLite sidecars")
 
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{destination.name}.", suffix=".backup.tmp", dir=destination.parent
         )
         temporary = Path(temporary_name)
         os.close(descriptor)
-        if not _is_windows_platform():
-            os.chmod(temporary, 0o600)
-
-        source = None
-        snapshot = None
         try:
             if _is_windows_platform():
                 _check_private_directory(temporary)
-            source = self._connect()
-            snapshot = sqlite3.connect(str(temporary), timeout=5.0, isolation_level=None)
-            source.backup(snapshot)
-            source.close()
-            source = None
-            self._validate_backup(snapshot, require_current_schema=True)
-            snapshot.close()
-            snapshot = None
+            else:
+                os.chmod(temporary, 0o600)
+            source_uri = self._path.as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(str(temporary), timeout=5.0, isolation_level=None)) as snapshot:
+                with closing(sqlite3.connect(source_uri, uri=True, timeout=5.0)) as source:
+                    source.backup(snapshot)
+                if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise LilaStoreIntegrityError("Lila backup could not be made standalone")
+                version = self._validate_backup(snapshot, require_current_schema=require_current_schema)
+            if _has_sqlite_sidecars(destination):
+                raise FileExistsError("Lila backup destination already exists or has SQLite sidecars")
             os.link(temporary, destination)
+            return version
         finally:
-            if snapshot is not None:
-                snapshot.close()
-            if source is not None:
-                source.close()
             temporary.unlink(missing_ok=True)
             temporary.with_name(temporary.name + "-journal").unlink(missing_ok=True)
 
