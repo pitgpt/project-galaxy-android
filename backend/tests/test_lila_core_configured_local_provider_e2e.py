@@ -3,6 +3,7 @@
 Set LILA_LIVE_LOCAL_BASE_URL and LILA_LIVE_LOCAL_MODEL_ID to run this test
 against an already-started local Ollama, LM Studio, or llama.cpp server.
 Set LILA_LIVE_LOCAL_SECOND_MODEL_ID to additionally test switching models.
+Set LILA_LIVE_OLLAMA_MODEL_ID to test the native Ollama server on loopback port 11434.
 No provider is launched, downloaded, or silently substituted by this test.
 """
 
@@ -337,6 +338,11 @@ def _check_live_registry_turn(
         assert added.status_code == 200
         assert "api_key" not in added.json()
         assert "base_url" not in added.json()
+        if provider_type == "local":
+            probed = client.post(f"/v1/lila/providers/{provider_id}/probe", headers=owner_headers)
+            assert probed.status_code == 200
+            assert probed.json()["configured_model_available"] is True
+            assert model_id in probed.json()["model_ids"]
         selected = client.put(
             f"/v1/lila/conversations/{conversation_id}/model", headers=owner_headers,
             json={"provider_id": provider_id, "model_id": model_id},
@@ -374,6 +380,16 @@ def test_real_local_runtime_streams_through_the_owner_provider_registry(live_set
     _check_live_registry_turn(
         live_settings, signed_auth, provider_type="local", endpoint=endpoint,
         model_id=live_settings.lila_provider_model_id, api_key=live_settings.lila_provider_api_key,
+    )
+
+
+def test_real_native_ollama_runtime_streams_through_the_owner_provider_registry(tmp_path, signed_auth):
+    model_id = os.getenv("LILA_LIVE_OLLAMA_MODEL_ID", "").strip()
+    if not model_id:
+        pytest.skip("Set LILA_LIVE_OLLAMA_MODEL_ID for native Ollama acceptance")
+    _check_live_registry_turn(
+        _settings(tmp_path, None, None), signed_auth, provider_type="local",
+        endpoint="http://127.0.0.1:11434", model_id=model_id, api_key=None,
     )
 
 

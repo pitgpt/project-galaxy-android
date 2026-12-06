@@ -21,6 +21,16 @@ uvicorn galaxy_backend.main:app --host 127.0.0.1 --port 8000
 
 The auth issuer, audience and JWKS URL must belong to the authentication provider selected for Galaxy. The service deliberately fails closed when those values or secrets are missing. Do not use a fake token verifier in production.
 
+## Native Ollama acceptance
+
+Start a local Ollama server on `127.0.0.1:11434` and set `LILA_LIVE_OLLAMA_MODEL_ID` to an installed chat model. Run from `backend`:
+
+```bash
+python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k real_native_ollama
+```
+
+The test discovers the model through the owner registry, streams a synthetic turn, and reads the saved response after Core restarts. Pull request CI runs the same test with an isolated Ollama server in local-only mode and the small SmolLM2 test model.
+
 ## Live cloud provider acceptance
 
 Set `LILA_LIVE_CLOUD_BASE_URL` to an approved public HTTPS OpenAI-compatible base URL, set `LILA_LIVE_CLOUD_MODEL_ID`, and supply the test credential as `LILA_LIVE_CLOUD_API_KEY` in the test process environment. Run from `backend`:
