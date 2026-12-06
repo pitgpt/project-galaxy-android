@@ -300,3 +300,7 @@ The integrated backend suite passed on local Windows with a real llama.cpp route
 Native Ollama streams NDJSON from `/api/chat` through the same Core SSE endpoint. Core emits only assistant text and commits it after the provider's final `done: true` record. Truncation, provider errors, cancellation and expired deadlines never commit partial text. Catalog and chat requests have a total deadline. The JSON turn and connection check both retain Ollama's non-streaming request mode.
 
 The native protocol and registry tests exercise early chunks, split UTF-8, cancellation, timeout, response size, truncated replies, durable completion and idempotent retry. The full local Windows backend run reported **265 passed, 5 skipped**. This uses controlled Ollama protocol responses. A live Ollama executable is still required for runtime acceptance.
+
+An operator-configured provider on localhost, a literal private or loopback IP, or the Docker host gateway uses a direct HTTP client. The catalog, probe and both turn routes share this client. An ambient proxy setting cannot receive the local provider credential or chat payload. HTTPS still uses the configured CA trust. The regression runs separate loopback provider and proxy servers and verifies that the proxy sees no requests.
+
+The local Windows run with real Qwen and Gemma via llama.cpp and the proxy regression reported **270 passed, 1 skipped**.

@@ -906,7 +906,7 @@ def test_authenticated_model_catalog_returns_only_bounded_model_ids(tmp_path):
                 api_key=settings.lila_provider_api_key,
                 timeout_seconds=settings.lila_provider_timeout_seconds,
             )
-            api_client.app.state.http_client = client
+            api_client.app.state.lila_operator_http_client = client
             response = api_client.get(
                 "/v1/lila/models",
                 headers={"Authorization": "Bearer user-a-token"},
@@ -935,7 +935,7 @@ def test_model_catalog_requires_authentication_and_does_not_call_provider(tmp_pa
     async def scenario():
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         with make_client() as api_client:
-            api_client.app.state.http_client = client
+            api_client.app.state.lila_operator_http_client = client
             response = api_client.get("/v1/lila/models")
         await client.aclose()
         return response

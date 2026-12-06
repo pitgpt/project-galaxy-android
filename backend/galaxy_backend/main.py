@@ -155,6 +155,8 @@ def create_app(
         app.state.settings = settings or Settings.from_env()
         app.state.http_client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0))
         app.state.owns_http_client = http_client is None
+        app.state.lila_operator_http_client = app.state.http_client
+        local_operator_client = None
         app.state.authenticator = authenticator or JwtAuthenticator(app.state.settings)
         app.state.redis = None
 
@@ -263,8 +265,17 @@ def create_app(
                     system_prompt=app.state.settings.lila_system_prompt,
                 )
                 app.state.lila_provider_config = provider_config
+                if http_client is None and provider_config.is_local_endpoint:
+                    local_operator_client = httpx.AsyncClient(
+                        trust_env=False,
+                        # Keep system-configured CAs for local HTTPS while
+                        # disabling the ambient proxies on this client.
+                        verify=httpx.create_ssl_context(verify=True, trust_env=True),
+                        follow_redirects=False,
+                    )
+                    app.state.lila_operator_http_client = local_operator_client
                 default_adapter = OpenAICompatibleModelAdapter(
-                    app.state.http_client,
+                    app.state.lila_operator_http_client,
                     provider_config,
                 )
             app.state.lila_provider_adapter = default_adapter
@@ -289,11 +300,15 @@ def create_app(
             app.state.lila_core_service = None
             app.state.lila_provider_adapter = lila_provider_adapter
 
-        yield
-        if app.state.redis is not None:
-            await app.state.redis.aclose()
-        if app.state.owns_http_client:
-            await app.state.http_client.aclose()
+        try:
+            yield
+        finally:
+            if local_operator_client is not None:
+                await local_operator_client.aclose()
+            if app.state.redis is not None:
+                await app.state.redis.aclose()
+            if app.state.owns_http_client:
+                await app.state.http_client.aclose()
 
     async def service_for_model(request: Request, payload: CoreTurnRequest, user_id: str):
         """Resolve a requested model against the operator-configured provider catalog."""
@@ -319,7 +334,8 @@ def create_app(
             )
         if provider_config is None:
             raise HTTPException(status_code=503, detail="Lila model provider is not configured")
-        adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, provider_config)
+        operator_client = request.app.state.lila_operator_http_client
+        adapter = OpenAICompatibleModelAdapter(operator_client, provider_config)
         try:
             available = await adapter.list_models()
         except ModelProviderConfigurationError as exc:
@@ -329,7 +345,7 @@ def create_app(
         if payload.model_id not in available:
             raise HTTPException(status_code=422, detail="Selected Lila model is not available in the configured provider catalog")
         selected_config = replace(provider_config, model_id=payload.model_id)
-        selected_adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, selected_config)
+        selected_adapter = OpenAICompatibleModelAdapter(operator_client, selected_config)
         return CoreTurnService(ContextAssembler(store, store), selected_adapter, store)
 
     async def lookup_selected_turn(
@@ -1280,7 +1296,7 @@ def create_app(
         provider_config = request.app.state.lila_provider_config
         if provider_config is None:
             raise HTTPException(status_code=503, detail="Lila model provider is not configured")
-        adapter = OpenAICompatibleModelAdapter(request.app.state.http_client, provider_config)
+        adapter = OpenAICompatibleModelAdapter(request.app.state.lila_operator_http_client, provider_config)
         try:
             await request.app.state.lila_turn_rate_limiter.check(user_id)
             model_ids = await adapter.list_models()

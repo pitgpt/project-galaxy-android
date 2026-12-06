@@ -124,22 +124,24 @@ class OpenAICompatibleConfig:
         if port is not None and not 1 <= port <= 65535:
             raise ValueError("Lila provider port is invalid")
 
-        if parsed.scheme == "http":
-            try:
-                address = ipaddress.ip_address(hostname)
-                allowed_cleartext = (
-                    address.is_loopback
-                    or (
-                        address.is_private
-                        and not address.is_link_local
-                        and not address.is_multicast
-                        and not address.is_unspecified
-                    )
-                )
-            except ValueError:
-                allowed_cleartext = hostname.lower() in {"localhost", "host.docker.internal"}
-            if not allowed_cleartext:
-                raise ValueError("Cleartext Lila endpoints must use localhost or a literal private IP; use HTTPS otherwise")
+        if parsed.scheme == "http" and not self.is_local_endpoint:
+            raise ValueError("Cleartext Lila endpoints must use localhost or a literal private IP; use HTTPS otherwise")
+
+    @property
+    def is_local_endpoint(self) -> bool:
+        hostname = urlsplit(self.base_url).hostname
+        if hostname in {"localhost", "host.docker.internal"}:
+            return True
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            return False
+        return address.is_loopback or (
+            address.is_private
+            and not address.is_link_local
+            and not address.is_multicast
+            and not address.is_unspecified
+        )
 
 
 class OpenAICompatibleModelAdapter:

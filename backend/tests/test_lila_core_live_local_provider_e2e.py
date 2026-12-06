@@ -103,6 +103,56 @@ def _settings(tmp_path, server):
     )
 
 
+def test_operator_local_provider_bypasses_ambient_http_proxy(tmp_path, monkeypatch):
+    class DirectProvider(LocalOpenAICompatibleProvider):
+        requests = []
+
+    class Proxy(LocalOpenAICompatibleProvider):
+        requests = []
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), DirectProvider) as provider,
+        ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy,
+    ):
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_port}")
+        monkeypatch.setenv("NO_PROXY", "")
+        workers = [
+            threading.Thread(target=server.serve_forever, daemon=True)
+            for server in (provider, proxy)
+        ]
+        for worker in workers:
+            worker.start()
+        try:
+            app = create_app(settings=_settings(tmp_path, provider), authenticator=E2EAuthenticator())
+            auth = {"Authorization": "Bearer e2e-owner-token"}
+            with TestClient(app) as client:
+                catalog = client.get("/v1/lila/models", headers=auth)
+                probe = client.post("/v1/lila/provider/probe", headers=auth)
+                first = client.post(
+                    "/v1/lila/turns", headers=auth,
+                    json={"conversation_id": "direct", "message": "Default model"},
+                )
+                selected = client.post(
+                    "/v1/lila/turns/stream", headers={**auth, "Idempotency-Key": str(uuid4())},
+                    json={
+                        "conversation_id": "direct", "message": "Selected model",
+                        "model_id": "secondary-local-model",
+                    },
+                )
+            assert catalog.status_code == probe.status_code == first.status_code == selected.status_code == 200
+            assert "event: completed" in selected.text
+            assert Proxy.requests == [], "Loopback provider traffic reached the ambient HTTP proxy"
+            assert [request["path"] for request in DirectProvider.requests] == [
+                "/v1/models", "/v1/models", "/v1/chat/completions",
+                "/v1/models", "/v1/chat/completions",
+            ]
+        finally:
+            for server in (provider, proxy):
+                server.shutdown()
+            for worker in workers:
+                worker.join(timeout=2)
+
+
 def test_authenticated_production_composition_uses_real_local_provider_and_durable_store(tmp_path):
     LocalOpenAICompatibleProvider.requests.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), LocalOpenAICompatibleProvider)

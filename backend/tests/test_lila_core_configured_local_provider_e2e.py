@@ -249,7 +249,7 @@ def test_switching_local_models_preserves_provider_context_and_committed_history
         ))
 
     with TestClient(app) as client:
-        app.state.http_client.event_hooks["request"].append(record_inference)
+        app.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
         catalog = client.get("/v1/lila/models", headers=authorization())
         assert catalog.status_code == 200
         assert {first_model, second_model} <= {item["id"] for item in catalog.json()["models"]}
@@ -264,7 +264,7 @@ def test_switching_local_models_preserves_provider_context_and_committed_history
 
     restarted = create_app(settings=settings)
     with TestClient(restarted) as client:
-        restarted.state.http_client.event_hooks["request"].append(record_inference)
+        restarted.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
         second = send_turn(client, second_model, second_message)
 
     assert [turn["model"] for turn in outgoing_turns] == [first_model, second_model]
