@@ -331,13 +331,14 @@ class SqliteLilaStore:
             source = self._connect()
             snapshot = sqlite3.connect(str(temporary), timeout=5.0, isolation_level=None)
             source.backup(snapshot)
+            source.close()
+            source = None
             result = snapshot.execute("PRAGMA integrity_check").fetchall()
             if result != [("ok",)]:
                 raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation")
+            self._validate_backup_data(snapshot)
             snapshot.close()
             snapshot = None
-            source.close()
-            source = None
             os.link(temporary, destination)
         finally:
             if snapshot is not None:
@@ -346,6 +347,52 @@ class SqliteLilaStore:
                 source.close()
             temporary.unlink(missing_ok=True)
             temporary.with_name(temporary.name + "-journal").unlink(missing_ok=True)
+
+    def _validate_backup_data(self, snapshot: sqlite3.Connection) -> None:
+        """Check authenticated records one at a time in the private snapshot."""
+        try:
+            version = snapshot.execute("PRAGMA user_version").fetchone()[0]
+            row = snapshot.execute("SELECT key_check FROM lila_meta WHERE singleton=1").fetchone()
+            if (
+                version != self._SCHEMA_VERSION
+                or row is None
+                or not isinstance(row[0], bytes)
+                or not hmac.compare_digest(row[0], self._key_check())
+            ):
+                raise LilaStoreIntegrityError("Snapshot schema or key does not match the store")
+            if snapshot.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise LilaStoreIntegrityError("Snapshot contains invalid references")
+
+            for owner, conversation, sequence, role, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext FROM lila_messages"
+            ):
+                content = self._decrypt(
+                    nonce, ciphertext, self._aad("message", owner, conversation, f"{sequence}:{role}"),
+                )
+                ConversationMessage(role=role, content=content.decode("utf-8"))
+            for owner, memory, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, memory_key, nonce, ciphertext FROM lila_memories"
+            ):
+                self._decode_memory(owner, memory, nonce, ciphertext)
+            for owner, request, conversation, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, request_key, conversation_key, response_nonce, response_ciphertext "
+                "FROM lila_turn_requests WHERE state='completed'"
+            ):
+                plaintext = self._decrypt(nonce, ciphertext, self._aad("turn_response", owner, request))
+                response = CoreTurnResponse.model_validate_json(plaintext)
+                if self._resource_key("conversation", response.conversation_id, 128) != conversation:
+                    raise LilaStoreIntegrityError("Snapshot turn belongs to a different conversation")
+            for owner, provider, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, provider_key, nonce, ciphertext FROM lila_providers"
+            ):
+                self._decode_provider(owner, provider, nonce, ciphertext)
+            for owner, conversation, provider, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, conversation_key, provider_key, nonce, ciphertext "
+                "FROM lila_conversation_models"
+            ):
+                self._decode_conversation_model(owner, conversation, provider, nonce, ciphertext)
+        except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
+            raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -577,8 +624,10 @@ class SqliteLilaStore:
         return nonce, self._cipher.encrypt(nonce, plaintext, aad)
 
     def _decrypt(self, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
+        if not isinstance(nonce, bytes) or not isinstance(ciphertext, bytes):
+            raise LilaStoreIntegrityError("Stored Lila data failed authentication")
         try:
-            return self._cipher.decrypt(bytes(nonce), bytes(ciphertext), aad)
+            return self._cipher.decrypt(nonce, ciphertext, aad)
         except (InvalidTag, ValueError, TypeError):
             raise LilaStoreIntegrityError("Stored Lila data failed authentication") from None
 

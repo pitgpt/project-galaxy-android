@@ -250,6 +250,62 @@ def test_online_backup_can_be_reopened_with_history_and_memory_intact(tmp_path):
     ))[0].content == "memory before backup"
 
 
+def backup_test_provider():
+    return {
+        "provider_id": "backup-local", "provider_type": "local",
+        "base_url": "http://127.0.0.1:1234/v1", "model_id": "local-model",
+        "api_key": "backup-test-credential", "timeout_seconds": 30,
+        "capabilities": ["chat"], "enabled": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("lila_messages", "ciphertext"),
+        ("lila_memories", "ciphertext"),
+        ("lila_turn_requests", "response_ciphertext"),
+        ("lila_providers", "ciphertext"),
+        ("lila_conversation_models", "ciphertext"),
+        ("lila_meta", "key_check"),
+    ],
+)
+def test_online_backup_refuses_corrupt_authenticated_data(tmp_path, table, column):
+    database_path = tmp_path / "lila.sqlite3"
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    store = SqliteLilaStore(database_path, KEY)
+    owner = {"principal_id": "backup-owner"}
+    turn = {
+        **owner, "conversation_id": "backup-chat",
+        "idempotency_key": "00000000-0000-4000-8000-000000000154",
+        "user_message": "message before backup",
+    }
+    assert run(store.reserve_idempotent_turn(**turn)) is None
+    response = CoreTurnResponse(conversation_id="backup-chat", text="response before backup")
+    run(store.complete_idempotent_turn(**turn, assistant_message=response.text, response=response))
+    run(store.save_memory(**owner, memory=MemorySnippet(memory_id="fact", content="memory before backup")))
+    run(store.save_provider(
+        **owner, provider=backup_test_provider(), create_only=True,
+    ))
+    run(store.set_conversation_model(
+        **owner, conversation_id="backup-chat", provider_id="backup-local", model_id="local-model",
+    ))
+
+    # A same-length change preserves the SQLite page and column constraints.
+    with closing(sqlite3.connect(database_path)) as database:
+        original = database.execute(f"SELECT {column} FROM {table} LIMIT 1").fetchone()[0]
+        damaged = original[:-1] + bytes([original[-1] ^ 1])
+        database.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (damaged, original))
+        database.commit()
+        assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    with pytest.raises(LilaStoreIntegrityError, match="Lila backup"):
+        run(store.backup_to(backup_path))
+
+    assert not backup_path.exists()
+    assert list(backup_path.parent.iterdir()) == []
+
+
 def test_online_backup_never_overwrites_an_existing_destination(tmp_path):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     run(store.initialize())
@@ -370,6 +426,14 @@ Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
         assistant_message=replay_response.text,
         response=replay_response,
     ))
+    provider = backup_test_provider()
+    run(store.save_provider(
+        principal_id="windows-backup-owner", provider=provider, create_only=True,
+    ))
+    run(store.set_conversation_model(
+        principal_id="windows-backup-owner", conversation_id="windows-backup-chat",
+        provider_id=provider["provider_id"], model_id=provider["model_id"],
+    ))
     backup_path = private_path / "backups" / "lila.sqlite3"
     with closing(sqlite3.connect(private_path / "lila.sqlite3")) as reader:
         reader.execute("BEGIN")
@@ -406,6 +470,13 @@ Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
         idempotency_key=idempotency_key,
         user_message="replay survives restore",
     )) == replay_response
+    recovered_provider = run(restored.get_provider(
+        principal_id="windows-backup-owner", provider_id=provider["provider_id"],
+    ))
+    assert recovered_provider["api_key"] == provider["api_key"]
+    assert run(restored.get_conversation_model(
+        principal_id="windows-backup-owner", conversation_id="windows-backup-chat",
+    )) == {"provider_id": provider["provider_id"], "model_id": provider["model_id"]}
 
     broad_path = tmp_path / "broad-lila"
     broad_path.mkdir()

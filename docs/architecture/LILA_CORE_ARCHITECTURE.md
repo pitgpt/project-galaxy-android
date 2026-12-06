@@ -185,6 +185,10 @@ On Windows, run Core as the account that owns the storage directory, or provisio
 
 To validate recovery, copy the standalone snapshot into a separate private directory and open it with the same storage key. Check SQLite integrity and read known history, memory and idempotent replies with the expected owner. Keep the key available through the existing secret management process. Treat the live database and its SQLite sidecars as active files during backup.
 
+Before publishing a new snapshot, Core checks the SQLite file and its foreign keys, verifies the storage key, and authenticates and decodes each encrypted record in the temporary copy. This covers messages, memories, completed turn responses, provider configurations and conversation model selections. A fault leaves the requested destination unpublished. The scan is proportional to the size of the snapshot and releases the source connection before validation. It cannot verify freshness against an independent checkpoint.
+
+Local Windows verification detected six forms of corruption that produced SQLite `integrity_check = ok`. Core rejected all six and left the destination empty. The Windows restore test also recovered the provider credential and conversation model selection. The full local backend suite reported **272 passed, 6 skipped**.
+
 
 ## Exact-head backend CI refresh — 2026-12-05
 
