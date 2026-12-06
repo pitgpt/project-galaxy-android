@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -74,6 +75,13 @@ def _check_private_directory(path: Path) -> None:
         is_private = not (stat.S_IMODE(path.stat().st_mode) & 0o077)
     if not is_private:
         raise RuntimeError("Lila database directory must be private to the service account")
+
+
+def _has_sqlite_sidecars(path: Path) -> bool:
+    return any(
+        os.path.lexists(path.with_name(path.name + suffix))
+        for suffix in ("-wal", "-shm", "-journal")
+    )
 
 
 def _sid_is_private(sid: str, owner_sid: str, service_sid: str | None = None) -> bool:
@@ -291,16 +299,51 @@ class SqliteLilaStore:
 
     def verify_backup(self) -> int:
         """Verify an offline standalone snapshot without migrations or file changes."""
+        self._check_backup_file()
+        return self._verify_backup_file(self._path)
+
+    def stage_restore(self, restore_path: str | Path) -> int:
+        """Publish a verified recovery copy under a new name in a private directory."""
+        destination = Path(restore_path)
+        if not destination.is_absolute() or destination.name in {"", ".", ".."}:
+            raise ValueError("Lila restore destination must be an absolute file path")
+        self._check_backup_file()
+        if not stat.S_ISDIR(destination.parent.lstat().st_mode):
+            raise ValueError("Lila restore destination must be in an existing private directory")
+        _check_private_directory(destination.parent)
+        if os.path.lexists(destination) or _has_sqlite_sidecars(destination):
+            raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".restore.tmp", dir=destination.parent
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as target:
+                _check_private_directory(temporary)
+                with self._path.open("rb") as source:
+                    shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            version = self._verify_backup_file(temporary)
+            if _has_sqlite_sidecars(destination):
+                raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
+            os.link(temporary, destination)
+            return version
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _check_backup_file(self) -> None:
         file_stat = self._path.lstat()
         if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
             raise LilaStoreIntegrityError("Lila backup must be a private regular file")
         _check_private_directory(self._path.parent)
         _check_private_directory(self._path)
-        for suffix in ("-wal", "-shm", "-journal"):
-            if os.path.lexists(self._path.with_name(self._path.name + suffix)):
-                raise LilaStoreIntegrityError("Lila backup must be standalone without SQLite sidecars")
+        if _has_sqlite_sidecars(self._path):
+            raise LilaStoreIntegrityError("Lila backup must be standalone without SQLite sidecars")
 
-        uri = self._path.as_uri() + "?mode=ro&immutable=1"
+    def _verify_backup_file(self, path: Path) -> int:
+        uri = path.as_uri() + "?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True)) as snapshot:
             return self._validate_backup(snapshot, require_current_schema=False)
 

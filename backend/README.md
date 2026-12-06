@@ -41,7 +41,13 @@ python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3"
 
 Use the absolute path of a finished, standalone backup in a private directory. Keep the file unchanged while it is being checked. The verifier checks the current account's storage permissions, SQLite structure and references, and the encrypted records with the supplied key. It reports the schema version without updating even an older supported snapshot. SQLite sidecars cause verification to fail. The command needs neither the running API nor a model or identity provider.
 
-After verification, copy the snapshot to a new private location for the restore rehearsal. Start a separate Core instance against that copy and check the expected owner's history, memory and replies.
+For a restore rehearsal, use an existing private directory and choose a new database filename. Keep the directory reserved for the rehearsal until the command finishes.
+
+```powershell
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3" --restore-to "C:\LilaRecovery\lila.sqlite3"
+```
+
+The command verifies the staged copy before publishing it. It rejects a destination with an existing file or SQLite sidecars. Keep the backup for future recovery. Start a separate Core instance against the recovery copy, letting Core migrate older schemas on first launch, and check the expected owner's history, memory and replies.
 
 ## API
 
