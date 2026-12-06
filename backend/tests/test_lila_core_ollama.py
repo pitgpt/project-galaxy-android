@@ -121,6 +121,147 @@ def test_native_ollama_discovery_reads_tags_without_generation():
     assert captured == {"method": "GET", "path": "/api/tags"}
 
 
+def test_native_ollama_stream_emits_content_before_reading_the_final_record():
+    async def scenario():
+        emitted = []
+        first_delta = asyncio.Event()
+
+        class Chunks(httpx.AsyncByteStream):
+            closed = False
+
+            async def __aiter__(self):
+                first = '{"done":false,"message":{"content":"Привет ","thinking":"private"}}\r\n'.encode()
+                split = first.index("П".encode()) + 1
+                yield first[:split]
+                yield first[split:]
+                await asyncio.wait_for(first_delta.wait(), 1)
+                yield '{"done":true,"message":{"content":"Лила"}}'.encode()
+
+            async def aclose(self):
+                self.closed = True
+
+        chunks = Chunks()
+
+        async def handler(request):
+            assert request.url.path == "/api/chat"
+            assert json.loads(request.content)["stream"] is True
+            return httpx.Response(200, stream=chunks, headers={"Content-Type": "application/x-ndjson"})
+
+        async def emit(delta):
+            emitted.append(delta)
+            first_delta.set()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            response = await OllamaModelAdapter(client, make_config()).generate_stream(
+                make_context(), emit_delta=emit,
+            )
+        assert chunks.closed
+        assert emitted == ["Привет ", "Лила"]
+        assert response.text == "Привет Лила"
+        assert response.model_id == "qwen3:8b"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected_error"),
+    [
+        (b"", ModelProviderUnavailable),
+        (b'{"error":"private runtime diagnostic"}\n', ModelProviderUnavailable),
+        (b'{"done":0,"message":{"content":"invalid"}}\n', ModelAdapterContractError),
+    ],
+)
+def test_native_ollama_stream_never_completes_after_invalid_or_missing_terminal_record(tail, expected_error):
+    async def scenario():
+        body = b'{"done":false,"message":{"content":"partial"}}\n' + tail
+        emitted = []
+
+        async def emit(text):
+            emitted.append(text)
+
+        async def handler(_request):
+            return httpx.Response(200, content=body, headers={"Content-Type": "application/x-ndjson"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OllamaModelAdapter(client, make_config())
+            with pytest.raises(expected_error) as error:
+                await adapter.generate_stream(make_context(), emit_delta=emit)
+        assert emitted == ["partial"]
+        assert "private runtime diagnostic" not in str(error.value)
+
+    asyncio.run(scenario())
+
+
+def test_native_ollama_stream_cancellation_closes_the_response():
+    async def scenario():
+        first_delta = asyncio.Event()
+
+        class Chunks(httpx.AsyncByteStream):
+            closed = False
+
+            async def __aiter__(self):
+                yield b'{"done":false,"message":{"content":"partial"}}\n'
+                await asyncio.Future()
+
+            async def aclose(self):
+                self.closed = True
+
+        chunks = Chunks()
+
+        async def handler(_request):
+            return httpx.Response(200, stream=chunks, headers={"Content-Type": "application/x-ndjson"})
+
+        async def emit(_delta):
+            first_delta.set()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OllamaModelAdapter(client, make_config())
+            task = asyncio.create_task(adapter.generate_stream(make_context(), emit_delta=emit))
+            await asyncio.wait_for(first_delta.wait(), 1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert chunks.closed
+
+    asyncio.run(scenario())
+
+
+def test_native_ollama_stream_deadline_and_size_cap():
+    async def scenario():
+        class Heartbeats(httpx.AsyncByteStream):
+            closed = False
+
+            async def __aiter__(self):
+                for _ in range(14):
+                    await asyncio.sleep(0.1)
+                    yield b"\n"
+                yield b'{"done":true,"message":{"content":"too late"}}\n'
+
+            async def aclose(self):
+                self.closed = True
+
+        heartbeats = Heartbeats()
+
+        async def handler(_request):
+            return httpx.Response(200, stream=heartbeats)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            adapter = OllamaModelAdapter(client, make_config(timeout_seconds=1))
+            with pytest.raises(ModelProviderUnavailable):
+                await adapter.generate_stream(make_context())
+        assert heartbeats.closed
+
+        async def oversized(_request):
+            return httpx.Response(200, content=b" " * (1_048_576 + 1))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(oversized)) as client:
+            adapter = OllamaModelAdapter(client, make_config())
+            with pytest.raises(ModelAdapterContractError, match="supported size"):
+                await adapter.generate_stream(make_context())
+
+    asyncio.run(scenario())
+
+
 def test_native_ollama_discovery_reports_unsupported_catalog_without_generation():
     async def handler(request):
         assert request.method == "GET"

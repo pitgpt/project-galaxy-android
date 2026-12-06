@@ -866,6 +866,76 @@ def test_turn_uses_selected_owner_provider_model_and_replays_without_second_gene
     ))) == 2
 
 
+def test_streaming_selected_local_provider_never_routes_to_cloud_on_failure(tmp_path):
+    generations = []
+
+    async def handler(request):
+        if request.method == "GET":
+            model_id = "local-model" if request.url.host == "127.0.0.1" else "model-a"
+            return httpx.Response(200, json={"data": [{"id": model_id}]})
+        body = json.loads(request.content)
+        generations.append((request.url.host, body["model"]))
+        assert body["stream"] is True
+        if len(generations) == 3:
+            raise httpx.ConnectError("private connection diagnostic")
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"content":"selected "}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"provider"}}]}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    client, _ = make_client(
+        tmp_path, provider_http_client_factory=make_provider_http_client_factory(handler, []),
+    )
+    chat_id = "owner-stream"
+    model_path = f"/v1/lila/conversations/{chat_id}/model"
+    local = create_payload(
+        provider_id="local-main", provider_type="local", base_url="http://127.0.0.1:11434/v1",
+        model_id="local-model", api_key=None,
+    )
+
+    def send(message, number, **extra):
+        return client.post(
+            "/v1/lila/turns/stream",
+            headers={**auth(), "Idempotency-Key": f"00000000-0000-4000-8000-{number:012d}"},
+            json={"conversation_id": chat_id, "message": message, **extra},
+        )
+
+    with client:
+        for provider in [create_payload(), local]:
+            assert client.post("/v1/lila/providers", headers=auth(), json=provider).status_code == 200
+            selected = client.put(
+                model_path, headers=auth(),
+                json={key: provider[key] for key in ("provider_id", "model_id")},
+            )
+            assert selected.status_code == 200
+            response = send(f"turn for {provider['provider_id']}", len(generations) + 1)
+            assert response.status_code == 200
+            assert response.text.count("event: delta") == 2
+            assert "event: completed" in response.text
+
+        assert send("attempt to use the operator catalog", 3, model_id="model-a").status_code == 409
+        offline = send("local provider is now unavailable", 3)
+        assert offline.status_code == 200
+        assert "event: error" in offline.text
+        assert "retry is safe" in offline.text
+        assert "private connection diagnostic" not in offline.text
+        assert "event: completed" not in offline.text
+        history = client.get(f"/v1/lila/conversations/{chat_id}/messages", headers=auth()).json()
+
+    assert generations == [
+        ("api.vendor.com", "model-a"), ("127.0.0.1", "local-model"), ("127.0.0.1", "local-model"),
+    ]
+    assert [item["model_id"] for item in history["messages"] if item["role"] == "assistant"] == [
+        "model-a", "local-model",
+    ]
+    assert len(history["messages"]) == 4
+
+
 def test_pre_send_connection_failure_is_retry_safe_and_reuses_idempotency_key(tmp_path):
     outbound = []
     factory_calls = []
@@ -1245,6 +1315,7 @@ def test_local_provider_runs_authenticated_api_to_core_history_over_real_pinned_
     The test uses only loopback and one of the production allowlisted runtime
     ports. It does not depend on an installed model runtime or external network.
     """
+    import socket
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1298,10 +1369,19 @@ def test_local_provider_runs_authenticated_api_to_core_history_over_real_pinned_
                 "choices": [{"message": {"content": content}}],
             })
 
+    class ExclusiveProviderServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+        allow_reuse_port = False
+
+        def server_bind(self):
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
     server = None
     for candidate_port in sorted(DEFAULT_LOCAL_PROVIDER_PORTS):
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", candidate_port), ProviderHandler)
+            server = ExclusiveProviderServer(("127.0.0.1", candidate_port), ProviderHandler)
             break
         except OSError:
             continue
@@ -1521,7 +1601,8 @@ def test_turn_result_status_survives_store_recreation(tmp_path):
 
 
 
-def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(tmp_path):
+@pytest.mark.parametrize("mode", ["json", "sse", "sse-truncated"])
+def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(tmp_path, mode):
     outbound = []
     generation_calls = 0
 
@@ -1536,6 +1617,16 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
         if request.method == "POST" and request.url.path == "/api/chat":
             generation_calls += 1
             body = json.loads(request.content)
+            assert body["stream"] is (mode != "json" and generation_calls > 1)
+            if body["stream"]:
+                frames = [{"done": False, "message": {"content": "Ответ от "}}]
+                if mode == "sse":
+                    frames.append({"done": True, "message": {"content": "Ollama"}})
+                return httpx.Response(
+                    200,
+                    content="".join(json.dumps(frame) + "\n" for frame in frames).encode(),
+                    headers={"Content-Type": "application/x-ndjson"},
+                )
             return httpx.Response(
                 200,
                 json={
@@ -1567,6 +1658,7 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
         "conversation_id": "conversation-ollama",
         "message": "Привет, Лила",
     }
+    turn_route = "/v1/lila/turns" if mode == "json" else "/v1/lila/turns/stream"
 
     with client:
         created = client.post("/v1/lila/providers", headers=auth(), json=provider_payload)
@@ -1581,12 +1673,12 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
             headers=auth(),
         )
         first_turn = client.post(
-            "/v1/lila/turns",
+            turn_route,
             headers=turn_headers,
             json=turn_payload,
         )
         replay = client.post(
-            "/v1/lila/turns",
+            turn_route,
             headers=turn_headers,
             json=turn_payload,
         )
@@ -1604,18 +1696,40 @@ def test_native_ollama_probe_test_chat_and_turn_use_native_api_and_replay_once(t
     assert selected.json()["model_id"] == "qwen3:8b"
     assert chat_test.status_code == 200
     assert chat_test.json()["chat_completion_verified"] is True
-    assert first_turn.status_code == 200
-    assert first_turn.json()["text"] == "Ответ от Ollama"
-    assert first_turn.json()["provider_id"] == "ollama-local"
-    assert first_turn.json()["model_id"] == "qwen3:8b"
-    assert replay.status_code == 200
-    assert replay.json() == first_turn.json()
+    assert first_turn.status_code == replay.status_code == 200
+    if mode == "json":
+        completed = first_turn.json()
+        assert replay.json() == completed
+    else:
+        def events(response):
+            return [
+                (event.removeprefix("event: "), json.loads(data))
+                for event, data in (
+                    frame.split("\ndata: ", 1) for frame in response.text.strip().split("\n\n")
+                )
+            ]
+
+        first_events, replay_events = events(first_turn), events(replay)
+        if mode == "sse":
+            assert [event for event, _ in first_events] == ["delta", "delta", "completed"]
+            assert [payload["text"] for _, payload in first_events[:2]] == ["Ответ от ", "Ollama"]
+            assert [event for event, _ in replay_events] == ["delta", "completed"]
+            completed = first_events[-1][1]["response"]
+            assert replay_events[-1][1]["response"] == completed
+        else:
+            assert [event for event, _ in first_events] == ["delta", "error"]
+            assert first_events[-1][1]["status"] == 503
+            assert [event for event, _ in replay_events] == ["error"]
+            assert replay_events[0][1]["status"] == 409
+            completed = None
+    if completed is not None:
+        assert completed["text"] == "Ответ от Ollama"
+        assert completed["provider_id"] == "ollama-local"
+        assert completed["model_id"] == "qwen3:8b"
     assert history.status_code == 200
-    assert [item["content"] for item in history.json()["messages"]] == [
-        "Привет, Лила",
-        "Ответ от Ollama",
-    ]
-    assert generation_calls == 2  # explicit test-chat plus one committed turn
+    expected_history = [] if completed is None else ["Привет, Лила", "Ответ от Ollama"]
+    assert [item["content"] for item in history.json()["messages"]] == expected_history
+    assert generation_calls == 2  # explicit test-chat plus one generation attempt
     assert [path for method, path, _ in outbound] == [
         "/api/tags",
         "/api/tags",

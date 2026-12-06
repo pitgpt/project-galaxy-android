@@ -21,6 +21,56 @@ uvicorn galaxy_backend.main:app --host 127.0.0.1 --port 8000
 
 The auth issuer, audience and JWKS URL must belong to the authentication provider selected for Galaxy. The service deliberately fails closed when those values or secrets are missing. Do not use a fake token verifier in production.
 
+## Native Ollama acceptance
+
+Start a local Ollama server on `127.0.0.1:11434` and set `LILA_LIVE_OLLAMA_MODEL_ID` to an installed chat model. Run from `backend`:
+
+```bash
+python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k real_native_ollama
+```
+
+The test discovers the model through the owner registry, streams a synthetic turn, and reads the saved response after Core restarts. Pull request CI runs the same test with an isolated Ollama server in local-only mode and the small SmolLM2 test model.
+
+## Live cloud provider acceptance
+
+Set `LILA_LIVE_CLOUD_BASE_URL` to an approved public HTTPS OpenAI-compatible base URL, set `LILA_LIVE_CLOUD_MODEL_ID`, and supply the test credential as `LILA_LIVE_CLOUD_API_KEY` in the test process environment. Run from `backend`:
+
+```bash
+python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k real_cloud_runtime
+```
+
+The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
+
+## Create, verify, and stage a backup
+
+Run these commands from `backend`. Supply the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
+
+For persistent storage outside the supplied backend image, check the SQLite library loaded by the actual Core interpreter with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`. Use a build with the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug). The backend image and Windows storage CI use SQLite 3.54.1.
+
+Run backup creation under the account that reads the existing database. Use its absolute `LILA_DATABASE_PATH` as the first argument and a new filename in private storage as the second.
+
+```powershell
+python -m galaxy_backend.lila_core.create_backup "C:\LilaData\lila.sqlite3" "C:\LilaBackups\lila.sqlite3"
+```
+
+Core may keep running while SQLite takes the snapshot, including committed writes in the write-ahead log. The command opens the existing database read-only, preserves its schema version, and publishes the snapshot after validating its structure and encrypted records.
+
+Verify the finished snapshot under the account that will read the restored database.
+
+```powershell
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3"
+```
+
+Use the absolute path of a finished, standalone backup in a private directory. Keep the file unchanged while it is being checked. The verifier checks the current account's storage permissions, SQLite structure and references, and the encrypted records with the supplied key. It reports the schema version without updating even an older supported snapshot. SQLite sidecars cause verification to fail. The command needs neither the running API nor a model or identity provider.
+
+For a restore rehearsal, use an existing private directory and choose a new database filename. Keep the directory reserved for the rehearsal until the command finishes.
+
+```powershell
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3" --restore-to "C:\LilaRecovery\lila.sqlite3"
+```
+
+The command verifies the staged copy before publishing it. It rejects a destination with an existing file or SQLite sidecars. Keep the backup for future recovery. Start a separate Core instance against the recovery copy, letting Core migrate older schemas on first launch, and check the expected owner's history, memory and replies.
+
 ## API
 
 - `GET /health`: liveness probe.
