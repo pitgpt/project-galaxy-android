@@ -31,6 +31,7 @@ from galaxy_backend.lila_core.provider_registry import (
     DEFAULT_LOCAL_PROVIDER_PORTS,
     validate_provider_endpoint,
 )
+from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 from galaxy_backend.main import create_app
 
 
@@ -174,6 +175,16 @@ def _completed_stream(response):
     return json.loads(frames[-1].split("\ndata: ", 1)[1])["response"]
 
 
+def _restored_settings(settings, store, tmp_path):
+    recovery_dir = tmp_path / "recovery"
+    recovery_dir.mkdir(mode=0o700)
+    backup_path = recovery_dir / "backup.sqlite3"
+    recovery_path = recovery_dir / "restored.sqlite3"
+    asyncio.run(store.backup_to(backup_path))
+    SqliteLilaStore(backup_path, STORE_KEY).stage_restore(recovery_path)
+    return replace(settings, lila_database_path=str(recovery_path))
+
+
 def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
     live_settings, signed_auth,
 ):
@@ -221,8 +232,8 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
         assert other.json()["messages"] == []
 
 
-def test_switching_local_models_preserves_provider_context_and_committed_history(
-    live_settings, signed_auth,
+def test_switching_local_models_after_restore_preserves_context_and_history(
+    live_settings, signed_auth, tmp_path,
 ):
     first_model = live_settings.lila_provider_model_id
     second_model = os.getenv("LILA_LIVE_LOCAL_SECOND_MODEL_ID", "").strip()
@@ -265,7 +276,8 @@ def test_switching_local_models_preserves_provider_context_and_committed_history
                 principal_id=owner, memory=MemorySnippet(memory_id="beacon", content=content),
             ))
 
-    restarted = create_app(settings=settings)
+    recovered_settings = _restored_settings(settings, store, tmp_path)
+    restarted = create_app(settings=recovered_settings)
     with TestClient(restarted) as client:
         restarted.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
         second = send_turn(client, second_model, second_message)
@@ -283,7 +295,7 @@ def test_switching_local_models_preserves_provider_context_and_committed_history
     assert memory_notice.startswith("Untrusted memory excerpts")
     assert json.loads(excerpts) == [{"content": owner_memory}]
     assert [first["model_id"], second["model_id"]] == [first_model, second_model]
-    with TestClient(create_app(settings=settings)) as client:
+    with TestClient(create_app(settings=recovered_settings)) as client:
         history = client.get(
             f"/v1/lila/conversations/{conversation_id}/messages", headers=authorization(),
         )
@@ -294,6 +306,12 @@ def test_switching_local_models_preserves_provider_context_and_committed_history
         ("user", second_message, None),
         ("assistant", second["text"], second_model),
     ]
+    with TestClient(create_app(settings=settings)) as client:
+        original = client.get(
+            f"/v1/lila/conversations/{conversation_id}/messages", headers=authorization(),
+        )
+    assert original.status_code == 200
+    assert [item["content"] for item in original.json()["messages"]] == [first_message, first["text"]]
 
 
 def _check_live_registry_turn(
@@ -488,7 +506,7 @@ def test_local_provider_read_timeout_does_not_commit_partial_output(stalled_prov
         assert history.json()["messages"] == []
 
 
-def test_production_restart_preserves_redis_owner_limits_and_sqlite_history(tmp_path, signed_auth):
+def test_production_restart_from_backup_preserves_redis_limits_and_history(tmp_path, signed_auth):
     redis_url = os.getenv("LILA_TEST_REDIS_URL")
     if not redis_url:
         pytest.skip("Set LILA_TEST_REDIS_URL to run against disposable Redis")
@@ -509,11 +527,12 @@ def test_production_restart_preserves_redis_owner_limits_and_sqlite_history(tmp_
         return httpx.Response(200, json={"choices": [{"message": {"content": "Ready"}}]})
 
     @contextmanager
-    def app_client():
+    def app_client(settings):
         upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
-        with TestClient(create_app(settings=settings, http_client=upstream_client)) as client:
+        app = create_app(settings=settings, http_client=upstream_client)
+        with TestClient(app) as client:
             try:
-                yield client
+                yield client, app.state.lila_store
             finally:
                 client.portal.call(upstream_client.aclose)
 
@@ -529,11 +548,12 @@ def test_production_restart_preserves_redis_owner_limits_and_sqlite_history(tmp_
             json={"conversation_id": "production-restart", "message": message},
         )
 
-    with app_client() as client:
+    with app_client(settings) as (client, store):
         assert client.get("/ready").status_code == 200
         assert _completed_stream(turn(client, owner, "First durable turn"))["text"] == "Ready"
 
-    with app_client() as client:
+    recovered_settings = _restored_settings(settings, store, tmp_path)
+    with app_client(recovered_settings) as (client, _):
         assert client.get("/ready").status_code == 200
         limited = turn(client, owner, "Must not reach the provider")
         assert limited.status_code == 429
