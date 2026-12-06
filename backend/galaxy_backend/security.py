@@ -132,12 +132,15 @@ class InMemoryLilaTurnRateLimiter:
         limit: int,
         daily_limit: int,
         window_seconds: int = 60,
+        *,
+        action: str = "turn",
     ) -> None:
         if limit < 1 or daily_limit < 1 or window_seconds < 1:
             raise ValueError("Lila turn rate limits must be positive")
         self.limit = limit
         self.daily_limit = daily_limit
         self.window_seconds = window_seconds
+        self.action = action
         self._minute_counts: dict[tuple[str, int], int] = {}
         self._daily_counts: dict[tuple[str, int], int] = {}
         self._lock = Lock()
@@ -160,14 +163,14 @@ class InMemoryLilaTurnRateLimiter:
                 retry_after = max(1, int(self.window_seconds - (now % self.window_seconds)))
                 raise HTTPException(
                     status_code=429,
-                    detail="Lila turn rate limit exceeded",
+                    detail=f"Lila {self.action} rate limit exceeded",
                     headers={"Retry-After": str(retry_after)},
                 )
             if daily_count >= self.daily_limit:
                 retry_after = max(1, int(86400 - (now % 86400)))
                 raise HTTPException(
                     status_code=429,
-                    detail="Daily Lila turn limit exceeded",
+                    detail=f"Daily Lila {self.action} limit exceeded",
                     headers={"Retry-After": str(retry_after)},
                 )
 
@@ -217,6 +220,8 @@ class RedisLilaTurnRateLimiter:
         limit: int,
         daily_limit: int,
         window_seconds: int = 60,
+        *,
+        action: str = "turn",
     ) -> None:
         if limit < 1 or daily_limit < 1 or window_seconds < 1:
             raise ValueError("Lila turn rate limits must be positive")
@@ -224,6 +229,7 @@ class RedisLilaTurnRateLimiter:
         self.limit = limit
         self.daily_limit = daily_limit
         self.window_seconds = window_seconds
+        self.action = action
 
     async def check(self, user_id: str) -> None:
         if not isinstance(user_id, str) or not user_id.strip():
@@ -234,8 +240,9 @@ class RedisLilaTurnRateLimiter:
         daily_bucket = int(now // 86400)
         user_digest = sha256(user_id.encode("utf-8")).hexdigest()
         # The shared Redis hash tag keeps both keys in one Redis Cluster slot.
-        minute_key = f"galaxy:lila:turns:{{{user_digest}}}:minute:{minute_bucket}"
-        daily_key = f"galaxy:lila:turns:{{{user_digest}}}:day:{daily_bucket}"
+        prefix = f"galaxy:lila:{self.action.replace(' ', '-')}s:{{{user_digest}}}"
+        minute_key = f"{prefix}:minute:{minute_bucket}"
+        daily_key = f"{prefix}:day:{daily_bucket}"
         minute_ttl_ms = max(
             1, int(((minute_bucket + 1) * self.window_seconds - now) * 1000)
         )
@@ -258,7 +265,7 @@ class RedisLilaTurnRateLimiter:
         except Exception as exc:
             raise HTTPException(
                 status_code=503,
-                detail="Lila turn service temporarily unavailable",
+                detail=f"Lila {self.action} service temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from exc
 
@@ -266,19 +273,19 @@ class RedisLilaTurnRateLimiter:
             retry_after = max(1, int(self.window_seconds - (now % self.window_seconds)))
             raise HTTPException(
                 status_code=429,
-                detail="Lila turn rate limit exceeded",
+                detail=f"Lila {self.action} rate limit exceeded",
                 headers={"Retry-After": str(retry_after)},
             )
         if decision == 2:
             retry_after = max(1, int(86400 - (now % 86400)))
             raise HTTPException(
                 status_code=429,
-                detail="Daily Lila turn limit exceeded",
+                detail=f"Daily Lila {self.action} limit exceeded",
                 headers={"Retry-After": str(retry_after)},
             )
         if decision != 0 or minute_count < 1 or daily_count < 1:
             raise HTTPException(
                 status_code=503,
-                detail="Lila turn service temporarily unavailable",
+                detail=f"Lila {self.action} service temporarily unavailable",
                 headers={"Retry-After": "5"},
             )

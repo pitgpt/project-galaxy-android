@@ -557,20 +557,29 @@ def test_production_restart_from_backup_preserves_redis_limits_and_history(tmp_p
     route = "/v1/lila/turns/stream"
     history_route = "/v1/lila/conversations/production-restart/messages"
 
-    def turn(client, auth, message):
+    first_key = str(uuid4())
+    result_route = f"/v1/lila/conversations/production-restart/turns/{first_key}"
+
+    def turn(client, auth, message, key=None):
         return client.post(
             route,
-            headers={**auth, "Idempotency-Key": str(uuid4())},
+            headers={**auth, "Idempotency-Key": key or str(uuid4())},
             json={"conversation_id": "production-restart", "message": message},
         )
 
     with app_client(settings) as (client, store):
         assert client.get("/ready").status_code == 200
-        assert _completed_stream(turn(client, owner, "First durable turn"))["text"] == "Ready"
+        assert client.get(result_route, headers=owner).status_code == 404
+        first = _completed_stream(turn(client, owner, "First durable turn", first_key))
+        assert first["text"] == "Ready"
 
     recovered_settings = _restored_settings(settings, store, tmp_path)
     with app_client(recovered_settings) as (client, _):
         assert client.get("/ready").status_code == 200
+        replay = client.get(result_route, headers=owner)
+        assert replay.status_code == 200
+        assert replay.json()["response"] == first
+        assert client.get(result_route, headers=other_owner).status_code == 404
         limited = turn(client, owner, "Must not reach the provider")
         assert limited.status_code == 429
         assert limited.json()["detail"] == "Daily Lila turn limit exceeded"

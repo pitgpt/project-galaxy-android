@@ -219,6 +219,15 @@ def create_app(
                 app.state.settings.lila_turns_per_day,
             )
 
+        if app.state.redis is not None:
+            app.state.lila_turn_result_rate_limiter = RedisLilaTurnRateLimiter(
+                app.state.redis, limit=60, daily_limit=5_000, action="turn result",
+            )
+        else:
+            app.state.lila_turn_result_rate_limiter = InMemoryLilaTurnRateLimiter(
+                limit=60, daily_limit=5_000, action="turn result",
+            )
+
         app.state.lila_store = lila_store
         app.state.lila_provider_config = None
         app.state.lila_history_reader = lila_history_reader
@@ -1257,7 +1266,7 @@ def create_app(
         if not conversation_id.strip() or len(conversation_id) > 128:
             raise HTTPException(status_code=422, detail="Conversation ID is invalid")
         try:
-            await request.app.state.lila_turn_rate_limiter.check(user_id)
+            await request.app.state.lila_turn_result_rate_limiter.check(user_id)
         except HTTPException:
             raise
         except Exception:
