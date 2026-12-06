@@ -106,10 +106,11 @@ jobs:
           image=ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
           docker run --detach --rm --name lila-ci-ollama \
             --publish 127.0.0.1:11434:11434 \
-            --env OLLAMA_NO_CLOUD=1 --env OLLAMA_CONTEXT_LENGTH=2048 "$image"
+            --env OLLAMA_NO_CLOUD=1 --env OLLAMA_CONTEXT_LENGTH=2048 \
+            --env OLLAMA_HOST=0.0.0.0:11434 "$image"
           trap 'docker logs --tail 30 lila-ci-ollama; docker stop lila-ci-ollama' EXIT
-          curl --silent --show-error --fail --retry 20 --retry-connrefused --retry-delay 1 \
-            --max-time 5 http://127.0.0.1:11434/api/version
+          curl --silent --show-error --fail --retry 45 --retry-all-errors --retry-delay 1 \
+            --max-time 5 --retry-max-time 60 http://127.0.0.1:11434/api/version
           docker exec lila-ci-ollama ollama pull "$LILA_LIVE_OLLAMA_MODEL_ID"
           python -m pytest -p no:cacheprovider -q tests/test_lila_core_configured_local_provider_e2e.py \
             -k real_native_ollama
