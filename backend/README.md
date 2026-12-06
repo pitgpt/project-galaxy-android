@@ -35,6 +35,8 @@ The test uses disposable storage and a temporary identity issuer. It sends one s
 
 Run these commands from `backend`. Supply the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
 
+For persistent storage outside the supplied backend image, check the SQLite library loaded by the actual Core interpreter with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`. Use a build with the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug). The backend image and Windows storage CI use SQLite 3.54.1.
+
 Run backup creation under the account that reads the existing database. Use its absolute `LILA_DATABASE_PATH` as the first argument and a new filename in private storage as the second.
 
 ```powershell
