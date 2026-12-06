@@ -189,6 +189,8 @@ Before publishing a new snapshot, Core checks the SQLite file and its foreign ke
 
 Local Windows verification detected six forms of corruption that produced SQLite `integrity_check = ok`. Core rejected all six and left the destination empty. The Windows restore test also recovered the provider credential and conversation model selection. The full local backend suite reported **272 passed, 6 skipped**.
 
+The [offline backup verifier](../../backend/README.md#verify-a-backup-before-restore) runs the same checks against a finished snapshot under the current account. It opens the file read-only without initializing or migrating it, refuses SQLite sidecars, and reads the key through the same configuration as the service. Run it under the destination service account before starting a restore rehearsal.
+
 
 ## Exact-head backend CI refresh — 2026-12-05
 

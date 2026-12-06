@@ -21,6 +21,7 @@ import sqlite3
 import stat
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Sequence
@@ -288,6 +289,21 @@ class SqliteLilaStore:
         await self.initialize()
         await asyncio.to_thread(self._backup_sync, destination)
 
+    def verify_backup(self) -> int:
+        """Verify an offline standalone snapshot without migrations or file changes."""
+        file_stat = self._path.lstat()
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+            raise LilaStoreIntegrityError("Lila backup must be a private regular file")
+        _check_private_directory(self._path.parent)
+        _check_private_directory(self._path)
+        for suffix in ("-wal", "-shm", "-journal"):
+            if os.path.lexists(self._path.with_name(self._path.name + suffix)):
+                raise LilaStoreIntegrityError("Lila backup must be standalone without SQLite sidecars")
+
+        uri = self._path.as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as snapshot:
+            return self._validate_backup(snapshot, require_current_schema=False)
+
     def _ensure_initialized_sync(self) -> None:
         with self._init_lock:
             if self._initialized:
@@ -333,10 +349,7 @@ class SqliteLilaStore:
             source.backup(snapshot)
             source.close()
             source = None
-            result = snapshot.execute("PRAGMA integrity_check").fetchall()
-            if result != [("ok",)]:
-                raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation")
-            self._validate_backup_data(snapshot)
+            self._validate_backup(snapshot, require_current_schema=True)
             snapshot.close()
             snapshot = None
             os.link(temporary, destination)
@@ -348,13 +361,25 @@ class SqliteLilaStore:
             temporary.unlink(missing_ok=True)
             temporary.with_name(temporary.name + "-journal").unlink(missing_ok=True)
 
-    def _validate_backup_data(self, snapshot: sqlite3.Connection) -> None:
+    def _validate_backup(self, snapshot: sqlite3.Connection, *, require_current_schema: bool) -> int:
+        try:
+            result = snapshot.execute("PRAGMA integrity_check").fetchall()
+        except sqlite3.DatabaseError:
+            raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation") from None
+        if result != [("ok",)]:
+            raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation")
+        return self._validate_backup_data(snapshot, require_current_schema=require_current_schema)
+
+    def _validate_backup_data(
+        self, snapshot: sqlite3.Connection, *, require_current_schema: bool,
+    ) -> int:
         """Check authenticated records one at a time in the private snapshot."""
         try:
             version = snapshot.execute("PRAGMA user_version").fetchone()[0]
             row = snapshot.execute("SELECT key_check FROM lila_meta WHERE singleton=1").fetchone()
             if (
-                version != self._SCHEMA_VERSION
+                not 1 <= version <= self._SCHEMA_VERSION
+                or (require_current_schema and version != self._SCHEMA_VERSION)
                 or row is None
                 or not isinstance(row[0], bytes)
                 or not hmac.compare_digest(row[0], self._key_check())
@@ -362,6 +387,21 @@ class SqliteLilaStore:
                 raise LilaStoreIntegrityError("Snapshot schema or key does not match the store")
             if snapshot.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise LilaStoreIntegrityError("Snapshot contains invalid references")
+            tables = {
+                name for (name,) in snapshot.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            schema_tables = {
+                "lila_meta": 1,
+                "lila_messages": 1,
+                "lila_memories": 1,
+                "lila_memory_terms": 2,
+                "lila_turn_requests": 3,
+                "lila_turn_metadata": 4,
+                "lila_providers": 5,
+                "lila_conversation_models": 6,
+            }
+            if any(name not in tables for name, added in schema_tables.items() if version >= added):
+                raise LilaStoreIntegrityError("Snapshot is missing a required table")
 
             for owner, conversation, sequence, role, nonce, ciphertext in snapshot.execute(
                 "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext FROM lila_messages"
@@ -374,23 +414,27 @@ class SqliteLilaStore:
                 "SELECT owner_key, memory_key, nonce, ciphertext FROM lila_memories"
             ):
                 self._decode_memory(owner, memory, nonce, ciphertext)
-            for owner, request, conversation, nonce, ciphertext in snapshot.execute(
-                "SELECT owner_key, request_key, conversation_key, response_nonce, response_ciphertext "
-                "FROM lila_turn_requests WHERE state='completed'"
-            ):
-                plaintext = self._decrypt(nonce, ciphertext, self._aad("turn_response", owner, request))
-                response = CoreTurnResponse.model_validate_json(plaintext)
-                if self._resource_key("conversation", response.conversation_id, 128) != conversation:
-                    raise LilaStoreIntegrityError("Snapshot turn belongs to a different conversation")
-            for owner, provider, nonce, ciphertext in snapshot.execute(
-                "SELECT owner_key, provider_key, nonce, ciphertext FROM lila_providers"
-            ):
-                self._decode_provider(owner, provider, nonce, ciphertext)
-            for owner, conversation, provider, nonce, ciphertext in snapshot.execute(
-                "SELECT owner_key, conversation_key, provider_key, nonce, ciphertext "
-                "FROM lila_conversation_models"
-            ):
-                self._decode_conversation_model(owner, conversation, provider, nonce, ciphertext)
+            if "lila_turn_requests" in tables:
+                for owner, request, conversation, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, request_key, conversation_key, response_nonce, response_ciphertext "
+                    "FROM lila_turn_requests WHERE state='completed'"
+                ):
+                    plaintext = self._decrypt(nonce, ciphertext, self._aad("turn_response", owner, request))
+                    response = CoreTurnResponse.model_validate_json(plaintext)
+                    if self._resource_key("conversation", response.conversation_id, 128) != conversation:
+                        raise LilaStoreIntegrityError("Snapshot turn belongs to a different conversation")
+            if "lila_providers" in tables:
+                for owner, provider, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, provider_key, nonce, ciphertext FROM lila_providers"
+                ):
+                    self._decode_provider(owner, provider, nonce, ciphertext)
+            if "lila_conversation_models" in tables:
+                for owner, conversation, provider, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, conversation_key, provider_key, nonce, ciphertext "
+                    "FROM lila_conversation_models"
+                ):
+                    self._decode_conversation_model(owner, conversation, provider, nonce, ciphertext)
+            return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
 

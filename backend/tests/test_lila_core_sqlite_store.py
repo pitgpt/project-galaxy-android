@@ -7,6 +7,8 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -318,6 +320,84 @@ def test_online_backup_never_overwrites_an_existing_destination(tmp_path):
     assert backup_path.read_bytes() == b"preserve existing file"
 
 
+def test_verify_backup_is_read_only_for_a_legacy_snapshot(tmp_path):
+    source = SqliteLilaStore(tmp_path / "source.sqlite3", KEY)
+    backup_path = tmp_path / "backups" / "legacy & snapshot.sqlite3"
+    run(source.append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="legacy question", assistant_message="legacy response",
+    ))
+    run(source.backup_to(backup_path))
+    with closing(sqlite3.connect(backup_path)) as database:
+        for table in ("lila_conversation_models", "lila_providers", "lila_turn_metadata", "lila_turn_requests"):
+            database.execute(f"DROP TABLE {table}")
+        database.execute("PRAGMA user_version=2")
+        database.commit()
+
+    before = backup_path.read_bytes()
+    assert SqliteLilaStore(backup_path, KEY).verify_backup() == 2
+    assert backup_path.read_bytes() == before
+    assert list(backup_path.parent.iterdir()) == [backup_path]
+
+
+def test_verify_backup_refuses_sidecars_and_never_creates_missing_paths(tmp_path):
+    missing = tmp_path / "missing" / "snapshot.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        SqliteLilaStore(missing, KEY).verify_backup()
+    assert not missing.parent.exists()
+
+    source = SqliteLilaStore(tmp_path / "source.sqlite3", KEY)
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    run(source.backup_to(backup_path))
+    wal = backup_path.with_name(backup_path.name + "-wal")
+    wal.write_bytes(b"fixture sidecar")
+    with pytest.raises(LilaStoreIntegrityError, match="sidecar"):
+        SqliteLilaStore(backup_path, KEY).verify_backup()
+    assert wal.read_bytes() == b"fixture sidecar"
+
+
+def test_verify_backup_rejects_missing_table_for_claimed_schema(tmp_path):
+    source = SqliteLilaStore(tmp_path / "source.sqlite3", KEY)
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    run(source.append_turn(
+        principal_id="owner", conversation_id="chat",
+        user_message="question", assistant_message="response", model_id="saved-model",
+    ))
+    run(source.backup_to(backup_path))
+    with closing(sqlite3.connect(backup_path)) as database:
+        database.execute("DROP TABLE lila_turn_metadata")
+        database.commit()
+        assert database.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    with pytest.raises(LilaStoreIntegrityError, match="Lila backup failed authenticated data validation"):
+        SqliteLilaStore(backup_path, KEY).verify_backup()
+
+
+def test_verify_backup_command_reads_mounted_key_and_rejects_mismatch(tmp_path):
+    source = SqliteLilaStore(tmp_path / "source.sqlite3", KEY)
+    backup_path = tmp_path / "backups" / "snapshot.sqlite3"
+    run(source.backup_to(backup_path))
+    secret_path = tmp_path / "fixture-storage-key"
+    env = os.environ.copy()
+    env.pop("LILA_STORAGE_ENCRYPTION_KEY", None)
+    env["LILA_STORAGE_ENCRYPTION_KEY_FILE"] = str(secret_path)
+    module = [sys.executable, "-B", "-m", "galaxy_backend.lila_core.verify_backup", str(backup_path)]
+    backend = Path(__file__).resolve().parents[1]
+
+    secret_path.write_text(KEY.hex() + "\n", encoding="ascii")
+    success = subprocess.run(module, cwd=backend, env=env, capture_output=True, text=True, timeout=15)
+    assert success.returncode == 0, success.stderr
+    assert "Lila backup verified" in success.stdout
+    assert KEY.hex() not in success.stdout + success.stderr
+
+    wrong_key = bytes(32).hex()
+    secret_path.write_text(wrong_key + "\n", encoding="ascii")
+    rejected = subprocess.run(module, cwd=backend, env=env, capture_output=True, text=True, timeout=15)
+    assert rejected.returncode == 1
+    assert "Lila backup failed authenticated data validation" in rejected.stderr
+    assert wrong_key not in rejected.stdout + rejected.stderr
+    assert list(backup_path.parent.iterdir()) == [backup_path]
+
+
 def test_windows_database_directory_privacy_uses_acl_validation(tmp_path, monkeypatch):
     checked = []
     monkeypatch.setattr(sqlite_store_module, "_is_windows_platform", lambda: True)
@@ -450,6 +530,7 @@ Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
     backup_uri = backup_path.as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(backup_uri, uri=True)) as backup:
         assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert SqliteLilaStore(backup_path, KEY).verify_backup() == SqliteLilaStore._SCHEMA_VERSION
 
     restore_dir = private_path / "restore"
     restore_dir.mkdir()
@@ -487,6 +568,10 @@ Set-Acl -LiteralPath $env:LILA_ACL_TEST_PATH -AclObject $acl
     with pytest.raises(RuntimeError, match="private to the service account"):
         run(store.backup_to(broad_path / "blocked.sqlite3"))
     assert not list(broad_path.iterdir())
+    broad_copy = broad_path / "readable-but-not-private.sqlite3"
+    shutil.copyfile(backup_path, broad_copy)
+    with pytest.raises(RuntimeError, match="private to the service account"):
+        SqliteLilaStore(broad_copy, KEY).verify_backup()
     with pytest.raises(FileExistsError):
         run(store.backup_to(backup_path))
     assert sorted(path.name for path in backup_path.parent.iterdir()) == [backup_path.name]

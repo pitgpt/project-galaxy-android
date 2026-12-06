@@ -32,6 +32,22 @@ def _read_secret_setting(name: str, *, max_bytes: int) -> tuple[str | None, bool
     return value or None, True
 
 
+def read_lila_storage_key() -> tuple[bytes | None, bool]:
+    """Load the storage key independently of server or provider settings."""
+    key_text, file_requested = _read_secret_setting("LILA_STORAGE_ENCRYPTION_KEY", max_bytes=128)
+    if key_text is None:
+        return None, file_requested
+    if len(key_text) != 64:
+        raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value")
+    try:
+        key = bytes.fromhex(key_text)
+    except ValueError:
+        raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value") from None
+    if len(key) != 32:
+        raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must decode to exactly 32 bytes")
+    return key, file_requested
+
+
 @dataclass(frozen=True)
 class Settings:
     # Realtime/voice credentials are optional so a local-only Lila deployment
@@ -146,20 +162,7 @@ class Settings:
             "LILA_PROVIDER_API_KEY", max_bytes=4096
         )
         lila_database_path = os.getenv("LILA_DATABASE_PATH") or None
-        storage_key_text, storage_key_file_requested = _read_secret_setting(
-            "LILA_STORAGE_ENCRYPTION_KEY", max_bytes=128
-        )
-
-        lila_storage_encryption_key = None
-        if storage_key_text is not None:
-            if len(storage_key_text) != 64:
-                raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value")
-            try:
-                lila_storage_encryption_key = bytes.fromhex(storage_key_text)
-            except ValueError:
-                raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value") from None
-            if len(lila_storage_encryption_key) != 32:
-                raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must decode to exactly 32 bytes")
+        lila_storage_encryption_key, storage_key_file_requested = read_lila_storage_key()
 
         if lila_database_path is not None and not Path(lila_database_path).is_absolute():
             raise RuntimeError("LILA_DATABASE_PATH must be an absolute path on persistent local storage")
@@ -178,7 +181,7 @@ class Settings:
 
         lila_storage_requested = any((
             lila_database_path,
-            storage_key_text,
+            lila_storage_encryption_key is not None,
             storage_key_file_requested,
         ))
         lila_storage_complete = bool(

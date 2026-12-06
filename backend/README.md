@@ -31,6 +31,18 @@ python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k rea
 
 The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
 
+## Verify a backup before restore
+
+Run the check from `backend` under the account that will read the restored database. Use the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
+
+```powershell
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3"
+```
+
+Use the absolute path of a finished, standalone backup in a private directory. Keep the file unchanged while it is being checked. The verifier checks the current account's storage permissions, SQLite structure and references, and the encrypted records with the supplied key. It reports the schema version without updating even an older supported snapshot. SQLite sidecars cause verification to fail. The command needs neither the running API nor a model or identity provider.
+
+After verification, copy the snapshot to a new private location for the restore rehearsal. Start a separate Core instance against that copy and check the expected owner's history, memory and replies.
+
 ## API
 
 - `GET /health`: liveness probe.
