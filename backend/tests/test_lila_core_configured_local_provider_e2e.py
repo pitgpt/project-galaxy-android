@@ -27,7 +27,10 @@ from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.memory import MemorySnippet
-from galaxy_backend.lila_core.provider_registry import DEFAULT_LOCAL_PROVIDER_PORTS
+from galaxy_backend.lila_core.provider_registry import (
+    DEFAULT_LOCAL_PROVIDER_PORTS,
+    validate_provider_endpoint,
+)
 from galaxy_backend.main import create_app
 
 
@@ -293,22 +296,23 @@ def test_switching_local_models_preserves_provider_context_and_committed_history
     ]
 
 
-def test_real_local_runtime_streams_through_the_owner_provider_registry(live_settings, signed_auth):
-    endpoint = urlsplit(live_settings.lila_provider_base_url)
-    if endpoint.port not in DEFAULT_LOCAL_PROVIDER_PORTS:
-        pytest.skip("Use a supported loopback port to exercise the owner provider registry")
+def _check_live_registry_turn(
+    settings, signed_auth, *, provider_type, endpoint, model_id, api_key,
+):
     configure_auth, authorization = signed_auth
-    settings = configure_auth(live_settings)
-    model_id = settings.lila_provider_model_id
+    settings = configure_auth(settings)
     owner_headers = authorization()
+    provider_id = f"real-managed-{provider_type}"
     conversation_id = f"managed-{uuid4().hex}"
+    turn_key = str(uuid4())
+    message = "This is a test. Give a brief non-personal greeting."
     with TestClient(create_app(settings=settings)) as client:
         added = client.post(
             "/v1/lila/providers", headers=owner_headers,
             json={
-                "provider_id": "real-managed-local", "provider_type": "local",
-                "base_url": settings.lila_provider_base_url, "model_id": model_id,
-                "api_key": settings.lila_provider_api_key, "timeout_seconds": 120,
+                "provider_id": provider_id, "provider_type": provider_type,
+                "base_url": endpoint, "model_id": model_id,
+                "api_key": api_key, "timeout_seconds": 120,
                 "capabilities": ["chat"], "enabled": True,
             },
         )
@@ -317,21 +321,61 @@ def test_real_local_runtime_streams_through_the_owner_provider_registry(live_set
         assert "base_url" not in added.json()
         selected = client.put(
             f"/v1/lila/conversations/{conversation_id}/model", headers=owner_headers,
-            json={"provider_id": "real-managed-local", "model_id": model_id},
+            json={"provider_id": provider_id, "model_id": model_id},
         )
         assert selected.status_code == 200
-        completed = _completed_stream(client.post(
+        stream = client.post(
             "/v1/lila/turns/stream",
-            headers={**owner_headers, "Idempotency-Key": str(uuid4())},
-            json={"conversation_id": conversation_id, "message": "Reply briefly about the sea."},
-        ))
-        assert completed["provider_id"] == "real-managed-local"
+            headers={**owner_headers, "Idempotency-Key": turn_key},
+            json={"conversation_id": conversation_id, "message": message},
+        )
+        if api_key and any(api_key in item.text for item in (added, selected, stream)):
+            pytest.fail("The provider credential appeared in a Core response")
+        completed = _completed_stream(stream)
+        assert completed["provider_id"] == provider_id
         assert completed["model_id"] == model_id
+
+    with TestClient(create_app(settings=settings)) as client:
         history = client.get(
             f"/v1/lila/conversations/{conversation_id}/messages", headers=owner_headers,
         )
         assert history.status_code == 200
-        assert history.json()["messages"][-1]["content"] == completed["text"]
+        assert [item["content"] for item in history.json()["messages"]] == [message, completed["text"]]
+        replay = client.get(
+            f"/v1/lila/conversations/{conversation_id}/turns/{turn_key}", headers=owner_headers,
+        )
+        assert replay.status_code == 200
+        assert replay.json()["status"] == "completed"
+        assert replay.json()["response"] == completed
+
+
+def test_real_local_runtime_streams_through_the_owner_provider_registry(live_settings, signed_auth):
+    endpoint = live_settings.lila_provider_base_url
+    if urlsplit(endpoint).port not in DEFAULT_LOCAL_PROVIDER_PORTS:
+        pytest.skip("Use a supported loopback port to exercise the owner provider registry")
+    _check_live_registry_turn(
+        live_settings, signed_auth, provider_type="local", endpoint=endpoint,
+        model_id=live_settings.lila_provider_model_id, api_key=live_settings.lila_provider_api_key,
+    )
+
+
+def test_real_cloud_runtime_streams_through_the_owner_provider_registry(tmp_path, signed_auth):
+    endpoint = os.getenv("LILA_LIVE_CLOUD_BASE_URL")
+    model_id = os.getenv("LILA_LIVE_CLOUD_MODEL_ID")
+    api_key = os.getenv("LILA_LIVE_CLOUD_API_KEY")
+    if not any((endpoint, model_id, api_key)):
+        pytest.skip("Set the three LILA_LIVE_CLOUD settings to run one real cloud turn")
+    if not all((endpoint, model_id, api_key)):
+        pytest.fail("All three LILA_LIVE_CLOUD settings are required for cloud acceptance")
+    try:
+        validate_provider_endpoint("cloud", endpoint)
+    except ValueError:
+        pytest.fail("The cloud smoke endpoint must pass the Core public HTTPS policy")
+
+    _check_live_registry_turn(
+        _settings(tmp_path, None, None), signed_auth, provider_type="cloud",
+        endpoint=endpoint, model_id=model_id, api_key=api_key,
+    )
 
 
 @pytest.mark.parametrize("provider_case", ["stalled_provider", "live_settings"])

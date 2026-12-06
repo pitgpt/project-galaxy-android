@@ -21,6 +21,16 @@ uvicorn galaxy_backend.main:app --host 127.0.0.1 --port 8000
 
 The auth issuer, audience and JWKS URL must belong to the authentication provider selected for Galaxy. The service deliberately fails closed when those values or secrets are missing. Do not use a fake token verifier in production.
 
+## Live cloud provider acceptance
+
+Set `LILA_LIVE_CLOUD_BASE_URL` to an approved public HTTPS OpenAI-compatible base URL, set `LILA_LIVE_CLOUD_MODEL_ID`, and supply the test credential as `LILA_LIVE_CLOUD_API_KEY` in the test process environment. Run from `backend`:
+
+```bash
+python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k real_cloud_runtime
+```
+
+The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
+
 ## API
 
 - `GET /health`: liveness probe.
