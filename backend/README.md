@@ -21,6 +21,16 @@ uvicorn galaxy_backend.main:app --host 127.0.0.1 --port 8000
 
 The auth issuer, audience and JWKS URL must belong to the authentication provider selected for Galaxy. The service deliberately fails closed when those values or secrets are missing. Do not use a fake token verifier in production.
 
+## Offline Core authentication
+
+For a local Windows instance, set `LILA_LOCAL_AUTH_DATABASE_PATH` to an absolute path in a private directory and bind Core to `127.0.0.1`. The setting selects local bearer authentication. Leave it unset to use a JWT issuer such as Supabase. Use a separate SQLite file from the encrypted conversation database.
+
+```powershell
+python -m galaxy_backend.local_auth --database "C:\LilaData\auth.sqlite3" issue --owner local-owner --token-file "C:\LilaData\local-owner.token"
+```
+
+The CLI prints a token ID. Read the token from the private file and use it in the `Authorization: Bearer` header. Tokens default to 24 hours. To rotate a token, issue a new one with the same owner ID and revoke the old token with `python -m galaxy_backend.local_auth --database <absolute-path> revoke <token-id>`. Keep the auth database, the conversation database and its encryption key in protected storage.
+
 ## Native Ollama acceptance
 
 Start a local Ollama server on `127.0.0.1:11434` and set `LILA_LIVE_OLLAMA_MODEL_ID` to an installed chat model. Run from `backend`:

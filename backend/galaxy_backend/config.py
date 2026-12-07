@@ -77,6 +77,7 @@ class Settings:
     lila_database_path: str | None = None
     lila_storage_encryption_key: bytes | None = field(default=None, repr=False)
     lila_system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
+    lila_local_auth_database_path: str | None = None
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -113,13 +114,16 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        local_auth_path = os.getenv("LILA_LOCAL_AUTH_DATABASE_PATH") or None
+        if local_auth_path and not Path(local_auth_path).is_absolute():
+            raise RuntimeError("LILA_LOCAL_AUTH_DATABASE_PATH must be absolute")
         required = (
             "AUTH_JWKS_URL",
             "AUTH_ISSUER",
             "AUTH_AUDIENCE",
         )
         missing = [name for name in required if not os.getenv(name)]
-        if missing:
+        if missing and not local_auth_path:
             raise RuntimeError("Missing required environment configuration: " + ", ".join(missing))
 
         ttl = int(os.getenv("REALTIME_CLIENT_SECRET_TTL_SECONDS", "600"))
@@ -230,9 +234,10 @@ class Settings:
 
         return cls(
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
-            auth_jwks_url=os.environ["AUTH_JWKS_URL"],
-            auth_issuer=os.environ["AUTH_ISSUER"],
-            auth_audience=os.environ["AUTH_AUDIENCE"],
+            auth_jwks_url=os.getenv("AUTH_JWKS_URL", ""),
+            auth_issuer=os.getenv("AUTH_ISSUER", ""),
+            auth_audience=os.getenv("AUTH_AUDIENCE", ""),
+            lila_local_auth_database_path=local_auth_path,
             safety_identifier_hmac_key=os.getenv("SAFETY_IDENTIFIER_HMAC_KEY") or None,
             allowed_voices=voices,
             allowed_character_ids=characters,

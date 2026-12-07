@@ -63,6 +63,7 @@ from .lila_core.sqlite_store import (
 from redis.asyncio import Redis
 
 from .config import Settings
+from .local_auth import LocalTokenStore
 from .security import (
     InMemoryLilaTurnRateLimiter,
     InMemoryRateLimiter,
@@ -157,7 +158,12 @@ def create_app(
         app.state.owns_http_client = http_client is None
         app.state.lila_operator_http_client = app.state.http_client
         local_operator_client = None
-        app.state.authenticator = authenticator or JwtAuthenticator(app.state.settings)
+        if authenticator is None and app.state.settings.lila_local_auth_database_path:
+            local_auth = LocalTokenStore(app.state.settings.lila_local_auth_database_path)
+            local_auth.verify_ready()
+            app.state.authenticator = local_auth
+        else:
+            app.state.authenticator = authenticator or JwtAuthenticator(app.state.settings)
         app.state.redis = None
 
         if rate_limiter is not None:
