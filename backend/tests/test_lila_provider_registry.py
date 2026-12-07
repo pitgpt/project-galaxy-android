@@ -1912,6 +1912,37 @@ def test_memory_evidence_reads_exact_source_and_is_owner_scoped(tmp_path):
             assert source["message"]["content"] == expected
 
 
+def test_memory_inspection_reports_store_timestamps_and_explicit_kind_and_layer_filters(tmp_path):
+    client, _ = make_client(tmp_path)
+    auth_headers = auth("a")
+    with client:
+        for memory_id, kind, layer in (
+            ("lesson", "observation", "procedural"), ("guess", "hypothesis", "semantic"),
+        ):
+            payload = {
+                "content": f"Lantern inspection {memory_id}.",
+                "metadata": {
+                    "kind": kind, "layer": layer, "subject": "lantern inspection",
+                    "observed_at_ms": 1000, "confidence": 0.9,
+                },
+            }
+            assert client.put(f"/v1/lila/memories/{memory_id}", headers=auth_headers, json=payload).status_code == 200
+        url = "/v1/lila/memories/lesson"
+        initial = client.get(url, headers=auth_headers).json()
+        assert 1000 < initial["created_at_ms"] <= initial["updated_at_ms"]
+        filters = {"query": "lantern", "layer": "procedural", "kind": "observation"}
+        response = client.get("/v1/lila/memories/search", headers=auth_headers, params=filters)
+        assert [item["memory_id"] for item in response.json()["memories"]] == ["lesson"]
+        assert "created_at_ms" not in response.json()["memories"][0]
+        assert client.get("/v1/lila/memories/search", headers=auth_headers, params={
+            **filters, "kind": "hypothesis",
+        }).json()["memories"] == []
+        assert client.put(url, headers=auth_headers, json={"content": "Revised lantern checklist."}).status_code == 200
+        updated = client.get(url, headers=auth_headers).json()
+        assert updated["created_at_ms"] == initial["created_at_ms"]
+        assert updated["updated_at_ms"] >= initial["updated_at_ms"]
+
+
 def test_memory_search_applies_validity_window_and_keeps_old_records_inspectable(tmp_path):
     client, _ = make_client(tmp_path)
     memory_url = "/v1/lila/memories/seasonal-plan"
@@ -1973,7 +2004,8 @@ def test_memory_archive_preserves_history_and_removes_record_from_retrieval(tmp_
             "memories": [archived.json()],
         }
         assert client.get(memory_url, headers=auth("b")).status_code == 404
-        assert client.get(memory_url, headers=auth("a")).json() == archived.json()
+        record = client.get(memory_url, headers=auth("a")).json()
+        assert {field: record[field] for field in archived.json()} == archived.json()
         assert client.get(f"{memory_url}/revisions", headers=auth("a")).json() == {
             "revisions": [{"memory_id": "home", "content": "Home is Kazan"}],
         }

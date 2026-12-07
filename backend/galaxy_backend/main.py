@@ -47,10 +47,13 @@ from .lila_core.memory import (
     IdempotentTurnInProgress,
     LilaContinuitySnapshot,
     MemoryId,
+    MemoryKind,
+    MemoryLayer,
     MemoryMetadata,
     MemorySnippet,
     MemoryState,
     ResolvedMemoryEvidence,
+    StoredMemoryRecord,
 )
 from .lila_core.memory_model_extraction import LocalModelMemoryExtractor
 from .lila_core.provider_registry import validate_provider_endpoint
@@ -660,6 +663,8 @@ def create_app(
         limit: int = Query(default=8, ge=1, le=20),
         state: MemoryState | None = None,
         valid_at_ms: int | None = Query(default=None, ge=0),
+        kind: MemoryKind | None = None,
+        layer: MemoryLayer | None = None,
     ):
         reader = await require_lila_memory_component(request, user_id, writer=False)
         if not query.strip():
@@ -674,6 +679,8 @@ def create_app(
                 limit=limit,
                 **({"state": state} if state is not None else {}),
                 **({"valid_at_ms": valid_at_ms} if valid_at_ms is not None else {}),
+                **({"kind": kind} if kind is not None else {}),
+                **({"layer": layer} if layer is not None else {}),
             )
             memories = [MemorySnippet.model_validate(record) for record in records]
             return LilaMemorySearchResponse(memories=memories)
@@ -686,7 +693,7 @@ def create_app(
 
     @app.get(
         "/v1/lila/memories/{memory_id}",
-        response_model=MemorySnippet,
+        response_model=StoredMemoryRecord,
         response_model_exclude_none=True,
     )
     async def get_lila_memory(
@@ -698,7 +705,7 @@ def create_app(
         if not memory_id.strip() or len(memory_id) > 128:
             raise HTTPException(status_code=422, detail="Lila memory ID is invalid")
         try:
-            record = await reader.get_memory(principal_id=user_id, memory_id=memory_id)
+            record = await reader.get_stored_memory(principal_id=user_id, memory_id=memory_id)
         except Exception:
             raise HTTPException(
                 status_code=503, detail="Lila memory record is temporarily unavailable",

@@ -111,6 +111,13 @@ class MemorySnippet(BaseModel):
         )
 
 
+class StoredMemoryRecord(MemorySnippet):
+    """Current record and its server-owned persistence timestamps."""
+
+    created_at_ms: int = Field(ge=0)
+    updated_at_ms: int = Field(ge=0)
+
+
 class LilaContinuitySnapshot(BaseModel):
     """Bounded owner-authorized continuity data for clients and future planners."""
 

@@ -47,6 +47,7 @@ from .memory import (
     MemoryState,
     ResolvedMemoryEvidence,
     StoredConversationMessage,
+    StoredMemoryRecord,
 )
 from .memory_extraction import ExtractedMemory, extract_user_memory, normalize_memory_content, opposite_preferences
 from .memory_model_extraction import LocalModelMemoryExtractor
@@ -2223,6 +2224,7 @@ class SqliteLilaStore:
     async def search_relevant_memories(
         self, *, principal_id: str, query: str, limit: int,
         state: MemoryState = "active", valid_at_ms: int | None = None,
+        kind: MemoryKind | None = None, layer: MemoryLayer | None = None,
     ) -> Sequence[MemorySnippet]:
         if not 0 <= limit <= 20:
             raise ValueError("memory limit must be between 0 and 20")
@@ -2232,7 +2234,9 @@ class SqliteLilaStore:
         owner_key = self._owner_key(principal_id)
         await self._process_owner_memory_queue(owner_key)
         epoch_ms = int(time.time() * 1000) if valid_at_ms is None else valid_at_ms
-        return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit, state, epoch_ms)
+        return await asyncio.to_thread(
+            self._search_memories_sync, owner_key, query, limit, state, epoch_ms, kind=kind, layer=layer,
+        )
 
     async def _process_owner_memory_queue(self, owner_key: str) -> None:
         try:
@@ -2460,7 +2464,8 @@ class SqliteLilaStore:
             )
 
     def _search_memories_sync(
-        self, owner_key: str, query: str, limit: int, state: MemoryState, epoch_ms: int
+        self, owner_key: str, query: str, limit: int, state: MemoryState, epoch_ms: int, *,
+        kind: MemoryKind | None = None, layer: MemoryLayer | None = None,
     ) -> tuple[MemorySnippet, ...]:
         query_term_keys = self._term_keys(
             owner_key, query, self._MAX_QUERY_TERMS
@@ -2537,6 +2542,11 @@ class SqliteLilaStore:
             )
             if not memory.is_searchable_at(state, epoch_ms):
                 continue
+            metadata = memory.metadata
+            if kind is not None and (metadata is None or metadata.kind != kind):
+                continue
+            if layer is not None and (metadata is None or metadata.layer != layer):
+                continue
             if query_term_keys:
                 # Recompute against authenticated plaintext so a stale or
                 # modified auxiliary index cannot create false-positive matches.
@@ -2563,7 +2573,7 @@ class SqliteLilaStore:
 
         ranked.sort(key=lambda item: item[0])
         selected = tuple(memory for _, memory in ranked[:limit])
-        if not query_term_keys or state != "active" or len(selected) == limit:
+        if not query_term_keys or state != "active" or len(selected) == limit or kind is not None or layer is not None:
             return selected
         return selected + self._expand_memory_links(owner_key, selected, epoch_ms, min(2, limit - len(selected)))
 
@@ -2603,12 +2613,28 @@ class SqliteLilaStore:
         return await asyncio.to_thread(self._get_memory_sync, owner_key, memory_key)
 
     def _get_memory_sync(self, owner_key: str, memory_key: str) -> MemorySnippet | None:
+        row = self._get_memory_row(owner_key, memory_key)
+        return self._decode_memory(owner_key, memory_key, row["nonce"], row["ciphertext"]) if row else None
+
+    def _get_memory_row(self, owner_key: str, memory_key: str) -> sqlite3.Row | None:
         with closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+            return connection.execute(
+                "SELECT nonce, ciphertext, created_at_ms, updated_at_ms FROM lila_memories "
+                "WHERE owner_key=? AND memory_key=?",
                 (owner_key, memory_key),
             ).fetchone()
-        return self._decode_memory(owner_key, memory_key, *row) if row is not None else None
+
+    async def get_stored_memory(self, *, principal_id: str, memory_id: str) -> StoredMemoryRecord | None:
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        memory_key = self._resource_key("memory", memory_id, 128)
+        row = await asyncio.to_thread(self._get_memory_row, owner_key, memory_key)
+        if row is None:
+            return None
+        memory = self._decode_memory(owner_key, memory_key, row["nonce"], row["ciphertext"])
+        return StoredMemoryRecord(
+            **memory.model_dump(), created_at_ms=row["created_at_ms"], updated_at_ms=row["updated_at_ms"],
+        )
 
     async def load_memory_evidence(
         self, *, principal_id: str, memory_id: str

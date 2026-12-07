@@ -8,6 +8,8 @@ Use the existing Core bearer token. `GET /v1/lila/memories/search?query=...&stat
 
 The upsert endpoint accepts optional `metadata`, including `valid_from_ms` and `valid_until_ms` in UTC epoch milliseconds. The start is inclusive and the end exclusive. Search defaults to the current time. Use `valid_at_ms` to apply the window to another time, or fetch a record by ID to inspect it regardless of validity. The time filter applies to the current record versions. Use the revision endpoint to inspect older record versions.
 
+The owner inspection route includes server-owned `created_at_ms` and `updated_at_ms` timestamps in UTC epoch milliseconds. Search also accepts optional `kind` and `layer` filters that apply together to direct matches. These filters keep unclassified and related records outside the result when their metadata does not satisfy the request.
+
 Use `GET /v1/lila/memories/{memory_id}/evidence` to resolve the current record's references into original committed messages, including their conversation IDs, sequence numbers and timestamps. The endpoint uses the same authenticated owner scope for both the memory and each source. It can resolve messages beyond the recent conversation window.
 
 An upsert can set `related_memory_ids` to existing record IDs from the same owner. An empty list clears the links. When a lexical query leaves room in the result limit, active search can add up to two active, currently valid targets from those links. It follows one hop and keeps direct matches first.
