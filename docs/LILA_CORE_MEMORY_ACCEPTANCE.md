@@ -57,3 +57,11 @@ The `test_real_model_recall_token_and_latency_comparison` case uses the same Cor
 | Qwen 3.5 9B | 104 → 143 | 2 → 20 | 7.35 → 2.32 |
 
 These are two comparisons on one synthetic prompt. The history request ran first for each model, so timing includes warm-up effects and does not establish a speed change caused by memory. The initial run had correct recalled values in full sentences and exposed an overly strict exact-string assertion. The test now evaluates recall of the expected answer regardless of wrapper prose.
+
+## Packaged Windows migration rehearsal
+
+Export both application packages with `backend/Export-LilaCoreWindowsApp.ps1`. Extract each and point `LILA_TEST_BASELINE_PACKAGE_ROOT` and `LILA_TEST_CANDIDATE_PACKAGE_ROOT` to their respective `backend` directories. Run `python -m pytest -q -s tests/test_lila_packaged_upgrade.py` from the backend directory.
+
+The Windows rehearsal used the original package from PR #154 (`a6164e1fcfd8e61fff7f865346aabb12ed8c26bf`) to create a schema-7 database containing history, a memory, an owner character profile and a provider registration. The packaged candidate (`6f98af1f25c23705ddca0e18367035eb73d3ab3c`) opened a verified recovery copy and migrated it to schema 13. The checks verified local authentication, source history, the original configuration and memory, a new revision, and a schema-13 backup. The old package then restored the original backup with fresh local authentication. Keep the pre-upgrade backup for rollback because the old application cannot open the migrated schema and post-upgrade writes are absent from the pre-upgrade snapshot.
+
+The candidate ZIP has SHA-256 `94f77e799f0a6f66c4dc46f1489da4fbed392f2a07f0f5fb01884a2029c5ed43`. This rehearsal used the workstation test interpreter with SQLite 3.50.4. The installed service runtime and production data were outside the rehearsal. Access to the protected service directory was denied under the available account. The installed service remained running and returned HTTP 200 on health and readiness.
