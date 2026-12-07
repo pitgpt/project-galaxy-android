@@ -372,7 +372,11 @@ def create_app(
         maintenance_interval = app.state.settings.lila_memory_maintenance_interval_seconds
         if isinstance(maintenance_store, SqliteLilaStore) and maintenance_interval > 0:
             maintenance_task = asyncio.create_task(
-                maintenance_store.run_memory_maintenance(maintenance_stop, maintenance_interval)
+                maintenance_store.run_memory_maintenance(
+                    maintenance_stop, maintenance_interval,
+                    archive_after_days=app.state.settings.lila_memory_archive_after_days,
+                    archive_max_importance=app.state.settings.lila_memory_archive_max_importance,
+                )
             )
         try:
             yield

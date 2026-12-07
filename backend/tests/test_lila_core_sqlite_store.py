@@ -155,6 +155,48 @@ def test_user_procedural_lessons_retain_the_original_evidence(tmp_path):
     assert not run(store.search_relevant_memories(principal_id="owner", query="invented", limit=5))
 
 
+def test_retention_archives_only_old_low_importance_memories_across_restarts(tmp_path):
+    database_path = tmp_path / "retention.sqlite3"
+    store = SqliteLilaStore(database_path, KEY)
+    owner = "owner"
+    run(store.append_turn(
+        principal_id=owner, conversation_id="old-chat",
+        user_message="Original maintenance record.", assistant_message="Understood.",
+    ))
+    for memory_id, importance in (("low", 0.1), ("high", 0.9), ("later-low", 0.2), ("recent", 0.1)):
+        run(store.save_memory(
+            principal_id=owner,
+            memory=MemorySnippet(
+                memory_id=memory_id, content=f"Maintenance record {memory_id}",
+                metadata={
+                    "kind": "observation", "subject": "maintenance", "observed_at_ms": 1,
+                    "importance": importance, "confidence": 1,
+                    "evidence": [{"conversation_id": "old-chat", "sequence": 1}],
+                },
+            ),
+        ))
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        for memory_id, timestamp in (("low", 1), ("high", 2), ("later-low", 3)):
+            connection.execute(
+                "UPDATE lila_memories SET updated_at_ms=? WHERE memory_key=?",
+                (timestamp, store._resource_key("memory", memory_id, 128)),
+            )
+    store._archive_stale_memories(cutoff_ms=100, max_importance=0.25, batch_size=1)
+    assert run(store.get_memory(principal_id=owner, memory_id="low")).state == "archived"
+    reopened = SqliteLilaStore(database_path, KEY)
+    run(reopened.initialize())
+    reopened._archive_stale_memories(cutoff_ms=101, max_importance=0.25, batch_size=1)
+    assert run(reopened.get_memory(principal_id=owner, memory_id="later-low")).state is None
+    reopened._archive_stale_memories(cutoff_ms=102, max_importance=0.25, batch_size=1)
+    assert run(reopened.get_memory(principal_id=owner, memory_id="later-low")).state == "archived"
+    for memory_id in ("high", "recent"):
+        assert run(reopened.get_memory(principal_id=owner, memory_id=memory_id)).state is None
+    revisions = run(reopened.load_memory_revisions(principal_id=owner, memory_id="later-low"))
+    assert len(revisions) == 1 and revisions[0].state is None
+    evidence, = run(reopened.load_memory_evidence(principal_id=owner, memory_id="later-low"))
+    assert evidence.message.content == "Original maintenance record."
+
+
 def test_maintenance_moves_to_next_owner_when_a_batch_fails(tmp_path, monkeypatch):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     owners = ["owner-a", "owner-b"]

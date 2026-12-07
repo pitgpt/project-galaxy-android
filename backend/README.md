@@ -159,6 +159,14 @@ default interval is 30 seconds. Set
 `LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS=0` to disable background processing
 while keeping the bounded processing that runs during retrieval.
 
+Automatic archival is disabled unless `LILA_MEMORY_ARCHIVE_AFTER_DAYS` is set
+above zero. Each maintenance tick then examines up to 32 old records. Active
+records with explicit metadata and importance at or below
+`LILA_MEMORY_ARCHIVE_MAX_IMPORTANCE` (default 0.25) are archived. Age is measured
+since the last update. The sweep checkpoint, state changes, and revisions are
+committed together. Owners can still inspect the records and their sources or
+set the records back to active.
+
 ## API
 
 - `GET /health`: liveness probe.

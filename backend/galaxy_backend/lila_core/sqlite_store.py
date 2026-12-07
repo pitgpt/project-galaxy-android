@@ -279,7 +279,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 11
+    _SCHEMA_VERSION = 12
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -517,6 +517,7 @@ class SqliteLilaStore:
                 "lila_memory_jobs": 9,
                 "lila_memory_exclusions": 10,
                 "lila_memory_source_exclusions": 11,
+                "lila_memory_maintenance": 12,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -756,6 +757,18 @@ class SqliteLilaStore:
                 )
                 connection.execute(_MEMORY_EXCLUSIONS_SCHEMA)
                 connection.execute(_MEMORY_SOURCE_EXCLUSIONS_SCHEMA)
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_memory_maintenance (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        updated_at_ms INTEGER NOT NULL,
+                        owner_key TEXT NOT NULL,
+                        memory_key TEXT NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lila_memories_retention "
+                    "ON lila_memories(updated_at_ms, owner_key, memory_key)"
+                )
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -1553,7 +1566,10 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Memory job belongs to a different conversation")
         return conversation_id
 
-    async def run_memory_maintenance(self, stop: asyncio.Event, interval_seconds: int) -> None:
+    async def run_memory_maintenance(
+        self, stop: asyncio.Event, interval_seconds: int, *,
+        archive_after_days: int = 0, archive_max_importance: float = 0.25,
+    ) -> None:
         """Process one bounded owner batch per tick without requiring an inference."""
         cursor = ""
         while not stop.is_set():
@@ -1564,6 +1580,48 @@ class SqliteLilaStore:
                     cursor = await asyncio.to_thread(self._maintain_memory_queue, cursor)
                 except Exception:
                     logger.warning("Lila memory maintenance deferred after queue selection failed")
+                if archive_after_days and not stop.is_set():
+                    cutoff_ms = time.time_ns() // 1_000_000 - archive_after_days * 86_400_000
+                    try:
+                        await asyncio.to_thread(
+                            self._archive_stale_memories,
+                            cutoff_ms=cutoff_ms, max_importance=archive_max_importance,
+                        )
+                    except Exception:
+                        logger.warning("Lila memory maintenance deferred the archive sweep")
+
+    def _archive_stale_memories(
+        self, *, cutoff_ms: int, max_importance: float, batch_size: int = 32
+    ) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                cursor = connection.execute(
+                    "SELECT updated_at_ms, owner_key, memory_key FROM lila_memory_maintenance WHERE singleton=1"
+                ).fetchone()
+                position = tuple(cursor) if cursor is not None else (-1, "", "")
+                rows = connection.execute(
+                    "SELECT updated_at_ms, owner_key, memory_key, nonce, ciphertext FROM lila_memories "
+                    "WHERE updated_at_ms<? AND (updated_at_ms, owner_key, memory_key)>(?, ?, ?) "
+                    "ORDER BY updated_at_ms, owner_key, memory_key LIMIT ?",
+                    (cutoff_ms, *position, batch_size),
+                ).fetchall()
+                for _, owner_key, memory_key, nonce, ciphertext in rows:
+                    old = self._decode_memory(owner_key, memory_key, nonce, ciphertext)
+                    if old.state not in (None, "active") or old.metadata is None:
+                        continue
+                    if old.metadata.importance <= max_importance:
+                        self._archive_memory_revision(connection, owner_key, memory_key, old)
+                        self._update_memory_payload(
+                            connection, owner_key, memory_key, old.model_copy(update={"state": "archived"})
+                        )
+                if len(rows) == batch_size:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO lila_memory_maintenance VALUES (1, ?, ?, ?)",
+                        tuple(rows[-1])[:3],
+                    )
+                else:
+                    connection.execute("DELETE FROM lila_memory_maintenance WHERE singleton=1")
 
     def _maintain_memory_queue(self, after_owner: str) -> str:
         with closing(self._connect()) as connection:

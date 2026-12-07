@@ -84,6 +84,8 @@ class Settings:
     lila_embedding_base_url: str | None = None
     lila_embedding_model_id: str | None = None
     lila_memory_maintenance_interval_seconds: int = 30
+    lila_memory_archive_after_days: int = 0
+    lila_memory_archive_max_importance: float = 0.25
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -126,6 +128,13 @@ class Settings:
             raise RuntimeError("LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS must be an integer") from None
         if not 0 <= maintenance_interval <= 3600:
             raise RuntimeError("LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS must be between 0 and 3600")
+        try:
+            archive_after_days = int(os.getenv("LILA_MEMORY_ARCHIVE_AFTER_DAYS", "0"))
+            archive_max_importance = float(os.getenv("LILA_MEMORY_ARCHIVE_MAX_IMPORTANCE", "0.25"))
+        except ValueError:
+            raise RuntimeError("Lila memory archive age and importance must be numeric") from None
+        if not 0 <= archive_after_days <= 36500 or not 0 <= archive_max_importance <= 1:
+            raise RuntimeError("Lila memory archive age or importance is outside the supported range")
         try:
             memory_context_bytes = int(os.getenv("LILA_MEMORY_CONTEXT_BYTES", str(DEFAULT_MEMORY_CONTEXT_BYTES)))
         except ValueError:
@@ -282,4 +291,6 @@ class Settings:
             lila_embedding_base_url=os.getenv("LILA_EMBEDDING_BASE_URL") or None,
             lila_embedding_model_id=os.getenv("LILA_EMBEDDING_MODEL_ID") or None,
             lila_memory_maintenance_interval_seconds=maintenance_interval,
+            lila_memory_archive_after_days=archive_after_days,
+            lila_memory_archive_max_importance=archive_max_importance,
         )
