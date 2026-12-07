@@ -239,6 +239,30 @@ def test_direct_preference_conflicts_are_disputed_with_provenance(tmp_path, posi
     assert linked.related_memory_ids == (first.memory_id,)
 
 
+def test_forgotten_memory_sources_remain_in_history_but_leave_inference(tmp_path):
+    database_path = tmp_path / "forgotten.sqlite3"
+    store = SqliteLilaStore(database_path, KEY)
+    for owner in ("owner", "other"):
+        run(store.append_turn(
+            principal_id=owner, conversation_id="shared",
+            user_message="Remember that the lantern is cobalt glass.",
+            assistant_message="I will remember cobalt glass.",
+        ))
+        run(store.append_turn(
+            principal_id=owner, conversation_id="shared",
+            user_message="We are preparing an inspection.", assistant_message="Understood.",
+        ))
+    memory, = run(store.search_relevant_memories(principal_id="owner", query="cobalt", limit=8))
+    assert run(store.delete_memory(principal_id="owner", memory_id=memory.memory_id))
+    reopened = SqliteLilaStore(database_path, KEY)
+    context = run(reopened.load_recent_messages(principal_id="owner", conversation_id="shared", limit=20))
+    assert [message.content for message in context] == ["We are preparing an inspection.", "Understood."]
+    visible_history, _ = run(reopened.load_conversation_page(principal_id="owner", conversation_id="shared"))
+    assert len(visible_history) == 4
+    assert "cobalt glass" in visible_history[0].content
+    assert len(run(reopened.load_recent_messages(principal_id="other", conversation_id="shared", limit=20))) == 4
+
+
 def test_lexical_ties_prefer_exact_phrase_then_importance_and_confidence(tmp_path):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     for memory_id, content, importance, confidence in (
@@ -270,6 +294,7 @@ def test_memory_corrections_preserve_owner_scoped_revisions(tmp_path):
     corrected = MemorySnippet(memory_id="base", content="Nebula station in the south")
     run(store.save_memory(principal_id="owner", memory=original))
     with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TABLE lila_memory_source_exclusions")
         connection.execute("DROP TABLE lila_memory_exclusions")
         connection.execute("DROP TABLE lila_memory_jobs")
         connection.execute("DROP TABLE lila_memory_revisions")
@@ -546,9 +571,10 @@ def test_restore_applies_newer_memory_exclusions_without_changing_sources(tmp_pa
     recovered = SqliteLilaStore(restore_path, KEY)
     assert not run(recovered.search_relevant_memories(principal_id="owner", query="observatories", limit=8))
     assert len(run(recovered.search_relevant_memories(principal_id="other", query="observatories", limit=8))) == 1
-    assert run(recovered.load_recent_messages(
-        principal_id="owner", conversation_id="old-chat", limit=2
-    ))[0].content == "I prefer observatories."
+    for chat in ("old-chat", "queued-in-backup"):
+        assert not run(recovered.load_recent_messages(principal_id="owner", conversation_id=chat, limit=2))
+        history, _ = run(recovered.load_conversation_page(principal_id="owner", conversation_id=chat))
+        assert history[0].content == "I prefer observatories."
 
 
 def test_database_uses_wal_and_private_file_mode(tmp_path):

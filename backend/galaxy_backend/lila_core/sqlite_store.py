@@ -54,6 +54,13 @@ _MEMORY_EXCLUSIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS lila_memory_exclusions
     PRIMARY KEY(owner_key, memory_key)
 ) WITHOUT ROWID"""
 
+_MEMORY_SOURCE_EXCLUSIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS lila_memory_source_exclusions (
+    owner_key TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    PRIMARY KEY(owner_key, conversation_key, sequence)
+) WITHOUT ROWID"""
+
 
 class ProviderAlreadyExists(RuntimeError):
     """An owner already has a provider with this identifier."""
@@ -272,7 +279,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 10
+    _SCHEMA_VERSION = 11
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -377,7 +384,8 @@ class SqliteLilaStore:
             row = ledger.execute("SELECT key_check FROM lila_meta WHERE singleton=1").fetchone()
             if row is None or not isinstance(row[0], bytes) or not hmac.compare_digest(row[0], self._key_check()):
                 raise LilaStoreIntegrityError("Restore exclusions database does not match the storage key")
-            if ledger.execute("PRAGMA user_version").fetchone()[0] < 10:
+            ledger_version = ledger.execute("PRAGMA user_version").fetchone()[0]
+            if not 10 <= ledger_version <= self._SCHEMA_VERSION:
                 raise LilaStoreIntegrityError("Restore exclusions database has no supported exclusion ledger")
             recovery.execute("PRAGMA journal_mode=DELETE")
             recovery.execute("PRAGMA foreign_keys=ON")
@@ -385,10 +393,16 @@ class SqliteLilaStore:
             recovery.execute("BEGIN IMMEDIATE")
             with recovery:
                 recovery.execute(_MEMORY_EXCLUSIONS_SCHEMA)
+                recovery.execute(_MEMORY_SOURCE_EXCLUSIONS_SCHEMA)
                 recovery.executemany(
                     "INSERT OR IGNORE INTO lila_memory_exclusions (owner_key, memory_key) VALUES (?, ?)",
                     ledger.execute("SELECT owner_key, memory_key FROM lila_memory_exclusions"),
                 )
+                if ledger_version >= 11:
+                    recovery.executemany(
+                        "INSERT OR IGNORE INTO lila_memory_source_exclusions VALUES (?, ?, ?)",
+                        ledger.execute("SELECT owner_key, conversation_key, sequence FROM lila_memory_source_exclusions"),
+                    )
                 recovery.execute(
                     "DELETE FROM lila_memories WHERE (owner_key, memory_key) IN "
                     "(SELECT owner_key, memory_key FROM lila_memory_exclusions)"
@@ -502,6 +516,7 @@ class SqliteLilaStore:
                 "lila_memory_revisions": 8,
                 "lila_memory_jobs": 9,
                 "lila_memory_exclusions": 10,
+                "lila_memory_source_exclusions": 11,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -740,6 +755,7 @@ class SqliteLilaStore:
                     ) WITHOUT ROWID"""
                 )
                 connection.execute(_MEMORY_EXCLUSIONS_SCHEMA)
+                connection.execute(_MEMORY_SOURCE_EXCLUSIONS_SCHEMA)
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -883,8 +899,11 @@ class SqliteLilaStore:
         connection = self._connect()
         try:
             rows = connection.execute(
-                "SELECT sequence, role, nonce, ciphertext FROM lila_messages "
-                "WHERE owner_key=? AND conversation_key=? ORDER BY sequence DESC LIMIT ?",
+                "SELECT m.sequence, m.role, m.nonce, m.ciphertext FROM lila_messages AS m "
+                "WHERE m.owner_key=? AND m.conversation_key=? AND NOT EXISTS ("
+                "SELECT 1 FROM lila_memory_source_exclusions AS x WHERE x.owner_key=m.owner_key "
+                "AND x.conversation_key=m.conversation_key AND x.sequence=m.sequence"
+                ") ORDER BY m.sequence DESC LIMIT ?",
                 (owner_key, conversation_key, limit),
             ).fetchall()
         finally:
@@ -1566,6 +1585,7 @@ class SqliteLilaStore:
             "SELECT 1 FROM lila_memory_exclusions WHERE owner_key=? AND memory_key=?",
             (owner_key, memory_key),
         ).fetchone() is not None:
+            self._exclude_memory_source_turn(connection, owner_key, conversation_key, sequence)
             return
         conversation_id = self._decode_memory_job(
             owner_key, conversation_key, sequence, row["nonce"], row["ciphertext"]
@@ -1878,6 +1898,21 @@ class SqliteLilaStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                record = connection.execute(
+                    "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                    (owner_key, memory_key),
+                ).fetchone()
+                if record is not None:
+                    current = self._decode_memory(owner_key, memory_key, *record)
+                    self._exclude_memory_sources(connection, owner_key, current)
+                    revisions = connection.execute(
+                        "SELECT revision, nonce, ciphertext FROM lila_memory_revisions "
+                        "WHERE owner_key=? AND memory_key=?",
+                        (owner_key, memory_key),
+                    )
+                    for row in revisions:
+                        previous = self._decode_memory_revision(owner_key, memory_key, *row)
+                        self._exclude_memory_sources(connection, owner_key, previous)
                 cursor = connection.execute(
                     "DELETE FROM lila_memories WHERE owner_key=? AND memory_key=?",
                     (owner_key, memory_key),
@@ -1894,6 +1929,29 @@ class SqliteLilaStore:
                 raise
         finally:
             connection.close()
+
+    def _exclude_memory_sources(
+        self, connection: sqlite3.Connection, owner_key: str, memory: MemorySnippet
+    ) -> None:
+        for reference in memory.metadata.evidence if memory.metadata else ():
+            conversation_key = self._resource_key("conversation", reference.conversation_id, 128)
+            self._exclude_memory_source_turn(connection, owner_key, conversation_key, reference.sequence)
+
+    @staticmethod
+    def _exclude_memory_source_turn(
+        connection: sqlite3.Connection, owner_key: str, conversation_key: str, sequence: int
+    ) -> None:
+        connection.execute(
+            """INSERT OR IGNORE INTO lila_memory_source_exclusions (owner_key, conversation_key, sequence)
+            SELECT candidate.owner_key, candidate.conversation_key, candidate.sequence
+            FROM lila_messages AS source
+            JOIN lila_messages AS candidate USING (owner_key, conversation_key)
+            WHERE source.owner_key=? AND source.conversation_key=? AND source.sequence=?
+            AND (candidate.sequence=source.sequence
+                OR (source.role='user' AND candidate.role='assistant' AND candidate.sequence=source.sequence+1)
+                OR (source.role='assistant' AND candidate.role='user' AND candidate.sequence=source.sequence-1))""",
+            (owner_key, conversation_key, sequence),
+        )
 
     async def search_relevant_memories(
         self, *, principal_id: str, query: str, limit: int,

@@ -118,7 +118,14 @@ quiesce memory changes while staging the recovery. The command reads the newer
 database without updating its records, applies exclusions to the staged copy,
 and verifies the result before publishing. Excluded records and their revisions
 are removed from the copy, and queued extraction cannot recreate the same
-excluded record. Original chat messages remain available as history.
+excluded record. With a schema-11 or newer exclusion ledger, recovery also
+carries forward the exclusions for the associated conversation turns.
+
+Deleting a memory excludes its recorded source turns from future model context,
+including the paired replies and references preserved in revisions. Original
+messages remain visible in the owner's conversation history. The queue applies
+the same exclusion to recurrences it recognizes by the deleted memory ID.
+Independent paraphrases in other messages are outside this source-based rule.
 
 Without a newer exclusion ledger, recovery reflects the chosen backup's point
 in time and can contain records deleted later. Backups are private historical
