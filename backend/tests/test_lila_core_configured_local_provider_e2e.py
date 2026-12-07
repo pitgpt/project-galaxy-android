@@ -8,13 +8,14 @@ No provider is launched, downloaded, or silently substituted by this test.
 """
 
 import asyncio
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, closing, contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
 import socket
+import sqlite3
 from threading import Event, Thread
 import time
 from urllib.parse import urlsplit
@@ -29,7 +30,7 @@ from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.context import ContextAssembler
-from galaxy_backend.lila_core.contracts import CoreTurnRequest
+from galaxy_backend.lila_core.contracts import CoreTurnRequest, LilaCharacterProfile
 from galaxy_backend.lila_core.memory import MemorySnippet
 from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleModelAdapter
 from galaxy_backend.lila_core.provider_registry import (
@@ -341,8 +342,10 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
         catalog = client.get("/v1/lila/models", headers=authorization())
         assert catalog.status_code == 200
         assert {first_model, second_model} <= {item["id"] for item in catalog.json()["models"]}
-        first = send_turn(client, first_model, first_message, conversation_id)
         store = app.state.lila_store
+        profile = LilaCharacterProfile(display_name="Lila Fixture", tone="concise")
+        asyncio.run(store.save_character_profile(principal_id="live-local-test-owner", profile=profile))
+        first = send_turn(client, first_model, first_message, conversation_id)
         entries = [("another-owner", other_memory)]
         if not capture_from_chat:
             entries.append(("live-local-test-owner", owner_memory))
@@ -355,6 +358,7 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     restarted = create_app(settings=recovered_settings)
     with TestClient(restarted) as client:
         restarted.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
+        assert client.get("/v1/lila/character-profile", headers=authorization()).json() == profile.model_dump()
         second = send_turn(client, second_model, second_message, recall_chat)
         if capture_from_chat:
             matches = client.get(
@@ -363,6 +367,8 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
             assert matches[0]["metadata"]["evidence"] == [{"conversation_id": conversation_id, "sequence": 1}]
 
     assert [turn["model"] for turn in outgoing_turns] == [first_model, second_model]
+    assert all("Keep replies concise and direct." in turn["messages"][0]["content"] for turn in outgoing_turns)
+    assert all(profile.display_name not in turn["messages"][0]["content"] for turn in outgoing_turns)
     continued_context = outgoing_turns[1]["messages"]
     expected_history = [
         {"role": "user", "content": first_message},
@@ -515,6 +521,65 @@ async def test_real_model_recall_token_and_latency_comparison(live_settings, loo
         assert history["answer"].strip().rstrip(".").casefold() == "unknown"
         assert "cobalt glass" in memory["answer"].casefold()
         assert 0 < history["prompt_tokens"] < memory["prompt_tokens"]
+
+
+def test_real_local_semantic_model_recalls_older_paraphrased_memory(live_settings, signed_auth, loopback_only):
+    embedding_model = os.getenv("LILA_LIVE_LOCAL_EMBEDDING_MODEL_ID", "").strip()
+    if not embedding_model:
+        pytest.skip("Set LILA_LIVE_LOCAL_EMBEDDING_MODEL_ID for real semantic recall")
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(replace(
+        live_settings,
+        lila_embedding_base_url=live_settings.lila_provider_base_url,
+        lila_embedding_model_id=embedding_model,
+        lila_memory_maintenance_interval_seconds=0,
+    ))
+    owner = "live-local-test-owner"
+    original = "The beacon is made from cobalt glass."
+    question = "What material forms our lighthouse lantern?"
+    app = create_app(settings=settings)
+    outbound = []
+
+    async def record_inference(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            outbound.append(json.loads(request.content))
+
+    with TestClient(app) as client:
+        app.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
+        store = app.state.lila_store
+        client.portal.call(
+            lambda: store.append_turn(
+                principal_id=owner, conversation_id="semantic-original",
+                user_message=f"Remember that {original}", assistant_message="Understood.",
+            )
+        )
+        expected, = client.portal.call(lambda: store.search_relevant_memories(
+            principal_id=owner, query="cobalt", limit=8
+        ))
+        for index in range(28):
+            client.portal.call(lambda: store.save_memory(
+                principal_id=owner, memory=MemorySnippet(
+                    memory_id=f"inventory-{index}", content=f"Warehouse stock record {index}.",
+                ),
+            ))
+        with closing(sqlite3.connect(settings.lila_database_path)) as connection, connection:
+            connection.execute(
+                "UPDATE lila_memories SET updated_at_ms=1 WHERE memory_key=?",
+                (store._resource_key("memory", expected.memory_id, 128),),
+            )
+        assert expected not in client.portal.call(lambda: store.load_semantic_candidates(principal_id=owner))
+        assert not client.portal.call(lambda: store.search_relevant_memories(
+            principal_id=owner, query=question, limit=8
+        ))
+        for _ in range(4):
+            client.portal.call(app.state.lila_context_memory_reader.backfill_once)
+        response = _completed_stream(client.post(
+            "/v1/lila/turns/stream", headers={**authorization(), "Idempotency-Key": str(uuid4())},
+            json={"conversation_id": "semantic-recall-new", "message": question},
+        ))
+        assert "cobalt glass" in response["text"].casefold()
+        assert len(outbound) == 1
+        assert any(original in message["content"] for message in outbound[0]["messages"])
 
 
 def _check_live_registry_turn(
