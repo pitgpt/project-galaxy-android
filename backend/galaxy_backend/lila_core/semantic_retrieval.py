@@ -15,6 +15,15 @@ class HybridMemoryReader:
         self._store = store
         self._adapter = adapter
 
+    async def backfill_once(self) -> None:
+        namespace = self._adapter.cache_namespace
+        batch = await self._store.load_vector_index_batch(namespace)
+        vectors = ()
+        if batch.memories:
+            async with asyncio.timeout(3):
+                vectors = await self._adapter.embed(tuple(record.content for record in batch.memories))
+        await self._store.complete_vector_index_batch(namespace, batch, vectors)
+
     async def search_relevant_memories(
         self, *, principal_id: str, query: str, limit: int
     ) -> tuple[MemorySnippet, ...]:
@@ -28,10 +37,14 @@ class HybridMemoryReader:
             record for record in await self._store.load_semantic_candidates(principal_id=principal_id)
             if record.memory_id not in direct_ids and record.content.strip()
         )
-        if not candidates:
-            return lexical
         try:
             namespace = self._adapter.cache_namespace
+            historical = await self._store.load_historical_memory_vectors(
+                principal_id=principal_id, cache_namespace=namespace,
+                exclude=direct_ids | {record.memory_id for record in candidates},
+            )
+            if not candidates and not historical:
+                return lexical
             cached = await self._store.load_cached_memory_vectors(
                 principal_id=principal_id, cache_namespace=namespace, memories=candidates,
             )
@@ -58,6 +71,10 @@ class HybridMemoryReader:
         scored = [
             (_cosine_similarity(vectors[0], cached[record.memory_id]), record) for record in candidates
         ]
+        scored.extend(
+            (_cosine_similarity(vectors[0], vector), record)
+            for record, vector in historical if len(vector) == len(vectors[0])
+        )
         scored.sort(key=lambda pair: (-pair[0], pair[1].memory_id))
         combined = []
         for record in (*lexical, *(record for score, record in scored if score >= 0.60)):

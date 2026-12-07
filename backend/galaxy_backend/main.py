@@ -190,6 +190,7 @@ def create_app(
         local_operator_client = None
         local_memory_client = None
         model_memory_extractor = None
+        hybrid_memory_reader = None
         if authenticator is None and app.state.settings.lila_local_auth_database_path:
             local_auth = LocalTokenStore(app.state.settings.lila_local_auth_database_path)
             local_auth.verify_ready()
@@ -368,7 +369,8 @@ def create_app(
                 embedding_adapter = OpenAICompatibleEmbeddingAdapter(
                     http_client or local_memory_client, embedding_config,
                 )
-                app.state.lila_context_memory_reader = HybridMemoryReader(store, embedding_adapter)
+                hybrid_memory_reader = HybridMemoryReader(store, embedding_adapter)
+                app.state.lila_context_memory_reader = hybrid_memory_reader
             if extraction_config is not None:
                 if http_client is None and local_memory_client is None:
                     local_memory_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
@@ -403,6 +405,7 @@ def create_app(
                     archive_after_days=app.state.settings.lila_memory_archive_after_days,
                     archive_max_importance=app.state.settings.lila_memory_archive_max_importance,
                     model_extractor=model_memory_extractor,
+                    index_memory=hybrid_memory_reader.backfill_once if hybrid_memory_reader else None,
                 )
             )
         try:

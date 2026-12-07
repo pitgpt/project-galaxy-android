@@ -23,10 +23,11 @@ import sqlite3
 import stat
 import tempfile
 import time
+from collections.abc import Awaitable
 from contextlib import closing
 from pathlib import Path
 from threading import Lock
-from typing import Callable, Sequence
+from typing import Callable, NamedTuple, Sequence
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -51,6 +52,13 @@ from .memory_extraction import ExtractedMemory, extract_user_memory, normalize_m
 from .memory_model_extraction import LocalModelMemoryExtractor
 
 logger = logging.getLogger(__name__)
+
+
+class MemoryVectorIndexBatch(NamedTuple):
+    previous: tuple[str, str] | None
+    position: tuple[str, str] | None
+    memories: tuple[MemorySnippet, ...]
+
 
 _MEMORY_EXCLUSIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS lila_memory_exclusions (
     owner_key TEXT NOT NULL,
@@ -289,7 +297,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 14
+    _SCHEMA_VERSION = 15
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -536,6 +544,7 @@ class SqliteLilaStore:
                 "lila_memory_source_exclusions": 11,
                 "lila_memory_maintenance": 12,
                 "lila_memory_vectors": 14,
+                "lila_memory_vector_checkpoint": 15,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -828,6 +837,14 @@ class SqliteLilaStore:
                     BEGIN
                         DELETE FROM lila_memory_vectors WHERE owner_key=old.owner_key AND memory_key=old.memory_key;
                     END"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_memory_vector_checkpoint (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        profile_key TEXT NOT NULL,
+                        owner_key TEXT NOT NULL,
+                        memory_key TEXT NOT NULL
+                    )"""
                 )
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
@@ -1630,6 +1647,7 @@ class SqliteLilaStore:
         self, stop: asyncio.Event, interval_seconds: int, *,
         archive_after_days: int = 0, archive_max_importance: float = 0.25,
         model_extractor: LocalModelMemoryExtractor | None = None,
+        index_memory: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Process one bounded owner batch per tick without requiring an inference."""
         cursor = ""
@@ -1655,6 +1673,11 @@ class SqliteLilaStore:
                         await self.process_model_memory_job(model_extractor, now_ms=time.time_ns() // 1_000_000)
                     except Exception:
                         logger.warning("Lila memory maintenance deferred local model extraction")
+                if index_memory is not None and not stop.is_set():
+                    try:
+                        await index_memory()
+                    except Exception:
+                        logger.warning("Lila memory maintenance deferred embedding indexing")
 
     def _archive_stale_memories(
         self, *, cutoff_ms: int, max_importance: float, batch_size: int = 32
@@ -2341,6 +2364,100 @@ class SqliteLilaStore:
     ) -> tuple[float, ...]:
         cleartext = self._decrypt(nonce, ciphertext, self._aad("memory_vector", owner_key, memory_key, profile_key))
         return validate_embedding_vectors((json.loads(cleartext),), expected_count=1)[0]
+
+    async def load_vector_index_batch(self, cache_namespace: str) -> MemoryVectorIndexBatch:
+        await self.initialize()
+        profile_key = self._resource_key("embedding-profile", cache_namespace, 4096)
+        return await asyncio.to_thread(self._load_vector_index_batch_sync, profile_key)
+
+    def _load_vector_index_batch_sync(self, profile_key: str) -> MemoryVectorIndexBatch:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            checkpoint = connection.execute(
+                "SELECT owner_key, memory_key FROM lila_memory_vector_checkpoint WHERE profile_key=?",
+                (profile_key,),
+            ).fetchone()
+            previous = (checkpoint[0], checkpoint[1]) if checkpoint is not None else None
+            start = connection.execute(
+                "SELECT owner_key, memory_key FROM lila_memories WHERE (owner_key, memory_key)>(?, ?) "
+                "ORDER BY owner_key, memory_key LIMIT 1", previous or ("", ""),
+            ).fetchone()
+            if start is None:
+                return MemoryVectorIndexBatch(previous, None, ())
+            owner_key = start[0]
+            rows = connection.execute(
+                "SELECT m.memory_key, m.nonce, m.ciphertext, v.memory_key AS indexed "
+                "FROM lila_memories AS m LEFT JOIN lila_memory_vectors AS v "
+                "ON v.owner_key=m.owner_key AND v.memory_key=m.memory_key AND v.profile_key=? "
+                "WHERE m.owner_key=? AND m.memory_key>=? ORDER BY m.memory_key LIMIT 8",
+                (profile_key, owner_key, start[1]),
+            ).fetchall()
+        epoch_ms = time.time_ns() // 1_000_000
+        missing = tuple(
+            memory for key, nonce, ciphertext, indexed in rows
+            if indexed is None
+            and (memory := self._decode_memory(owner_key, key, nonce, ciphertext)).is_searchable_at("active", epoch_ms)
+            and memory.content.strip()
+        )
+        return MemoryVectorIndexBatch(previous, (owner_key, rows[-1][0]), missing)
+
+    async def complete_vector_index_batch(
+        self, cache_namespace: str, batch: MemoryVectorIndexBatch, vectors: tuple[tuple[float, ...], ...]
+    ) -> None:
+        profile_key = self._resource_key("embedding-profile", cache_namespace, 4096)
+        if batch.memories:
+            validated = validate_embedding_vectors(vectors, expected_count=len(batch.memories))
+            await asyncio.to_thread(
+                self._save_cached_memory_vectors_sync, batch.position[0], profile_key,
+                tuple(zip(batch.memories, validated, strict=True)),
+            )
+        await asyncio.to_thread(self._advance_vector_index_checkpoint, profile_key, batch)
+
+    def _advance_vector_index_checkpoint(self, profile_key: str, batch: MemoryVectorIndexBatch) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                row = connection.execute(
+                    "SELECT owner_key, memory_key FROM lila_memory_vector_checkpoint WHERE profile_key=?",
+                    (profile_key,),
+                ).fetchone()
+                if (tuple(row) if row is not None else None) != batch.previous:
+                    return
+                if batch.position is None:
+                    connection.execute("DELETE FROM lila_memory_vector_checkpoint WHERE profile_key=?", (profile_key,))
+                else:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO lila_memory_vector_checkpoint VALUES (1, ?, ?, ?)",
+                        (profile_key, *batch.position),
+                    )
+
+    async def load_historical_memory_vectors(
+        self, *, principal_id: str, cache_namespace: str, exclude: set[str]
+    ) -> tuple[tuple[MemorySnippet, tuple[float, ...]], ...]:
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._resource_key("embedding-profile", cache_namespace, 4096)
+        keys = tuple(self._resource_key("memory", memory_id, 128) for memory_id in exclude)
+        return await asyncio.to_thread(self._load_historical_memory_vectors_sync, owner_key, profile_key, keys)
+
+    def _load_historical_memory_vectors_sync(
+        self, owner_key: str, profile_key: str, excluded: tuple[str, ...],
+    ) -> tuple[tuple[MemorySnippet, tuple[float, ...]], ...]:
+        filter_clause = f"AND m.memory_key NOT IN ({','.join('?' for _ in excluded)})" if excluded else ""
+        epoch_ms = time.time_ns() // 1_000_000
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT m.memory_key, m.nonce, m.ciphertext, v.nonce, v.ciphertext "
+                "FROM lila_memory_vectors AS v JOIN lila_memories AS m USING (owner_key, memory_key) "
+                f"WHERE v.owner_key=? AND v.profile_key=? {filter_clause} "
+                "ORDER BY m.updated_at_ms DESC, m.memory_key ASC LIMIT 256",
+                (owner_key, profile_key, *excluded),
+            )
+            return tuple(
+                (memory, self._decode_memory_vector(owner_key, key, profile_key, vector_nonce, vector))
+                for key, nonce, ciphertext, vector_nonce, vector in rows
+                if (memory := self._decode_memory(owner_key, key, nonce, ciphertext)).is_searchable_at("active", epoch_ms)
+            )
 
     def _search_memories_sync(
         self, owner_key: str, query: str, limit: int, state: MemoryState, epoch_ms: int

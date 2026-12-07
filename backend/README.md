@@ -156,6 +156,13 @@ removes it, and changing the embedding endpoint or model uses a different
 cache namespace. A timeout, unavailable endpoint, or invalid embedding
 response leaves the lexical results usable.
 
+With embeddings and maintenance enabled, each tick checks up to eight records
+for one owner and backfills missing vectors. The checkpoint persists across
+Core restarts. On a query with room after lexical search, semantic recall
+compares up to 256 additionally indexed records from the same owner.
+The query does not re-embed those records. Expired and inactive records remain
+outside the returned context.
+
 The Core background worker processes at most 24 queued memory jobs from one
 owner per maintenance tick, rotating among owners with pending jobs. The
 default interval is 30 seconds. Set
