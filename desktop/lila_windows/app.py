@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 from inspect import signature
+import os
 import queue
 import threading
 import tkinter as tk
@@ -36,8 +39,26 @@ class LilaDesktopApp:
         self.operation_busy = False
         self.pending: tuple[str, str, str | None] | None = None
         self._build()
+        self.root.after(50, self._apply_dark_frame, self.root)
         self.root.after(75, self._drain_events)
         self.root.after(0, self._connect_saved_token)
+
+    def _apply_dark_frame(self, window: tk.Toplevel | tk.Tk) -> None:
+        if os.name != "nt":
+            return
+        get_ancestor = ctypes.windll.user32.GetAncestor
+        get_ancestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        get_ancestor.restype = wintypes.HWND
+        hwnd = get_ancestor(window.winfo_id(), 2)  # GA_ROOT: Tk's native window frame
+        if hwnd:
+            dark = wintypes.BOOL(True)
+            set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            set_attribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            set_attribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+            for attribute, color in ((35, 0x231915), (36, 0xF8F1ED)):
+                # Windows COLORREF uses BGR order.
+                value = wintypes.DWORD(color)
+                set_attribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
 
     def _build(self) -> None:
         style = ttk.Style(self.root)
@@ -157,6 +178,7 @@ class LilaDesktopApp:
     def _open_settings(self) -> None:
         self.settings_window.deiconify()
         self.settings_window.lift()
+        self.settings_window.after_idle(self._apply_dark_frame, self.settings_window)
 
     def _clear_screen(self) -> None:
         if self.operation_busy:
