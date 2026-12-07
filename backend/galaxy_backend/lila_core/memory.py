@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Protocol, Sequence
+from typing import Annotated, Literal, Protocol, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -13,6 +13,7 @@ ConversationRole = Literal["user", "assistant"]
 MemoryState = Literal["active", "disputed", "superseded", "archived"]
 MemoryKind = Literal["fact", "hypothesis", "preference", "instruction", "observation"]
 MemoryLayer = Literal["working", "episodic", "semantic", "autobiographical", "procedural", "index", "archival"]
+MemoryId = Annotated[str, Field(min_length=1, max_length=128)]
 
 
 class IdempotencyKeyConflict(RuntimeError):
@@ -97,11 +98,16 @@ class MemorySnippet(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    memory_id: str = Field(min_length=1, max_length=128)
+    memory_id: MemoryId
     content: str = Field(min_length=1, max_length=4_000)
     metadata: MemoryMetadata | None = None
     state: MemoryState | None = None
-    related_memory_ids: tuple[str, ...] | None = Field(default=None, max_length=32)
+    related_memory_ids: tuple[MemoryId, ...] | None = Field(default=None, max_length=32)
+
+    def is_searchable_at(self, state: MemoryState, epoch_ms: int) -> bool:
+        return (self.state or "active") == state and (
+            self.metadata is None or self.metadata.is_valid_at(epoch_ms)
+        )
 
 
 class ConversationHistoryReader(Protocol):

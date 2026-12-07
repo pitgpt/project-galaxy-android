@@ -1656,7 +1656,7 @@ class SqliteLilaStore:
             ):
                 continue
             self._archive_memory_revision(connection, owner_key, key, previous)
-            links = (*previous.related_memory_ids, memory_id) if previous.related_memory_ids else (memory_id,)
+            links = (memory_id, *(previous.related_memory_ids or ())[:31])
             disputed = previous.model_copy(update={"state": "disputed", "related_memory_ids": links})
             self._update_memory_payload(connection, owner_key, key, disputed)
             conflicts.append(opposite_id)
@@ -1667,17 +1667,13 @@ class SqliteLilaStore:
         await self.initialize()
         owner_key = self._owner_key(principal_id)
         memory_key = self._resource_key("memory", validated.memory_id, 128)
-        payload = validated.model_dump_json(exclude_none=True).encode("utf-8")
-        nonce, ciphertext = self._encrypt(
-            payload, self._aad("memory", owner_key, memory_key)
-        )
         term_keys = self._term_keys(owner_key, validated.content)
         evidence_keys = tuple(
             (self._resource_key("conversation", source.conversation_id, 128), source.sequence)
             for source in (validated.metadata.evidence if validated.metadata else ())
         )
         await asyncio.to_thread(
-            self._save_memory_sync, owner_key, memory_key, validated, nonce, ciphertext, term_keys, evidence_keys
+            self._save_memory_sync, owner_key, memory_key, validated, term_keys, evidence_keys
         )
 
     def _save_memory_sync(
@@ -1685,8 +1681,6 @@ class SqliteLilaStore:
         owner_key: str,
         memory_key: str,
         memory: MemorySnippet,
-        nonce: bytes,
-        ciphertext: bytes,
         term_keys: tuple[str, ...],
         evidence_keys: tuple[tuple[str, int], ...],
     ) -> None:
@@ -1695,6 +1689,16 @@ class SqliteLilaStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                links = memory.related_memory_ids or ()
+                if len(set(links)) != len(links) or memory.memory_id in links:
+                    raise ValueError("Related memory identifiers must be unique and distinct from this record")
+                for related_id in links:
+                    related_key = self._resource_key("memory", related_id, 128)
+                    if connection.execute(
+                        "SELECT 1 FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                        (owner_key, related_key),
+                    ).fetchone() is None:
+                        raise ValueError("A related memory must belong to this owner")
                 for conversation_key, sequence in evidence_keys:
                     source = connection.execute(
                         "SELECT 1 FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=?",
@@ -1708,10 +1712,21 @@ class SqliteLilaStore:
                 ).fetchone()
                 if previous is not None:
                     old_memory = self._decode_memory(owner_key, memory_key, *previous)
+                    memory = memory.model_copy(update={
+                        "related_memory_ids": (
+                            old_memory.related_memory_ids if memory.related_memory_ids is None
+                            else memory.related_memory_ids
+                        ),
+                        "state": old_memory.state if memory.state is None else memory.state,
+                    })
                     if old_memory == memory:
                         connection.execute("COMMIT")
                         return
                     self._archive_memory_revision(connection, owner_key, memory_key, old_memory)
+                nonce, ciphertext = self._encrypt(
+                    memory.model_dump_json(exclude_none=True).encode("utf-8"),
+                    self._aad("memory", owner_key, memory_key),
+                )
                 connection.execute(
                     """INSERT INTO lila_memories(owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms)
                     VALUES(?, ?, ?, ?, ?, ?)
@@ -1937,9 +1952,7 @@ class SqliteLilaStore:
             memory = self._decode_memory(
                 owner_key, memory_key, row["nonce"], row["ciphertext"]
             )
-            if (memory.state or "active") != state:
-                continue
-            if memory.metadata is not None and not memory.metadata.is_valid_at(epoch_ms):
+            if not memory.is_searchable_at(state, epoch_ms):
                 continue
             if query_term_keys:
                 # Recompute against authenticated plaintext so a stale or
@@ -1958,7 +1971,39 @@ class SqliteLilaStore:
                 break
 
         ranked.sort(key=lambda item: (-item[0], -item[1], item[2].memory_id))
-        return tuple(item[2] for item in ranked[:limit])
+        selected = tuple(item[2] for item in ranked[:limit])
+        if not query_term_keys or state != "active" or len(selected) == limit:
+            return selected
+        return selected + self._expand_memory_links(owner_key, selected, epoch_ms, min(2, limit - len(selected)))
+
+    def _expand_memory_links(
+        self, owner_key: str, selected: tuple[MemorySnippet, ...], epoch_ms: int, limit: int
+    ) -> tuple[MemorySnippet, ...]:
+        existing_ids = {memory.memory_id for memory in selected}
+        related_ids = list(dict.fromkeys(
+            memory_id for memory in selected for memory_id in (memory.related_memory_ids or ())
+            if memory_id not in existing_ids
+        ))[:32]
+        if not related_ids:
+            return ()
+        keys = [self._resource_key("memory", memory_id, 128) for memory_id in related_ids]
+        placeholders = ",".join("?" for _ in keys)
+        with closing(self._connect()) as connection:
+            rows = {row["memory_key"]: row for row in connection.execute(
+                "SELECT memory_key, nonce, ciphertext FROM lila_memories "
+                f"WHERE owner_key=? AND memory_key IN ({placeholders})",
+                (owner_key, *keys),
+            )}
+        linked = []
+        for key in keys:
+            if (row := rows.get(key)) is None:
+                continue
+            target = self._decode_memory(owner_key, key, row["nonce"], row["ciphertext"])
+            if target.is_searchable_at("active", epoch_ms):
+                linked.append(target)
+                if len(linked) == limit:
+                    break
+        return tuple(linked)
 
     async def get_memory(self, *, principal_id: str, memory_id: str) -> MemorySnippet | None:
         await self.initialize()

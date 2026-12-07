@@ -1807,6 +1807,28 @@ def test_authenticated_memory_api_upsert_search_and_delete_are_owner_scoped(tmp_
     assert after_delete.json()["memories"] == []
 
 
+def test_search_follows_owner_memory_links_and_filters_archived_targets(tmp_path):
+    client, _ = make_client(tmp_path)
+    root = "/v1/lila/memories/workflow"
+    target = "/v1/lila/memories/checklist"
+    anchor = {"content": "Observatory workflow", "related_memory_ids": ["checklist"]}
+    with client:
+        assert client.put(target, headers=auth("b"), json={"content": "Foreign record"}).status_code == 200
+        assert client.put(root, headers=auth("a"), json=anchor).status_code == 422
+        assert client.put(target, headers=auth("a"), json={"content": "Inspect the copper spindle"}).status_code == 200
+        assert client.put(root, headers=auth("a"), json=anchor).status_code == 200
+        results = client.get(
+            "/v1/lila/memories/search", headers=auth("a"), params={"query": "observatory"}
+        ).json()["memories"]
+        assert [item["memory_id"] for item in results] == ["workflow", "checklist"]
+        assert results[1]["content"] == "Inspect the copper spindle"
+        assert client.put(f"{target}/state", headers=auth("a"), json={"state": "archived"}).status_code == 200
+        results = client.get(
+            "/v1/lila/memories/search", headers=auth("a"), params={"query": "observatory"}
+        ).json()["memories"]
+        assert [item["memory_id"] for item in results] == ["workflow"]
+
+
 def test_memory_evidence_reads_exact_source_and_is_owner_scoped(tmp_path):
     client, store = make_client(tmp_path)
     conversation_id = "shared-lantern-chat"

@@ -44,6 +44,7 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryId,
     MemoryMetadata,
     MemorySnippet,
     MemoryState,
@@ -112,6 +113,7 @@ class LilaMemoryContentRequest(BaseModel):
 
     content: str = Field(min_length=1, max_length=4_000)
     metadata: MemoryMetadata | None = None
+    related_memory_ids: tuple[MemoryId, ...] | None = Field(default=None, max_length=32)
 
     @field_validator("content")
     @classmethod
@@ -555,7 +557,10 @@ def create_app(
     ):
         writer = await require_lila_memory_component(request, user_id, writer=True)
         try:
-            memory = MemorySnippet(memory_id=memory_id, content=payload.content, metadata=payload.metadata)
+            memory = MemorySnippet(
+                memory_id=memory_id, content=payload.content, metadata=payload.metadata,
+                related_memory_ids=payload.related_memory_ids,
+            )
         except ValidationError:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -565,7 +570,7 @@ def create_app(
             await writer.save_memory(principal_id=user_id, memory=memory)
         except ValueError:
             raise HTTPException(
-                status_code=422, detail="Lila memory record or source reference is invalid",
+                status_code=422, detail="Lila memory record or reference is invalid",
             ) from None
         except Exception:
             raise HTTPException(
