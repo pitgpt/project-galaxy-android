@@ -83,6 +83,7 @@ class Settings:
     lila_memory_context_bytes: int = DEFAULT_MEMORY_CONTEXT_BYTES
     lila_embedding_base_url: str | None = None
     lila_embedding_model_id: str | None = None
+    lila_memory_maintenance_interval_seconds: int = 30
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -119,6 +120,12 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        try:
+            maintenance_interval = int(os.getenv("LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS", "30"))
+        except ValueError:
+            raise RuntimeError("LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS must be an integer") from None
+        if not 0 <= maintenance_interval <= 3600:
+            raise RuntimeError("LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS must be between 0 and 3600")
         try:
             memory_context_bytes = int(os.getenv("LILA_MEMORY_CONTEXT_BYTES", str(DEFAULT_MEMORY_CONTEXT_BYTES)))
         except ValueError:
@@ -274,4 +281,5 @@ class Settings:
             lila_memory_context_bytes=memory_context_bytes,
             lila_embedding_base_url=os.getenv("LILA_EMBEDDING_BASE_URL") or None,
             lila_embedding_model_id=os.getenv("LILA_EMBEDDING_MODEL_ID") or None,
+            lila_memory_maintenance_interval_seconds=maintenance_interval,
         )

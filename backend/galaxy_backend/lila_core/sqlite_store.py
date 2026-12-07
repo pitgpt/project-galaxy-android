@@ -1491,6 +1491,37 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Memory job belongs to a different conversation")
         return conversation_id
 
+    async def run_memory_maintenance(self, stop: asyncio.Event, interval_seconds: int) -> None:
+        """Process one bounded owner batch per tick without requiring an inference."""
+        cursor = ""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
+            except TimeoutError:
+                try:
+                    cursor = await asyncio.to_thread(self._maintain_memory_queue, cursor)
+                except Exception:
+                    logger.warning("Lila memory maintenance deferred after queue selection failed")
+
+    def _maintain_memory_queue(self, after_owner: str) -> str:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT owner_key FROM lila_memory_jobs WHERE owner_key>? ORDER BY owner_key LIMIT 1",
+                (after_owner,),
+            ).fetchone()
+            if row is None and after_owner:
+                row = connection.execute(
+                    "SELECT owner_key FROM lila_memory_jobs ORDER BY owner_key LIMIT 1"
+                ).fetchone()
+        if row is None:
+            return ""
+        owner_key = row[0]
+        try:
+            self._process_memory_jobs(owner_key)
+        except Exception:
+            logger.warning("Lila memory maintenance deferred an owner batch after processing failed")
+        return owner_key
+
     def _process_memory_jobs(self, owner_key: str) -> None:
         with closing(self._connect()) as connection:
             if connection.execute(

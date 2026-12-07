@@ -1,5 +1,8 @@
+import asyncio
 import json
-from contextlib import asynccontextmanager
+import sqlite3
+import time
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 
 import httpx
@@ -13,6 +16,7 @@ from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
 )
+from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 
 
 KEY = bytes.fromhex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
@@ -116,6 +120,27 @@ def send_turn(client, message):
         headers={"Authorization": "Bearer owner-token"},
         json={"conversation_id": "shared-chat", "message": message},
     )
+
+
+def test_core_background_memory_maintenance_processes_pending_turns(tmp_path):
+    database_path = tmp_path / "pending-memory.sqlite3"
+    settings = replace(make_settings(database_path), lila_memory_maintenance_interval_seconds=1)
+    store = SqliteLilaStore(database_path, KEY)
+    asyncio.run(store.append_turn(
+        principal_id="owner-1", conversation_id="background-source",
+        user_message="I prefer observatories.", assistant_message="Understood.",
+    ))
+    with closing(sqlite3.connect(database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM lila_memory_jobs").fetchone()[0] == 1
+        with TestClient(make_app(settings, ScriptedHttpClient())):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                pending = connection.execute("SELECT COUNT(*) FROM lila_memory_jobs").fetchone()[0]
+                if pending == 0:
+                    break
+                time.sleep(0.05)
+            assert pending == 0
+            assert connection.execute("SELECT COUNT(*) FROM lila_memories").fetchone()[0] == 1
 
 
 def test_composition_root_supplies_optional_local_semantic_memory_to_inference(tmp_path):

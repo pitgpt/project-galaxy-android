@@ -155,6 +155,30 @@ def test_user_procedural_lessons_retain_the_original_evidence(tmp_path):
     assert not run(store.search_relevant_memories(principal_id="owner", query="invented", limit=5))
 
 
+def test_maintenance_moves_to_next_owner_when_a_batch_fails(tmp_path, monkeypatch):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    owners = ["owner-a", "owner-b"]
+    for owner in owners:
+        run(store.append_turn(
+            principal_id=owner, conversation_id="chat",
+            user_message="I prefer observatories.", assistant_message="Understood.",
+        ))
+    first, second = sorted(store._owner_key(owner) for owner in owners)
+    process = store._process_memory_jobs
+
+    def fail_first_owner(owner):
+        if owner == first:
+            raise RuntimeError("interrupted memory processing")
+        process(owner)
+
+    monkeypatch.setattr(store, "_process_memory_jobs", fail_first_owner)
+    assert store._maintain_memory_queue("") == first
+    assert store._maintain_memory_queue(first) == second
+    with closing(sqlite3.connect(store._path)) as connection:
+        assert connection.execute("SELECT owner_key FROM lila_memory_jobs").fetchall() == [(first,)]
+        assert connection.execute("SELECT owner_key FROM lila_memories").fetchall() == [(second,)]
+
+
 def test_memory_processing_failure_rolls_back_batch_and_retries_after_restart(tmp_path, monkeypatch):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)

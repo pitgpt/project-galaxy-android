@@ -311,7 +311,6 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     assert first_model != second_model
     configure_auth, authorization = signed_auth
     settings = configure_auth(live_settings)
-    app = create_app(settings=settings)
     outgoing_turns = []
 
     async def record_inference(request):
@@ -325,8 +324,10 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     other_memory = "The beacon preference is violet ink."
     recall_chat = f"{conversation_id}-recall" if capture_from_chat else conversation_id
     if capture_from_chat:
+        settings = replace(settings, lila_memory_maintenance_interval_seconds=0)
         first_message = f"Remember that {owner_memory}"
         second_message = "What is my beacon preference? Answer with the color and material only."
+    app = create_app(settings=settings)
 
     def send_turn(client, model, message, chat):
         return _completed_stream(client.post(

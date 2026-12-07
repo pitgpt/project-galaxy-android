@@ -145,6 +145,12 @@ search and retains direct matches first. Vectors are held only while scoring
 the current request. A timeout, unavailable endpoint, or invalid embedding
 response leaves the lexical results usable.
 
+The Core background worker processes at most 24 queued memory jobs from one
+owner per maintenance tick, rotating among owners with pending jobs. The
+default interval is 30 seconds. Set
+`LILA_MEMORY_MAINTENANCE_INTERVAL_SECONDS=0` to disable background processing
+while keeping the bounded processing that runs during retrieval.
+
 ## API
 
 - `GET /health`: liveness probe.

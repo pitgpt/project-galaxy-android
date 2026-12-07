@@ -366,9 +366,20 @@ def create_app(
             app.state.lila_core_service = None
             app.state.lila_provider_adapter = lila_provider_adapter
 
+        maintenance_stop = asyncio.Event()
+        maintenance_task = None
+        maintenance_store = app.state.lila_store
+        maintenance_interval = app.state.settings.lila_memory_maintenance_interval_seconds
+        if isinstance(maintenance_store, SqliteLilaStore) and maintenance_interval > 0:
+            maintenance_task = asyncio.create_task(
+                maintenance_store.run_memory_maintenance(maintenance_stop, maintenance_interval)
+            )
         try:
             yield
         finally:
+            if maintenance_task is not None:
+                maintenance_stop.set()
+                await maintenance_task
             if local_embedding_client is not None:
                 await local_embedding_client.aclose()
             if local_operator_client is not None:
