@@ -13,7 +13,8 @@ from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 import uuid
 
-from .voice import dictate, speak
+from .voice import dictate
+from .playback import SpeechPlayback
 from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
 
@@ -35,10 +36,12 @@ class LilaDesktopApp:
         self.providers: list[dict] = []
         self.last_answer = ''
         self.speaking = False
+        self.playback: SpeechPlayback | None = None
         self.dictation_stop: threading.Event | None = None
         self.operation_busy = False
         self.pending: tuple[str, str, str | None] | None = None
         self._build()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(50, self._apply_dark_frame, self.root)
         self.root.after(75, self._drain_events)
         self.root.after(0, self._connect_saved_token)
@@ -283,16 +286,29 @@ class LilaDesktopApp:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _close(self) -> None:
+        if self.playback is not None:
+            self.playback.stop()
+        if self.dictation_stop is not None:
+            self.dictation_stop.set()
+        self.root.destroy()
+
     def _speak_answer(self) -> None:
-        if not self.last_answer or self.speaking or self.dictation_stop is not None:
+        if self.playback is not None:
+            self.playback.stop()
+            self.speech_button.configure(state="disabled")
             return
+        if not self.last_answer or self.dictation_stop is not None:
+            return
+
         answer = self.last_answer
+        playback = self.playback = SpeechPlayback()
         self.speaking = True
-        self.speech_button.configure(state="disabled")
+        self.speech_button.configure(text="Остановить", state="normal")
 
         def work():
             try:
-                speak(answer)
+                playback.play(answer)
                 self.events.put(("speech_done", None))
             except RuntimeError as error:
                 self.events.put(("speech_done", str(error)))
@@ -538,8 +554,11 @@ class LilaDesktopApp:
                         self.message.set(" ".join(filter(None, (self.message.get().strip(), text))))
                     self.status.set(error or ("Диктовка добавлена в поле ввода" if text else "Речь не распознана"))
                 elif name == "speech_done":
+                    self.playback = None
                     self.speaking = False
-                    self.speech_button.configure(state="normal" if self.last_answer else "disabled")
+                    self.speech_button.configure(
+                        text="Озвучить ответ", state="normal" if self.last_answer else "disabled",
+                    )
                     if event[1]:
                         messagebox.showerror("Озвучивание", event[1])
                 elif name == "delta":
@@ -640,7 +659,7 @@ class LilaDesktopApp:
         self.last_answer = next(
             (item["content"] for item in reversed(history) if item.get("role") == "assistant"), "",
         )
-        self.speech_button.configure(state="normal" if self.last_answer and not self.speaking and self.dictation_stop is None else "disabled")
+        self.speech_button.configure(state="normal" if (self.speaking or self.last_answer) and self.dictation_stop is None else "disabled")
         if self.history_hidden:
             return
         self.transcript.configure(state="normal")
