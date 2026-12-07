@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import unittest
+import urllib.error
+
+from desktop.lila_windows.client import (
+    AuthSession,
+    ConnectionSettings,
+    LilaApiError,
+    LilaClient,
+    iter_sse_events,
+    owner_partition_key,
+    stable_conversation_id,
+)
+
+
+class FakeResponse:
+    def __init__(self, body: bytes):
+        self._body = io.BytesIO(body)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+    def read(self, size=-1):
+        return self._body.read(size)
+
+    def __iter__(self):
+        return iter(self._body.readline, b"")
+
+    def close(self):
+        self._body.close()
+
+
+class ClientTests(unittest.TestCase):
+    def settings(self):
+        return ConnectionSettings(
+            "https://core.example/api",
+            "https://project.supabase.co",
+            "sb_publishable_public-test-key",
+        )
+
+    def test_connection_settings_accept_https_and_localhost_http_only(self):
+        local = ConnectionSettings(
+            "http://localhost:8000",
+            "https://project.supabase.co",
+            "sb_publishable_key",
+        ).validated()
+        self.assertEqual(local.core_url, "http://localhost:8000")
+        for value in (
+            "http://core.example",
+            "https://user:pass@core.example",
+            "https://core.example?token=leak",
+            "https://core.example.invalid",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ConnectionSettings(value, "https://project.supabase.co", "sb_publishable_key").validated()
+        with self.assertRaises(ValueError):
+            ConnectionSettings("https://core.example", "https://project.supabase.co", "sb_secret_never").validated()
+
+    def test_conversation_identity_matches_android_owner_partition_contract(self):
+        user_id = "9f4bca15-aec6-4e31-b0df-8a3c2d66f9b1"
+        expected_owner = hashlib.sha256(user_id.encode()).digest()[:16].hex()
+        self.assertEqual(owner_partition_key(user_id), expected_owner)
+        first = stable_conversation_id(user_id)
+        self.assertEqual(first, "2db9536b-ef3b-5041-ab28-cbde17de972a")
+        self.assertEqual(first, stable_conversation_id(user_id))
+        self.assertNotEqual(first, stable_conversation_id("another-owner"))
+        self.assertEqual(first[14], "5")
+        self.assertIn(first[19], "89ab")
+
+    def test_local_token_auth_and_model_discovery(self):
+        token = "lila_" + "A" * 43
+        calls = []
+
+        def opener(request, timeout):
+            self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+            calls.append(request.full_url)
+            if request.full_url.endswith("/providers"):
+                return FakeResponse(b'{"providers":[]}')
+            return FakeResponse(b'{"provider_id":"lm-studio","models":[{"id":"qwen"}]}')
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
+        client.connect_local(token)
+        self.assertNotIn(token, repr(client.session))
+        self.assertEqual(client.list_local_models(), [
+            {"provider_id": "lm-studio", "provider_type": "local", "model_id": "qwen"},
+        ])
+        self.assertEqual(len(calls), 2)
+        with self.assertRaises(ValueError):
+            LilaClient(ConnectionSettings("https://remote.example"))
+
+    def test_local_model_is_in_stream_request(self):
+        import uuid
+
+        def opener(request, timeout):
+            self.assertEqual(json.loads(request.data)["model_id"], "qwen")
+            return FakeResponse(
+                b'event: completed\ndata: {"response":{"conversation_id":"desktop","text":"Ready"}}\n\n'
+            )
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
+        client.session = AuthSession("test-token", "local-owner")
+        result = client.stream_turn("desktop", "Hello", str(uuid.uuid4()), lambda _: None, model_id="qwen")
+        self.assertEqual(result["text"], "Ready")
+
+    def test_retry_queries_owner_scoped_turn_status_without_sending_a_turn(self):
+        def opener(request, timeout):
+            self.assertEqual(request.method, "GET")
+            self.assertTrue(request.full_url.endswith("/conversations/desktop/turns/key"))
+            self.assertEqual(request.get_header("Authorization"), "Bearer token")
+            return FakeResponse(b'{"conversation_id":"desktop","status":"completed"}')
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
+        client.session = AuthSession("token", "local-owner")
+        self.assertEqual(client.get_turn_status("desktop", "key"), "completed")
+
+        def missing(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 404, "Missing", {}, io.BytesIO(b"{}"))
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=missing)
+        client.session = AuthSession("token", "local-owner")
+        self.assertEqual(client.get_turn_status("desktop", "key"), "missing")
+
+    def test_login_keeps_access_token_out_of_session_repr(self):
+        token = "temporary-access-token"
+
+        def opener(request, timeout):
+            self.assertEqual(timeout, 30)
+            self.assertTrue(request.full_url.endswith("/auth/v1/token?grant_type=password"))
+            self.assertEqual(request.get_header("Apikey"), "sb_publishable_public-test-key")
+            self.assertEqual(json.loads(request.data), {"email": "person@example.com", "password": "secret"})
+            return FakeResponse(json.dumps({"access_token": token, "user": {"id": "owner-1"}}).encode())
+
+        client = LilaClient(self.settings(), opener=opener)
+        session = client.login(" person@example.com ", "secret")
+        self.assertEqual(session, AuthSession(token, "owner-1"))
+        self.assertNotIn(token, repr(session))
+
+    def test_stream_posts_auth_and_idempotency_then_emits_deltas_and_completion(self):
+        token = "session-token"
+        conversation_id = stable_conversation_id("owner-1")
+        key = "0c6a22d1-1f12-4ca2-8b48-29ae56bc3d87"
+        body = (
+            b"event: delta\r\ndata: {\"text\":\"Hello \"}\r\n\r\n"
+            + b"event: delta\ndata: {\"text\":\"world\"}\n\n"
+            + b"event: completed\ndata: {\"response\":{\"conversation_id\":\""
+            + conversation_id.encode()
+            + b"\",\"text\":\"Hello world\"}}\n\n"
+        )
+        captured = {}
+
+        def opener(request, timeout):
+            captured["request"] = request
+            captured["timeout"] = timeout
+            return FakeResponse(body)
+
+        client = LilaClient(self.settings(), opener=opener)
+        client.session = AuthSession(token, "owner-1")
+        deltas = []
+        result = client.stream_turn(conversation_id, "Hi", key, deltas.append)
+        request = captured["request"]
+        self.assertEqual(captured["timeout"], 130)
+        self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+        self.assertEqual(request.get_header("Idempotency-key"), key)
+        self.assertEqual(json.loads(request.data), {"conversation_id": conversation_id, "message": "Hi"})
+        self.assertEqual(deltas, ["Hello ", "world"])
+        self.assertEqual(result["text"], "Hello world")
+
+    def test_sse_rejects_malformed_json_and_oversized_lines(self):
+        with self.assertRaises(LilaApiError):
+            list(iter_sse_events(FakeResponse(b"event: delta\ndata: {bad}\n\n")))
+        with self.assertRaises(LilaApiError):
+            list(iter_sse_events(FakeResponse(b"x" * (262_144 + 1) + b"\n")))
+
+    def test_memory_search_is_owner_authenticated_and_delete_encodes_identifier(self):
+        client = LilaClient(self.settings())
+        client.session = AuthSession("session-token", "owner-1")
+        captured = []
+        replies = [
+            {"memories": [{"memory_id": "memory / 1", "content": "Shared preference"}]},
+            {"memory_id": "memory / 1", "deleted": True},
+        ]
+
+        def opener(request, timeout):
+            captured.append(request)
+            return FakeResponse(json.dumps(replies.pop(0)).encode())
+
+        client._opener = opener
+        self.assertEqual(client.search_memories(" coffee & tea "), [{"memory_id": "memory / 1", "content": "Shared preference"}])
+        self.assertEqual(captured[0].get_header("Authorization"), "Bearer session-token")
+        self.assertIn("query=coffee+%26+tea", captured[0].full_url)
+        self.assertTrue(client.delete_memory("memory / 1"))
+        self.assertTrue(captured[1].full_url.endswith("/v1/lila/memories/memory%20%2F%201"))
+        self.assertEqual(captured[1].get_method(), "DELETE")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+name: Lila Windows Client
+
+on:
+  pull_request:
+    paths:
+      - "desktop/lila_windows/**"
+      - ".github/workflows/lila-windows-client.yml"
+  push:
+    branches:
+      - "codex/lila-windows-desktop-client-mvp"
+    paths:
+      - "desktop/lila_windows/**"
+      - ".github/workflows/lila-windows-client.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-client-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run standard-library client tests
+        run: python -m unittest discover -s desktop/lila_windows/tests -v
+      - name: Compile Desktop client
+        run: python -m compileall -q desktop/lila_windows
