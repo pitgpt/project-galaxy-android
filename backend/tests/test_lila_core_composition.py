@@ -2,6 +2,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -115,6 +116,38 @@ def send_turn(client, message):
         headers={"Authorization": "Bearer owner-token"},
         json={"conversation_id": "shared-chat", "message": message},
     )
+
+
+def test_composition_root_supplies_optional_local_semantic_memory_to_inference(tmp_path):
+    settings = replace(
+        make_settings(tmp_path / "semantic.sqlite3"),
+        lila_embedding_base_url="http://127.0.0.1:1234/v1",
+        lila_embedding_model_id="local-embeddings",
+    )
+    notion = "The beacon is made from cobalt glass."
+    requests = []
+
+    async def handler(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        if request.url.path == "/v1/embeddings":
+            return httpx.Response(200, json={"data": [
+                {"index": index, "embedding": [1.0, 0.0]} for index in range(len(body["input"]))
+            ]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Cobalt glass"}}]})
+
+    provider = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with TestClient(make_app(settings, provider)) as client:
+        saved = client.put(
+            "/v1/lila/memories/beacon", headers={"Authorization": "Bearer owner-token"},
+            json={"content": notion},
+        )
+        assert saved.status_code == 200
+        response = send_turn(client, "What material forms our lighthouse lantern?")
+        assert response.status_code == 200
+    assert [path for path, _ in requests] == ["/v1/embeddings", "/v1/chat/completions"]
+    assert notion in requests[0][1]["input"]
+    assert any(notion in item["content"] for item in requests[1][1]["messages"])
 
 
 def test_composition_root_persists_history_across_app_restart(tmp_path):

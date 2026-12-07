@@ -138,6 +138,13 @@ the regular conversation payload without the retrieved memory block. The
 conversation itself can include text a user or assistant previously put into
 that chat.
 
+Optional semantic recall before inference uses `LILA_EMBEDDING_BASE_URL` and
+`LILA_EMBEDDING_MODEL_ID`. Configure both for a loopback OpenAI-compatible
+embeddings endpoint. Core tests up to 24 recent active records after lexical
+search and retains direct matches first. Vectors are held only while scoring
+the current request. A timeout, unavailable endpoint, or invalid embedding
+response leaves the lexical results usable.
+
 ## API
 
 - `GET /health`: liveness probe.

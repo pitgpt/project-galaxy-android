@@ -1881,6 +1881,13 @@ class SqliteLilaStore:
         epoch_ms = int(time.time() * 1000) if valid_at_ms is None else valid_at_ms
         return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit, state, epoch_ms)
 
+    async def load_semantic_candidates(self, *, principal_id: str) -> tuple[MemorySnippet, ...]:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._search_memories_sync, self._owner_key(principal_id), "", 24, "active",
+            time.time_ns() // 1_000_000,
+        )
+
     def _search_memories_sync(
         self, owner_key: str, query: str, limit: int, state: MemoryState, epoch_ms: int
     ) -> tuple[MemorySnippet, ...]:

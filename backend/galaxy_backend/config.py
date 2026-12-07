@@ -81,6 +81,8 @@ class Settings:
     lila_local_auth_database_path: str | None = None
     lila_local_reasoning_off_model_id: str | None = None
     lila_memory_context_bytes: int = DEFAULT_MEMORY_CONTEXT_BYTES
+    lila_embedding_base_url: str | None = None
+    lila_embedding_model_id: str | None = None
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -270,4 +272,6 @@ class Settings:
             lila_storage_encryption_key=lila_storage_encryption_key,
             lila_system_prompt=lila_system_prompt,
             lila_memory_context_bytes=memory_context_bytes,
+            lila_embedding_base_url=os.getenv("LILA_EMBEDDING_BASE_URL") or None,
+            lila_embedding_model_id=os.getenv("LILA_EMBEDDING_MODEL_ID") or None,
         )

@@ -34,6 +34,7 @@ from .lila_core.contracts import (
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
+from .lila_core.embeddings import OpenAICompatibleEmbeddingAdapter
 from .lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -53,6 +54,7 @@ from .lila_core.memory import (
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
 from .lila_core.service import CoreTurnService, ModelAdapterContractError
+from .lila_core.semantic_retrieval import HybridMemoryReader
 from .lila_core.provider_routing import (
     OwnerScopedModelAdapterResolver,
     ProviderSelectionRequired,
@@ -184,6 +186,7 @@ def create_app(
         app.state.owns_http_client = http_client is None
         app.state.lila_operator_http_client = app.state.http_client
         local_operator_client = None
+        local_embedding_client = None
         if authenticator is None and app.state.settings.lila_local_auth_database_path:
             local_auth = LocalTokenStore(app.state.settings.lila_local_auth_database_path)
             local_auth.verify_ready()
@@ -328,9 +331,27 @@ def create_app(
                 system_prompt=app.state.settings.lila_system_prompt,
                 http_client_factory=app.state.lila_provider_http_client_factory,
             )
+            embedding_base = app.state.settings.lila_embedding_base_url
+            embedding_model = app.state.settings.lila_embedding_model_id
+            app.state.lila_context_memory_reader = store
+            if bool(embedding_base) != bool(embedding_model):
+                raise RuntimeError("Set both LILA_EMBEDDING_BASE_URL and LILA_EMBEDDING_MODEL_ID")
+            if embedding_base and embedding_model:
+                embedding_config = OpenAICompatibleConfig(
+                    provider_id="local-embeddings", base_url=embedding_base,
+                    model_id=embedding_model, timeout_seconds=3,
+                )
+                if not embedding_config.permits_retrieved_memory:
+                    raise RuntimeError("Lila memory embeddings require a loopback endpoint")
+                if http_client is None:
+                    local_embedding_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
+                embedding_adapter = OpenAICompatibleEmbeddingAdapter(
+                    http_client or local_embedding_client, embedding_config,
+                )
+                app.state.lila_context_memory_reader = HybridMemoryReader(store, embedding_adapter)
             app.state.lila_core_service = CoreTurnService(
                 ContextAssembler(
-                    store, store, profile_reader=store.get_character_profile,
+                    store, app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
                     memory_context_bytes=app.state.settings.lila_memory_context_bytes,
                 ),
                 None,
@@ -348,6 +369,8 @@ def create_app(
         try:
             yield
         finally:
+            if local_embedding_client is not None:
+                await local_embedding_client.aclose()
             if local_operator_client is not None:
                 await local_operator_client.aclose()
             if app.state.redis is not None:
@@ -393,7 +416,7 @@ def create_app(
         selected_adapter = OpenAICompatibleModelAdapter(operator_client, selected_config)
         return CoreTurnService(
             ContextAssembler(
-                store, store, profile_reader=store.get_character_profile,
+                store, request.app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
                 memory_context_bytes=request.app.state.settings.lila_memory_context_bytes,
             ),
             selected_adapter,
