@@ -59,6 +59,10 @@ python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k rea
 
 The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
 
+### Local models with long reasoning responses
+
+For an operator-configured local OpenAI-compatible provider that accepts `reasoning_effort: "none"`, set `LILA_LOCAL_REASONING_OFF_MODEL_ID` to the exact model ID to opt out of reasoning for that model. For example, `LILA_LOCAL_REASONING_OFF_MODEL_ID=qwen3.5-9b` allows other models on the same LM Studio server to retain their defaults when switching. The option applies to chat requests sent through the operator provider, including a model explicitly selected in the turn request. The provider deadline still applies.
+
 ## Update the Python application of a native Windows service
 
 Export the application from the repository root. Supply the reviewed commit and an existing output directory.

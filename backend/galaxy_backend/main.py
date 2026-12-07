@@ -278,6 +278,7 @@ def create_app(
                     api_key=app.state.settings.lila_provider_api_key,
                     timeout_seconds=app.state.settings.lila_provider_timeout_seconds,
                     system_prompt=app.state.settings.lila_system_prompt,
+                    reasoning_off_model_id=app.state.settings.lila_local_reasoning_off_model_id,
                 )
                 app.state.lila_provider_config = provider_config
                 if http_client is None and provider_config.is_local_endpoint:

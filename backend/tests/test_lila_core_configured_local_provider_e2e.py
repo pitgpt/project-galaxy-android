@@ -130,7 +130,10 @@ def live_settings(tmp_path):
             "Live local-provider E2E accepts only an explicit loopback HTTP endpoint"
         )
 
-    return _settings(tmp_path, base_url, model_id, os.getenv("LILA_LIVE_LOCAL_API_KEY") or None)
+    return replace(
+        _settings(tmp_path, base_url, model_id, os.getenv("LILA_LIVE_LOCAL_API_KEY") or None),
+        lila_local_reasoning_off_model_id=os.getenv("LILA_LOCAL_REASONING_OFF_MODEL_ID") or None,
+    )
 
 
 @pytest.fixture

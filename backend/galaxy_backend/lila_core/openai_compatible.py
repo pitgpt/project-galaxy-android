@@ -89,6 +89,7 @@ class OpenAICompatibleConfig:
     api_key: str | None = field(default=None, repr=False)
     timeout_seconds: float = 30.0
     system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
+    reasoning_off_model_id: str | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", self.provider_id):
@@ -383,6 +384,8 @@ class OpenAICompatibleModelAdapter:
             "messages": self._messages(context),
             "stream": stream,
         }
+        if self._config.model_id == self._config.reasoning_off_model_id and self._config.is_local_endpoint:
+            body["reasoning_effort"] = "none"
         timeout = float(self._config.timeout_seconds)
         try:
             async with (

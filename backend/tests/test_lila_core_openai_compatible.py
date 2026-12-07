@@ -42,7 +42,16 @@ def make_config(**overrides):
     return OpenAICompatibleConfig(**values)
 
 
-def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
+@pytest.mark.parametrize(
+    ("overrides", "reasoning_effort"),
+    [
+        ({}, None),
+        ({"reasoning_off_model_id": "qwen-local"}, "none"),
+        ({"reasoning_off_model_id": "different-model"}, None),
+        ({"reasoning_off_model_id": "qwen-local", "base_url": "https://provider.example/v1"}, None),
+    ],
+)
+def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity(overrides, reasoning_effort):
     captured = {}
 
     async def handler(request):
@@ -56,7 +65,7 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            adapter = OpenAICompatibleModelAdapter(client, make_config())
+            adapter = OpenAICompatibleModelAdapter(client, make_config(**overrides))
             return await adapter.generate(make_context())
 
     response = asyncio.run(scenario())
@@ -66,7 +75,7 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
     assert response.text == "Я здесь, продолжим."
     assert response.provider_id == "local-dev"
     assert response.model_id == "qwen-local"
-    assert captured["url"] == "http://127.0.0.1:1234/v1/chat/completions"
+    assert captured["url"] == overrides.get("base_url", "http://127.0.0.1:1234/v1") + "/chat/completions"
     assert captured["authorization"] == "Bearer provider-secret"
     messages = captured["body"]["messages"]
     assert messages[0]["role"] == "system"
@@ -80,6 +89,10 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity():
     ]
     assert captured["body"]["model"] == "qwen-local"
     assert captured["body"]["stream"] is True
+    if reasoning_effort is None:
+        assert "reasoning_effort" not in captured["body"]
+    else:
+        assert captured["body"]["reasoning_effort"] == reasoning_effort
 
 
 def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():
