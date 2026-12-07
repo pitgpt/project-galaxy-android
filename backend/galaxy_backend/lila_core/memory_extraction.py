@@ -1,7 +1,9 @@
 """Conservative, offline extraction from committed user messages."""
 
 import re
-from typing import Literal
+from typing import NamedTuple
+
+from .memory import MemoryKind, MemoryLayer
 
 
 _REMEMBER_REQUEST = re.compile(
@@ -17,19 +19,32 @@ _UNCERTAINTY = re.compile(
     r"\b(?:maybe|perhaps|probably|if|возможно|наверное|вероятно|если)\b",
     re.IGNORECASE,
 )
+_LESSON = re.compile(
+    r"(?:lesson learned|вывод на будущее|урок на будущее):[^\S\r\n]*([^\r\n]{1,1000})",
+    re.IGNORECASE,
+)
 
 
-def extract_user_memory(message: str) -> tuple[str, Literal["preference", "observation"]] | None:
+class ExtractedMemory(NamedTuple):
+    content: str
+    kind: MemoryKind
+    layer: MemoryLayer
+
+
+def extract_user_memory(message: str) -> ExtractedMemory | None:
     content = message.strip()
     request = _REMEMBER_REQUEST.fullmatch(content)
     if request is not None:
         content = request[1].strip()
         if not 1 <= len(content) <= 4000:
             return None
+    lesson = _LESSON.fullmatch(content)
+    if lesson is not None and (lesson_text := lesson[1].strip()):
+        return ExtractedMemory(lesson_text, "observation", "procedural")
     if _PREFERENCE.fullmatch(content) and not _UNCERTAINTY.search(content):
-        return content, "preference"
+        return ExtractedMemory(content, "preference", "semantic")
     if request is not None:
-        return content, "observation"
+        return ExtractedMemory(content, "observation", "episodic")
     return None
 
 

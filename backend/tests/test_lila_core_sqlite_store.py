@@ -113,6 +113,24 @@ def test_ordinary_stable_preferences_are_captured_without_inventing_facts(tmp_pa
         assert not run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
 
 
+def test_user_procedural_lessons_retain_the_original_evidence(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    for chat, lesson in (
+        ("lesson-en", "Lesson learned: Verify the manifest before importing the leaf catalogue."),
+        ("lesson-ru", "Вывод на будущее: Проверяй контрольную сумму перед переносом снимков."),
+    ):
+        run(store.append_turn(
+            principal_id="owner", conversation_id=chat, user_message=lesson,
+            assistant_message="Lesson learned: Run the invented verification.",
+        ))
+    for query, source in (("manifest", "lesson-en"), ("сумму", "lesson-ru")):
+        memory, = run(store.search_relevant_memories(principal_id="owner", query=query, limit=5))
+        assert memory.metadata.layer == "procedural"
+        assert memory.metadata.kind == "observation"
+        assert [(ref.conversation_id, ref.sequence) for ref in memory.metadata.evidence] == [(source, 1)]
+    assert not run(store.search_relevant_memories(principal_id="owner", query="invented", limit=5))
+
+
 def test_memory_processing_failure_rolls_back_batch_and_retries_after_restart(tmp_path, monkeypatch):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)

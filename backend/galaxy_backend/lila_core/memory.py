@@ -11,6 +11,8 @@ from .contracts import CoreTurnResponse
 
 ConversationRole = Literal["user", "assistant"]
 MemoryState = Literal["active", "disputed", "superseded", "archived"]
+MemoryKind = Literal["fact", "hypothesis", "preference", "instruction", "observation"]
+MemoryLayer = Literal["working", "episodic", "semantic", "autobiographical", "procedural", "index", "archival"]
 
 
 class IdempotencyKeyConflict(RuntimeError):
@@ -57,12 +59,13 @@ class MemoryMetadata(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    kind: Literal["fact", "hypothesis", "preference", "instruction", "observation"]
+    kind: MemoryKind
     subject: str = Field(min_length=1, max_length=256)
     observed_at_ms: int = Field(ge=0)
     confidence: float = Field(ge=0, le=1)
     importance: float = Field(default=0.5, ge=0, le=1)
     evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=32)
+    layer: MemoryLayer | None = None
 
 
 class MemorySnippet(BaseModel):

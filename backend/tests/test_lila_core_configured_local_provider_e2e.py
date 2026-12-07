@@ -349,6 +349,55 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     assert [item["content"] for item in original.json()["messages"]] == [first_message, first["text"]]
 
 
+def test_local_model_applies_a_procedural_memory_in_a_new_chat(live_settings, signed_auth):
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(live_settings)
+    lesson = "For the leaf catalogue import, use the Amber Finch checklist before renaming files."
+    question = (
+        "Which named checklist did I learn to use before renaming files for the leaf catalogue import? "
+        "Answer with the checklist name, or UNKNOWN if absent from the provided context."
+    )
+    outgoing_turns = []
+
+    async def record_inference(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            outgoing_turns.append(json.loads(request.content))
+
+    def ask(client, conversation_id):
+        return _completed_stream(client.post(
+            "/v1/lila/turns/stream",
+            headers={**authorization(), "Idempotency-Key": str(uuid4())},
+            json={"conversation_id": conversation_id, "message": question},
+        ))
+
+    baseline_app = create_app(settings=replace(settings, lila_memory_context_bytes=0))
+    with TestClient(baseline_app) as client:
+        baseline_app.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
+        asyncio.run(baseline_app.state.lila_store.append_turn(
+            principal_id="live-local-test-owner", conversation_id="lesson-origin",
+            user_message=f"Lesson learned: {lesson}", assistant_message="Understood.",
+        ))
+        baseline = ask(client, "lesson-baseline")
+
+    with_memory_app = create_app(settings=settings)
+    with TestClient(with_memory_app) as client:
+        with_memory_app.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
+        recalled = ask(client, "lesson-recall")
+        response = client.get(
+            "/v1/lila/memories/search", headers=authorization(), params={"query": "Amber Finch"}
+        )
+        assert response.status_code == 200
+        record, = response.json()["memories"]
+        assert record["metadata"]["layer"] == "procedural"
+        assert record["metadata"]["evidence"] == [{"conversation_id": "lesson-origin", "sequence": 1}]
+
+    assert baseline["text"].strip().rstrip(".").casefold() == "unknown"
+    assert "amber finch" in recalled["text"].casefold()
+    assert len(outgoing_turns) == 2
+    assert all(lesson not in item["content"] for item in outgoing_turns[0]["messages"])
+    assert any(lesson in item["content"] for item in outgoing_turns[1]["messages"])
+
+
 def _check_live_registry_turn(
     settings, signed_auth, *, provider_type, endpoint, model_id, api_key,
 ):

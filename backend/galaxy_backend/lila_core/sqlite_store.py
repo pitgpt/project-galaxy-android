@@ -1522,7 +1522,7 @@ class SqliteLilaStore:
         extracted = extract_user_memory(plaintext.decode("utf-8"))
         if extracted is None:
             return
-        content, kind = extracted
+        content, kind, layer = extracted
         normalized = normalize_memory_content(content)
         if not normalized:
             return
@@ -1546,6 +1546,7 @@ class SqliteLilaStore:
             metadata = memory.metadata
             if (
                 metadata is None or metadata.kind != kind
+                or metadata.layer not in (None, layer)
                 or memory.state not in (None, "active")
                 or normalize_memory_content(memory.content) != normalized
                 or len(metadata.evidence) >= 32
@@ -1569,7 +1570,7 @@ class SqliteLilaStore:
             state="disputed" if conflicts else None,
             related_memory_ids=conflicts or None,
             metadata=MemoryMetadata(
-                kind=kind, subject=content[:256], observed_at_ms=row["created_at_ms"],
+                kind=kind, layer=layer, subject=content[:256], observed_at_ms=row["created_at_ms"],
                 confidence=1.0, evidence=(source,),
             ),
         )
