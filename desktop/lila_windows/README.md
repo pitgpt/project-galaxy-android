@@ -18,6 +18,26 @@ The client supports authenticated streaming turns with idempotent retry, the las
 
 The **Озвучить ответ** button reads the latest assistant message using installed Windows voices. Speech synthesis runs locally.
 
+## Install and update on Windows
+
+From a clean checkout, run:
+
+```powershell
+.\desktop\lila_windows\Install-LilaDesktop.ps1 -Release (git rev-parse --short HEAD) -Launch
+```
+
+The installer stages each version under the current Windows profile and updates the **Lila Desktop** shortcut in Start. To update an open app, close it and start it again from the shortcut. Each version has its own files. The provisioned Windows-user-protected credential and speech resources remain outside release folders.
+
+For optional Russian dictation, use a dedicated virtual environment and the [official small Vosk Russian model](https://alphacephei.com/vosk/models):
+
+```powershell
+$desktop = Join-Path $env:LOCALAPPDATA 'LilaDesktop'
+python -m venv (Join-Path $desktop 'speech')
+& (Join-Path $desktop 'speech\Scripts\python.exe') -m pip install -r .\desktop\lila_windows\requirements-speech.txt
+```
+
+Extract the model archive so that `%LOCALAPPDATA%\LilaDesktop\models\vosk-model-small-ru-0.22\am\final.mdl` exists, then run the installer again. **Микрофон** starts a local recording and **Стоп** ends it early. The transcript appears in the input box for review before sending. Audio is processed in memory and stays on this PC.
+
 ## Tests
 
 ```powershell

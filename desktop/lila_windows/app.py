@@ -9,7 +9,7 @@ from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 import uuid
 
-from .voice import speak
+from .voice import dictate, speak
 from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
 
@@ -25,6 +25,7 @@ class LilaDesktopApp:
         self.providers: list[dict] = []
         self.last_answer = ''
         self.speaking = False
+        self.dictation_stop: threading.Event | None = None
         self.pending: tuple[str, str, str | None] | None = None
         self._build()
         self.root.after(75, self._drain_events)
@@ -83,6 +84,8 @@ class LilaDesktopApp:
         self.send_button.pack(side="left", padx=(8, 0))
         self.retry_button = ttk.Button(input_row, text="Повторить", command=self._retry, state="disabled")
         self.retry_button.pack(side="left", padx=(8, 0))
+        self.dictation_button = ttk.Button(input_row, text="Микрофон", command=self._dictate)
+        self.dictation_button.pack(side="left", padx=(8, 0))
 
     def _connect_saved_token(self) -> None:
         try:
@@ -135,8 +138,27 @@ class LilaDesktopApp:
         load = self.client.list_local_models if self.client.settings.is_local else self.client.list_providers
         self._run_api("catalog", load)
 
+    def _dictate(self) -> None:
+        if self.dictation_stop is not None:
+            self.dictation_stop.set()
+            return
+        if self.speaking:
+            return
+        stop = self.dictation_stop = threading.Event()
+        self.status.set("Записываю речь локально…")
+        self.dictation_button.configure(text="Стоп")
+        self.speech_button.configure(state="disabled")
+
+        def work():
+            try:
+                self.events.put(("dictation_done", dictate(stop), None))
+            except Exception as error:
+                self.events.put(("dictation_done", "", _safe_message(error)))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _speak_answer(self) -> None:
-        if not self.last_answer or self.speaking:
+        if not self.last_answer or self.speaking or self.dictation_stop is not None:
             return
         answer = self.last_answer
         self.speaking = True
@@ -318,6 +340,14 @@ class LilaDesktopApp:
                     self.status.set("Воспоминание удалено из общей памяти")
                 elif name == "model_selected":
                     self._busy(False, "Выбор модели сохранён для общего диалога")
+                elif name == "dictation_done":
+                    _, text, error = event
+                    self.dictation_stop = None
+                    self.dictation_button.configure(text="Микрофон")
+                    self.speech_button.configure(state="normal" if self.last_answer else "disabled")
+                    if text:
+                        self.message.set(" ".join(filter(None, (self.message.get().strip(), text))))
+                    self.status.set(error or ("Диктовка добавлена в поле ввода" if text else "Речь не распознана"))
                 elif name == "speech_done":
                     self.speaking = False
                     self.speech_button.configure(state="normal" if self.last_answer else "disabled")
@@ -358,7 +388,7 @@ class LilaDesktopApp:
         self.last_answer = next(
             (item["content"] for item in reversed(history) if item.get("role") == "assistant"), "",
         )
-        self.speech_button.configure(state="normal" if self.last_answer and not self.speaking else "disabled")
+        self.speech_button.configure(state="normal" if self.last_answer and not self.speaking and self.dictation_stop is None else "disabled")
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         for item in history:
@@ -396,7 +426,7 @@ def _provider_label(item: dict) -> str:
 def _safe_message(error: Exception) -> str:
     if isinstance(error, LilaApiError):
         return error.detail[:300]
-    if isinstance(error, ValueError):
+    if isinstance(error, (ValueError, RuntimeError)):
         return str(error)[:300]
     return "Не удалось выполнить запрос. Проверь настройки и состояние Core."
 

@@ -1,5 +1,7 @@
 """Local speech output through Windows System.Speech."""
 
+import functools
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -33,3 +35,53 @@ def speak(text: str) -> None:
         )
     except (OSError, subprocess.SubprocessError):
         raise RuntimeError("Windows не смогла озвучить ответ.") from None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_recognizer_model():
+    import vosk
+
+    model = Path(os.environ["LOCALAPPDATA"]) / "LilaDesktop" / "models" / "vosk-model-small-ru-0.22"
+    if not (model / "am" / "final.mdl").is_file():
+        raise RuntimeError("Русская модель Vosk не установлена.")
+    vosk.SetLogLevel(-1)
+    return vosk.Model(str(model))
+
+
+def recognize_pcm(chunks, sample_rate: int) -> str:
+    """Recognize in-memory PCM locally, returning only transcript text."""
+    import vosk
+
+    recognizer = vosk.KaldiRecognizer(_load_recognizer_model(), sample_rate)
+    parts = []
+    for chunk in chunks:
+        if recognizer.AcceptWaveform(chunk):
+            parts.append(json.loads(recognizer.Result()).get("text", ""))
+    parts.append(json.loads(recognizer.FinalResult()).get("text", ""))
+    return " ".join(part for part in parts if part).strip()
+
+
+def dictate(stop) -> str:
+    try:
+        import sounddevice
+
+        _load_recognizer_model()
+    except (ImportError, OSError):
+        raise RuntimeError("Пакеты локального распознавания речи не установлены.") from None
+    try:
+        device = sounddevice.query_devices(kind="input")
+        sample_rate = int(device["default_samplerate"])
+        blocksize = sample_rate // 10
+        with sounddevice.RawInputStream(
+            samplerate=sample_rate, blocksize=blocksize, channels=1, dtype="int16",
+        ) as stream:
+            def capture():
+                for _ in range(120):
+                    if stop.is_set():
+                        return
+                    samples, _overflowed = stream.read(blocksize)
+                    yield bytes(samples)
+
+            return recognize_pcm(capture(), sample_rate)
+    except (ValueError, sounddevice.PortAudioError):
+        raise RuntimeError("Windows не смогла открыть микрофон по умолчанию.") from None
