@@ -1,9 +1,12 @@
 import asyncio
+import shutil
 
+import pytest
 from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
 from galaxy_backend.local_auth import LocalTokenStore, main
+from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 from galaxy_backend.main import create_app
 
 
@@ -49,3 +52,54 @@ def test_local_cli_writes_token_to_private_file_and_prints_only_id(tmp_path, cap
     assert LocalTokenStore(database).authenticate(token) == "owner"
     assert token not in token_id
     main(["--database", str(database), "revoke", token_id])
+
+
+def test_recovery_rejects_stale_auth_database_and_restores_history_with_fresh_token(tmp_path, monkeypatch):
+    history = tmp_path / "history.sqlite3"
+    snapshot = tmp_path / "snapshot.sqlite3"
+    recovered = tmp_path / "recovered.sqlite3"
+    key = bytes.fromhex("12" * 32)
+    store = SqliteLilaStore(history, key)
+    asyncio.run(store.append_turn(
+        principal_id="owner", conversation_id="drill", user_message="Question", assistant_message="Answer",
+    ))
+    asyncio.run(store.backup_to(snapshot))
+    SqliteLilaStore(snapshot, key).stage_restore(recovered)
+
+    original_auth = LocalTokenStore(tmp_path / "auth.sqlite3")
+    old_id, old_token = original_auth.issue("owner", ttl_seconds=3600)
+    stale_auth = tmp_path / "stale-auth.sqlite3"
+    shutil.copyfile(original_auth.path, stale_auth)
+    assert original_auth.revoke(old_id)
+    immutable_before = stale_auth.read_bytes()
+
+    token_file = tmp_path / "recovery.token"
+    issue = ["issue", "--new-database", "--owner", "owner", "--token-file", str(token_file)]
+    with pytest.raises(SystemExit) as failure:
+        main(["--database", str(stale_auth), *issue])
+    assert failure.value.code == 1
+    assert not token_file.exists()
+    assert stale_auth.read_bytes() == immutable_before
+
+    journal_path = tmp_path / "leftover-auth.sqlite3-journal"
+    journal_path.write_bytes(b"old journal")
+    with pytest.raises(SystemExit) as failure:
+        main(["--database", str(tmp_path / "leftover-auth.sqlite3"), *issue])
+    assert failure.value.code == 1
+    assert not token_file.exists()
+    assert journal_path.read_bytes() == b"old journal"
+
+    fresh_auth = tmp_path / "recovered-auth.sqlite3"
+    main(["--database", str(fresh_auth), *issue])
+    token = token_file.read_text().strip()
+    monkeypatch.setenv("LILA_LOCAL_AUTH_DATABASE_PATH", str(fresh_auth))
+    monkeypatch.setenv("LILA_DATABASE_PATH", str(recovered))
+    monkeypatch.setenv("LILA_STORAGE_ENCRYPTION_KEY", key.hex())
+    monkeypatch.delenv("LILA_STORAGE_ENCRYPTION_KEY_FILE", raising=False)
+    monkeypatch.setenv("GALAXY_ENVIRONMENT", "test")
+    route = "/v1/lila/conversations/drill/messages"
+    with TestClient(create_app(settings=Settings.from_env())) as client:
+        assert client.get(route, headers={"Authorization": f"Bearer {old_token}"}).status_code == 401
+        response = client.get(route, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200
+        assert [row["content"] for row in response.json()["messages"]] == ["Question", "Answer"]

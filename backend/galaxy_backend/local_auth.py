@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from .lila_core.sqlite_store import _check_private_directory
+from .lila_core.sqlite_store import _check_private_directory, _has_sqlite_sidecars
 
 
 _TOKEN = re.compile(r"lila_[A-Za-z0-9_-]{43}")
@@ -41,16 +41,19 @@ class LocalTokenStore:
         with self._connect() as connection:
             connection.execute("SELECT id, digest, owner, expires_at FROM local_tokens LIMIT 0")
 
-    def issue(self, owner: str, *, ttl_seconds: int) -> tuple[str, str]:
+    def issue(self, owner: str, *, ttl_seconds: int, new_database: bool = False) -> tuple[str, str]:
         if not owner or owner != owner.strip() or len(owner) > 128:
             raise ValueError("Owner must be a non-empty identifier of up to 128 characters")
         if not 1 <= ttl_seconds <= 31 * 86400:
             raise ValueError("Token lifetime must be between 1 second and 31 days")
         _check_private_directory(self.path.parent)
+        if new_database and _has_sqlite_sidecars(self.path):
+            raise FileExistsError("New local authentication database has existing SQLite sidecars")
         try:
             descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            pass
+            if new_database:
+                raise
         else:
             os.close(descriptor)
         token_id = uuid4().hex
@@ -95,6 +98,7 @@ def main(argv: list[str] | None = None) -> None:
     issue.add_argument("--owner", required=True)
     issue.add_argument("--token-file", type=Path, required=True)
     issue.add_argument("--ttl-seconds", type=int, default=86400)
+    issue.add_argument("--new-database", action="store_true", help="Require a new database for recovery")
     revoke = commands.add_parser("revoke")
     revoke.add_argument("token_id")
     args = parser.parse_args(argv)
@@ -112,7 +116,9 @@ def main(argv: list[str] | None = None) -> None:
         try:
             with os.fdopen(descriptor, "w", encoding="ascii") as output:
                 _check_private_directory(args.token_file)
-                token_id, token = store.issue(args.owner, ttl_seconds=args.ttl_seconds)
+                token_id, token = store.issue(
+                    args.owner, ttl_seconds=args.ttl_seconds, new_database=args.new_database,
+                )
                 output.write(token + "\n")
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             if token_id is not None:

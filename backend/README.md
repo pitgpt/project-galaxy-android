@@ -31,6 +31,14 @@ python -m galaxy_backend.local_auth --database "C:\LilaData\auth.sqlite3" issue 
 
 The CLI prints a token ID. Read the token from the private file and use it in the `Authorization: Bearer` header. Tokens default to 24 hours. To rotate a token, issue a new one with the same owner ID and revoke the old token with `python -m galaxy_backend.local_auth --database <absolute-path> revoke <token-id>`. Keep the auth database, the conversation database and its encryption key in protected storage.
 
+After restoring history from a backup, create a fresh authentication database before starting Core on the restored copy. Restoring an old authentication database can bring revoked tokens back into use. Use the same owner IDs to retain access to their recovered conversations:
+
+```powershell
+python -m galaxy_backend.local_auth --database "C:\LilaRecovery\auth.sqlite3" issue --new-database --owner local-owner --token-file "C:\LilaRecovery\local-owner.token"
+```
+
+The command refuses an existing database or SQLite sidecars. Keep the recovered files in a private directory. Point `LILA_LOCAL_AUTH_DATABASE_PATH` at the new auth database and `LILA_DATABASE_PATH` at the restored history. Issue tokens for any additional owners against that new database, omitting `--new-database` after the first issuance.
+
 ## Native Ollama acceptance
 
 Start a local Ollama server on `127.0.0.1:11434` and set `LILA_LIVE_OLLAMA_MODEL_ID` to an installed chat model. Run from `backend`:
