@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from inspect import signature
 import queue
 import threading
 import tkinter as tk
@@ -12,6 +13,9 @@ import uuid
 from .voice import dictate, speak
 from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
+
+
+_HAS_STT_CHOICES = 'engine' in signature(dictate).parameters
 
 
 class LilaDesktopApp:
@@ -124,10 +128,11 @@ class LilaDesktopApp:
         speech_row = ttk.Frame(self.settings_window)
         speech_row.pack(fill="x", padx=12, pady=(6, 14))
         ttk.Label(speech_row, text="Распознавание:").pack(side="left")
-        self.stt_engine = tk.StringVar(value="Windows STT")
+        self.stt_engine = tk.StringVar(value="Windows STT" if _HAS_STT_CHOICES else "Vosk")
         self.stt_picker = ttk.Combobox(
             speech_row, textvariable=self.stt_engine,
-            values=("Windows STT", "Whisper CUDA", "Whisper CPU INT8"), state="readonly", width=18,
+            values=("Windows STT", "Whisper CUDA", "Whisper CPU INT8") if _HAS_STT_CHOICES else ("Vosk",),
+            state="readonly" if _HAS_STT_CHOICES else "disabled", width=18,
         )
         self.stt_picker.pack(side="left", padx=(4, 0))
         self.dictation_button = ttk.Button(input_row, text="Микрофон", command=self._dictate)
@@ -226,7 +231,8 @@ class LilaDesktopApp:
             try:
                 self.events.put((
                     "dictation_done",
-                    dictate(stop, engine, lambda: self.events.put(("dictation_recording", engine))),
+                    dictate(stop, engine, lambda: self.events.put(("dictation_recording", engine)))
+                    if _HAS_STT_CHOICES else dictate(stop),
                     None,
                 ))
             except Exception as error:
