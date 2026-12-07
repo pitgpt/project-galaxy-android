@@ -87,6 +87,8 @@ class Settings:
     lila_memory_archive_after_days: int = 0
     lila_memory_archive_max_importance: float = 0.25
     lila_memory_consolidation_min_sources: int = 2
+    lila_memory_extraction_base_url: str | None = None
+    lila_memory_extraction_model_id: str | None = None
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -301,4 +303,6 @@ class Settings:
             lila_memory_archive_after_days=archive_after_days,
             lila_memory_archive_max_importance=archive_max_importance,
             lila_memory_consolidation_min_sources=consolidation_min_sources,
+            lila_memory_extraction_base_url=os.getenv("LILA_MEMORY_EXTRACTION_BASE_URL") or None,
+            lila_memory_extraction_model_id=os.getenv("LILA_MEMORY_EXTRACTION_MODEL_ID") or None,
         )

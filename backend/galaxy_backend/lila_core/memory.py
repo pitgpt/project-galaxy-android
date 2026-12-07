@@ -76,6 +76,7 @@ class MemoryMetadata(BaseModel):
     importance: float = Field(default=0.5, ge=0, le=1)
     evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=32)
     layer: MemoryLayer | None = None
+    origin: Literal["model_selected_user_quote"] | None = None
     valid_from_ms: int | None = Field(default=None, ge=0)
     valid_until_ms: int | None = Field(default=None, ge=0)
 

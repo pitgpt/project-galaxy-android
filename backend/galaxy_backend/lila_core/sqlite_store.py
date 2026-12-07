@@ -46,7 +46,8 @@ from .memory import (
     ResolvedMemoryEvidence,
     StoredConversationMessage,
 )
-from .memory_extraction import extract_user_memory, normalize_memory_content, opposite_preferences
+from .memory_extraction import ExtractedMemory, extract_user_memory, normalize_memory_content, opposite_preferences
+from .memory_model_extraction import LocalModelMemoryExtractor
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,12 @@ _MEMORY_SOURCE_EXCLUSIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS lila_memory_sou
     sequence INTEGER NOT NULL CHECK(sequence > 0),
     PRIMARY KEY(owner_key, conversation_key, sequence)
 ) WITHOUT ROWID"""
+
+_MEMORY_JOB_ROWS = (
+    "SELECT j.owner_key, j.conversation_key, j.sequence, j.nonce, j.ciphertext, "
+    "m.nonce AS message_nonce, m.ciphertext AS message_ciphertext, m.created_at_ms "
+    "FROM lila_memory_jobs AS j JOIN lila_messages AS m USING (owner_key, conversation_key, sequence) "
+)
 
 
 class ProviderAlreadyExists(RuntimeError):
@@ -281,7 +288,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 12
+    _SCHEMA_VERSION = 13
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -290,6 +297,7 @@ class SqliteLilaStore:
 
     def __init__(
         self, database_path: str | Path, encryption_key: bytes, *, consolidation_min_sources: int = 2,
+        model_extraction_enabled: bool = False,
     ) -> None:
         path = Path(database_path)
         if not path.is_absolute():
@@ -307,6 +315,7 @@ class SqliteLilaStore:
         self._cipher = AESGCM(encryption_subkey)
         self._path = path
         self._consolidation_min_sources = consolidation_min_sources
+        self._model_extraction_enabled = model_extraction_enabled
         self._initialized = False
         self._init_lock = Lock()
 
@@ -528,6 +537,10 @@ class SqliteLilaStore:
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
+            if version >= 13:
+                job_columns = {row[1] for row in snapshot.execute("PRAGMA table_info(lila_memory_jobs)")}
+                if not {"requires_model", "retry_after_ms"} <= job_columns:
+                    raise LilaStoreIntegrityError("Snapshot is missing required memory queue columns")
 
             for owner, conversation, sequence, role, nonce, ciphertext in snapshot.execute(
                 "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext FROM lila_messages"
@@ -764,6 +777,20 @@ class SqliteLilaStore:
                 )
                 connection.execute(_MEMORY_EXCLUSIONS_SCHEMA)
                 connection.execute(_MEMORY_SOURCE_EXCLUSIONS_SCHEMA)
+                job_columns = {row[1] for row in connection.execute("PRAGMA table_info(lila_memory_jobs)")}
+                if "requires_model" not in job_columns:
+                    connection.execute(
+                        "ALTER TABLE lila_memory_jobs ADD COLUMN requires_model INTEGER NOT NULL "
+                        "DEFAULT 0 CHECK(requires_model IN (0, 1))"
+                    )
+                if "retry_after_ms" not in job_columns:
+                    connection.execute(
+                        "ALTER TABLE lila_memory_jobs ADD COLUMN retry_after_ms INTEGER NOT NULL DEFAULT 0"
+                    )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lila_memory_model_jobs "
+                    "ON lila_memory_jobs(retry_after_ms, owner_key, conversation_key, sequence) WHERE requires_model=1"
+                )
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS lila_memory_maintenance (
                         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -1576,6 +1603,7 @@ class SqliteLilaStore:
     async def run_memory_maintenance(
         self, stop: asyncio.Event, interval_seconds: int, *,
         archive_after_days: int = 0, archive_max_importance: float = 0.25,
+        model_extractor: LocalModelMemoryExtractor | None = None,
     ) -> None:
         """Process one bounded owner batch per tick without requiring an inference."""
         cursor = ""
@@ -1596,6 +1624,11 @@ class SqliteLilaStore:
                         )
                     except Exception:
                         logger.warning("Lila memory maintenance deferred the archive sweep")
+                if model_extractor is not None and not stop.is_set():
+                    try:
+                        await self.process_model_memory_job(model_extractor, now_ms=time.time_ns() // 1_000_000)
+                    except Exception:
+                        logger.warning("Lila memory maintenance deferred local model extraction")
 
     def _archive_stale_memories(
         self, *, cutoff_ms: int, max_importance: float, batch_size: int = 32
@@ -1633,12 +1666,13 @@ class SqliteLilaStore:
     def _maintain_memory_queue(self, after_owner: str) -> str:
         with closing(self._connect()) as connection:
             row = connection.execute(
-                "SELECT owner_key FROM lila_memory_jobs WHERE owner_key>? ORDER BY owner_key LIMIT 1",
+                "SELECT owner_key FROM lila_memory_jobs WHERE owner_key>? AND requires_model=0 "
+                "ORDER BY owner_key LIMIT 1",
                 (after_owner,),
             ).fetchone()
             if row is None and after_owner:
                 row = connection.execute(
-                    "SELECT owner_key FROM lila_memory_jobs ORDER BY owner_key LIMIT 1"
+                    "SELECT owner_key FROM lila_memory_jobs WHERE requires_model=0 ORDER BY owner_key LIMIT 1"
                 ).fetchone()
         if row is None:
             return ""
@@ -1652,29 +1686,30 @@ class SqliteLilaStore:
     def _process_memory_jobs(self, owner_key: str) -> None:
         with closing(self._connect()) as connection:
             if connection.execute(
-                "SELECT 1 FROM lila_memory_jobs WHERE owner_key=? LIMIT 1", (owner_key,)
+                "SELECT 1 FROM lila_memory_jobs WHERE owner_key=? AND requires_model=0 LIMIT 1", (owner_key,)
             ).fetchone() is None:
                 return
             connection.execute("BEGIN IMMEDIATE")
             with connection:
                 rows = connection.execute(
-                    "SELECT j.conversation_key, j.sequence, j.nonce, j.ciphertext, "
-                    "m.nonce AS message_nonce, m.ciphertext AS message_ciphertext, m.created_at_ms "
-                    "FROM lila_memory_jobs AS j JOIN lila_messages AS m USING (owner_key, conversation_key, sequence) "
-                    "WHERE j.owner_key=? AND m.role='user' "
+                    _MEMORY_JOB_ROWS + "WHERE j.owner_key=? AND m.role='user' AND j.requires_model=0 "
                     "ORDER BY j.conversation_key, j.sequence LIMIT 24",
                     (owner_key,),
                 ).fetchall()
                 for row in rows:
-                    self._integrate_memory_job(connection, owner_key, row)
+                    needs_model = self._integrate_memory_job(connection, owner_key, row)
+                    operation = (
+                        "UPDATE lila_memory_jobs SET requires_model=1" if needs_model
+                        else "DELETE FROM lila_memory_jobs"
+                    )
                     connection.execute(
-                        "DELETE FROM lila_memory_jobs WHERE owner_key=? AND conversation_key=? AND sequence=?",
+                        operation + " WHERE owner_key=? AND conversation_key=? AND sequence=?",
                         (owner_key, row["conversation_key"], row["sequence"]),
                     )
 
     def _integrate_memory_job(
         self, connection: sqlite3.Connection, owner_key: str, row: sqlite3.Row
-    ) -> None:
+    ) -> bool:
         conversation_key, sequence = row["conversation_key"], row["sequence"]
         plaintext = self._decrypt(
             row["message_nonce"], row["message_ciphertext"],
@@ -1682,8 +1717,15 @@ class SqliteLilaStore:
         )
         extracted = extract_user_memory(plaintext.decode("utf-8"))
         if extracted is None:
-            return
-        content, kind, layer = extracted
+            return self._model_extraction_enabled
+        self._capture_memory_job(connection, owner_key, row, extracted)
+        return False
+
+    def _capture_memory_job(
+        self, connection: sqlite3.Connection, owner_key: str, row: sqlite3.Row, extracted: ExtractedMemory,
+    ) -> None:
+        conversation_key, sequence = row["conversation_key"], row["sequence"]
+        content, kind, layer, origin = extracted
         normalized = normalize_memory_content(content)
         if not normalized:
             return
@@ -1745,7 +1787,7 @@ class SqliteLilaStore:
             related_memory_ids=conflicts or claim_links or None,
             metadata=MemoryMetadata(
                 kind=kind, layer=layer, subject=content[:256], observed_at_ms=row["created_at_ms"],
-                confidence=0.5 if kind == "hypothesis" else 1.0, evidence=(source,),
+                confidence=0.5 if kind == "hypothesis" or origin else 1.0, evidence=(source,), origin=origin,
             ),
         )
         nonce, ciphertext = self._encrypt(
@@ -1763,6 +1805,65 @@ class SqliteLilaStore:
                 "INSERT INTO lila_memory_terms (owner_key, memory_key, term_key) VALUES (?, ?, ?)",
                 ((owner_key, memory_key, term) for term in (self._term_keys(owner_key, content) or ("",))),
             )
+
+    async def process_model_memory_job(self, extractor: LocalModelMemoryExtractor, *, now_ms: int) -> None:
+        row = await asyncio.to_thread(self._load_model_memory_job, now_ms)
+        if row is None:
+            return
+        if row["source_excluded"]:
+            await asyncio.to_thread(self._finish_model_memory_job, row, None, None)
+            return
+        owner_key, conversation_key, sequence = row["owner_key"], row["conversation_key"], row["sequence"]
+        plaintext = self._decrypt(
+            row["message_nonce"], row["message_ciphertext"],
+            self._aad("message", owner_key, conversation_key, f"{sequence}:user"),
+        )
+        try:
+            candidate = await extractor.extract(plaintext.decode("utf-8"))
+        except Exception:
+            await asyncio.to_thread(self._finish_model_memory_job, row, None, now_ms + 60_000)
+            return
+        await asyncio.to_thread(self._finish_model_memory_job, row, candidate, None)
+
+    def _load_model_memory_job(self, now_ms: int) -> sqlite3.Row | None:
+        with closing(self._connect()) as connection:
+            return connection.execute(
+                "SELECT candidate.*, EXISTS (SELECT 1 FROM lila_memory_source_exclusions AS x "
+                "WHERE x.owner_key=candidate.owner_key AND x.conversation_key=candidate.conversation_key "
+                "AND x.sequence=candidate.sequence) AS source_excluded FROM ("
+                + _MEMORY_JOB_ROWS + "WHERE j.requires_model=1 AND j.retry_after_ms<=? AND m.role='user' "
+                "ORDER BY j.retry_after_ms, j.owner_key, j.conversation_key, j.sequence LIMIT 1) AS candidate",
+                (now_ms,),
+            ).fetchone()
+
+    def _finish_model_memory_job(
+        self, row: sqlite3.Row, candidate: ExtractedMemory | None, retry_after_ms: int | None,
+    ) -> None:
+        keys = (row["owner_key"], row["conversation_key"], row["sequence"])
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                current = connection.execute(
+                    "SELECT nonce, ciphertext FROM lila_memory_jobs "
+                    "WHERE owner_key=? AND conversation_key=? AND sequence=? AND requires_model=1", keys,
+                ).fetchone()
+                if current is None or tuple(current) != (row["nonce"], row["ciphertext"]):
+                    return
+                if retry_after_ms is not None:
+                    connection.execute(
+                        "UPDATE lila_memory_jobs SET retry_after_ms=? "
+                        "WHERE owner_key=? AND conversation_key=? AND sequence=?",
+                        (retry_after_ms, *keys),
+                    )
+                    return
+                if candidate is not None and connection.execute(
+                    "SELECT 1 FROM lila_memory_source_exclusions "
+                    "WHERE owner_key=? AND conversation_key=? AND sequence=?", keys,
+                ).fetchone() is None:
+                    self._capture_memory_job(connection, row["owner_key"], row, candidate)
+                connection.execute(
+                    "DELETE FROM lila_memory_jobs WHERE owner_key=? AND conversation_key=? AND sequence=?", keys,
+                )
 
     def _captured_memory_id(
         self, owner_key: str, normalized: str, kind: MemoryKind = "preference"

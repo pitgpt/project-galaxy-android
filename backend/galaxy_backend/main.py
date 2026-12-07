@@ -52,6 +52,7 @@ from .lila_core.memory import (
     MemoryState,
     ResolvedMemoryEvidence,
 )
+from .lila_core.memory_model_extraction import LocalModelMemoryExtractor
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
 from .lila_core.service import CoreTurnService, ModelAdapterContractError
@@ -187,7 +188,8 @@ def create_app(
         app.state.owns_http_client = http_client is None
         app.state.lila_operator_http_client = app.state.http_client
         local_operator_client = None
-        local_embedding_client = None
+        local_memory_client = None
+        model_memory_extractor = None
         if authenticator is None and app.state.settings.lila_local_auth_database_path:
             local_auth = LocalTokenStore(app.state.settings.lila_local_auth_database_path)
             local_auth.verify_ready()
@@ -287,10 +289,26 @@ def create_app(
         if lila_core_service is not None:
             app.state.lila_core_service = lila_core_service
         elif app.state.settings.lila_storage_is_configured or lila_store is not None:
+            extraction_base = app.state.settings.lila_memory_extraction_base_url
+            extraction_model = app.state.settings.lila_memory_extraction_model_id
+            if bool(extraction_base) != bool(extraction_model):
+                raise RuntimeError("Set both LILA_MEMORY_EXTRACTION_BASE_URL and LILA_MEMORY_EXTRACTION_MODEL_ID")
+            extraction_config = None
+            if extraction_base and extraction_model:
+                if not app.state.settings.lila_memory_maintenance_interval_seconds:
+                    raise RuntimeError("Local model memory extraction requires background memory maintenance")
+                extraction_config = OpenAICompatibleConfig(
+                    provider_id="local-memory-extraction", base_url=extraction_base,
+                    model_id=extraction_model, timeout_seconds=12,
+                    reasoning_off_model_id=app.state.settings.lila_local_reasoning_off_model_id,
+                )
+                if not extraction_config.permits_retrieved_memory:
+                    raise RuntimeError("Lila memory extraction requires a loopback endpoint")
             store = lila_store or SqliteLilaStore(
                 app.state.settings.lila_database_path,
                 app.state.settings.lila_storage_encryption_key,
                 consolidation_min_sources=app.state.settings.lila_memory_consolidation_min_sources,
+                model_extraction_enabled=extraction_config is not None,
             )
             await store.initialize()
             app.state.lila_store = store
@@ -346,11 +364,17 @@ def create_app(
                 if not embedding_config.permits_retrieved_memory:
                     raise RuntimeError("Lila memory embeddings require a loopback endpoint")
                 if http_client is None:
-                    local_embedding_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
+                    local_memory_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
                 embedding_adapter = OpenAICompatibleEmbeddingAdapter(
-                    http_client or local_embedding_client, embedding_config,
+                    http_client or local_memory_client, embedding_config,
                 )
                 app.state.lila_context_memory_reader = HybridMemoryReader(store, embedding_adapter)
+            if extraction_config is not None:
+                if http_client is None and local_memory_client is None:
+                    local_memory_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
+                model_memory_extractor = LocalModelMemoryExtractor(
+                    http_client or local_memory_client, extraction_config,
+                )
             app.state.lila_core_service = CoreTurnService(
                 ContextAssembler(
                     store, app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
@@ -378,6 +402,7 @@ def create_app(
                     maintenance_stop, maintenance_interval,
                     archive_after_days=app.state.settings.lila_memory_archive_after_days,
                     archive_max_importance=app.state.settings.lila_memory_archive_max_importance,
+                    model_extractor=model_memory_extractor,
                 )
             )
         try:
@@ -386,8 +411,8 @@ def create_app(
             if maintenance_task is not None:
                 maintenance_stop.set()
                 await maintenance_task
-            if local_embedding_client is not None:
-                await local_embedding_client.aclose()
+            if local_memory_client is not None:
+                await local_memory_client.aclose()
             if local_operator_client is not None:
                 await local_operator_client.aclose()
             if app.state.redis is not None:

@@ -174,6 +174,17 @@ messages, the record ID, and earlier revisions are preserved. Set
 choose the threshold, or 0 to disable the layer change. Repeated reports still
 accumulate their source references when the layer change is disabled.
 
+Optional model-assisted acquisition uses `LILA_MEMORY_EXTRACTION_BASE_URL` and
+`LILA_MEMORY_EXTRACTION_MODEL_ID`. Configure both for a loopback
+OpenAI-compatible chat endpoint and leave background maintenance enabled.
+The worker processes at most one extra message per tick. It submits only a
+bounded excerpt of the original user message. The model must return a JSON
+object with one verbatim quote or a null value. Accepted quotes are marked as
+unverified observations, and deterministic captures still take precedence.
+Provider errors leave the job in SQLite for retry. This feature is off by
+default and runs outside the interactive request path. A shared inference
+server can still contend for CPU or GPU resources.
+
 ## API
 
 - `GET /health`: liveness probe.

@@ -1,7 +1,7 @@
 """Conservative, offline extraction from committed user messages."""
 
 import re
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from .memory import MemoryKind, MemoryLayer
 
@@ -45,6 +45,7 @@ class ExtractedMemory(NamedTuple):
     content: str
     kind: MemoryKind
     layer: MemoryLayer
+    origin: Literal["model_selected_user_quote"] | None = None
 
 
 def extract_user_memory(message: str) -> ExtractedMemory | None:
