@@ -425,6 +425,42 @@ def test_concurrent_turn_appends_keep_each_pair_atomic(tmp_path):
         assert user_id == assistant_id
 
 
+def test_restore_applies_newer_memory_exclusions_without_changing_sources(tmp_path):
+    database_path = tmp_path / "live.sqlite3"
+    backup_path = tmp_path / "backups" / "before-deletion.sqlite3"
+    restore_path = backup_path.parent / "restored.sqlite3"
+    store = SqliteLilaStore(database_path, KEY)
+    run(store.append_turn(
+        principal_id="owner", conversation_id="old-chat",
+        user_message="I prefer observatories.", assistant_message="Understood.",
+    ))
+    memory, = run(store.search_relevant_memories(principal_id="owner", query="observatories", limit=8))
+    run(store.save_memory(
+        principal_id="other", memory=MemorySnippet(memory_id=memory.memory_id, content=memory.content),
+    ))
+    run(store.append_turn(
+        principal_id="owner", conversation_id="queued-in-backup",
+        user_message="I prefer observatories.", assistant_message="Understood.",
+    ))
+    run(store.backup_to(backup_path))
+    snapshot_bytes = backup_path.read_bytes()
+    assert run(store.delete_memory(principal_id="owner", memory_id=memory.memory_id))
+    run(store.append_turn(
+        principal_id="owner", conversation_id="new-chat",
+        user_message="I prefer observatories.", assistant_message="Understood.",
+    ))
+
+    snapshot = SqliteLilaStore(backup_path, KEY)
+    snapshot.stage_restore(restore_path, exclusions_from=database_path)
+    assert backup_path.read_bytes() == snapshot_bytes
+    recovered = SqliteLilaStore(restore_path, KEY)
+    assert not run(recovered.search_relevant_memories(principal_id="owner", query="observatories", limit=8))
+    assert len(run(recovered.search_relevant_memories(principal_id="other", query="observatories", limit=8))) == 1
+    assert run(recovered.load_recent_messages(
+        principal_id="owner", conversation_id="old-chat", limit=2
+    ))[0].content == "I prefer observatories."
+
+
 def test_database_uses_wal_and_private_file_mode(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)

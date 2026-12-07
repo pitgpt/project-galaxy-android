@@ -46,6 +46,12 @@ from .memory_extraction import extract_user_memory, normalize_memory_content, op
 
 logger = logging.getLogger(__name__)
 
+_MEMORY_EXCLUSIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS lila_memory_exclusions (
+    owner_key TEXT NOT NULL,
+    memory_key TEXT NOT NULL,
+    PRIMARY KEY(owner_key, memory_key)
+) WITHOUT ROWID"""
+
 
 class ProviderAlreadyExists(RuntimeError):
     """An owner already has a provider with this identifier."""
@@ -318,7 +324,9 @@ class SqliteLilaStore:
         self._check_backup_file()
         return self._verify_backup_file(self._path)
 
-    def stage_restore(self, restore_path: str | Path) -> int:
+    def stage_restore(
+        self, restore_path: str | Path, *, exclusions_from: str | Path | None = None
+    ) -> int:
         """Publish a verified recovery copy under a new name in a private directory."""
         destination = Path(restore_path)
         if not destination.is_absolute() or destination.name in {"", ".", ".."}:
@@ -342,12 +350,47 @@ class SqliteLilaStore:
                 target.flush()
                 os.fsync(target.fileno())
             version = self._verify_backup_file(temporary)
+            if exclusions_from is not None:
+                self._apply_restore_exclusions(temporary, Path(exclusions_from))
+                version = self._verify_backup_file(temporary)
             if _has_sqlite_sidecars(destination):
                 raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
             os.link(temporary, destination)
             return version
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _apply_restore_exclusions(self, staged: Path, source: Path) -> None:
+        if not source.is_absolute() or source.resolve() == self._path.resolve():
+            raise ValueError("Restore exclusions must come from a distinct, absolute database path")
+        _check_private_directory(source.parent)
+        if not stat.S_ISREG(source.lstat().st_mode) or source.stat().st_nlink != 1:
+            raise LilaStoreIntegrityError("Restore exclusions require a private regular database file")
+        _check_private_directory(source)
+        with (
+            closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as ledger,
+            closing(sqlite3.connect(staged)) as recovery,
+        ):
+            ledger.execute("BEGIN")
+            row = ledger.execute("SELECT key_check FROM lila_meta WHERE singleton=1").fetchone()
+            if row is None or not isinstance(row[0], bytes) or not hmac.compare_digest(row[0], self._key_check()):
+                raise LilaStoreIntegrityError("Restore exclusions database does not match the storage key")
+            if ledger.execute("PRAGMA user_version").fetchone()[0] < 10:
+                raise LilaStoreIntegrityError("Restore exclusions database has no supported exclusion ledger")
+            recovery.execute("PRAGMA journal_mode=DELETE")
+            recovery.execute("PRAGMA foreign_keys=ON")
+            recovery.execute("PRAGMA secure_delete=ON")
+            recovery.execute("BEGIN IMMEDIATE")
+            with recovery:
+                recovery.execute(_MEMORY_EXCLUSIONS_SCHEMA)
+                recovery.executemany(
+                    "INSERT OR IGNORE INTO lila_memory_exclusions (owner_key, memory_key) VALUES (?, ?)",
+                    ledger.execute("SELECT owner_key, memory_key FROM lila_memory_exclusions"),
+                )
+                recovery.execute(
+                    "DELETE FROM lila_memories WHERE (owner_key, memory_key) IN "
+                    "(SELECT owner_key, memory_key FROM lila_memory_exclusions)"
+                )
 
     def _check_backup_file(self) -> None:
         self._check_private_database_file()
@@ -694,13 +737,7 @@ class SqliteLilaStore:
                             REFERENCES lila_messages(owner_key, conversation_key, sequence) ON DELETE CASCADE
                     ) WITHOUT ROWID"""
                 )
-                connection.execute(
-                    """CREATE TABLE IF NOT EXISTS lila_memory_exclusions (
-                        owner_key TEXT NOT NULL,
-                        memory_key TEXT NOT NULL,
-                        PRIMARY KEY(owner_key, memory_key)
-                    ) WITHOUT ROWID"""
-                )
+                connection.execute(_MEMORY_EXCLUSIONS_SCHEMA)
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:

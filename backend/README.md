@@ -111,6 +111,21 @@ python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3" -
 
 The command verifies the staged copy before publishing it. It rejects a destination with an existing file or SQLite sidecars. Keep the backup for future recovery. Start a separate Core instance against the recovery copy, letting Core migrate older schemas on first launch, and check the expected owner's history, memory and replies.
 
+When recovering to an older point in time and a newer database is available, pass
+`--exclusions-from "C:\LilaData\lila.sqlite3"` to carry forward memory deletions.
+Use the newest trusted database for the same installation and storage key, and
+quiesce memory changes while staging the recovery. The command reads the newer
+database without updating its records, applies exclusions to the staged copy,
+and verifies the result before publishing. Excluded records and their revisions
+are removed from the copy, and queued extraction cannot recreate the same
+excluded record. Original chat messages remain available as history.
+
+Without a newer exclusion ledger, recovery reflects the chosen backup's point
+in time and can contain records deleted later. Backups are private historical
+copies. Choose an explicit retention window for the installation and retire
+older snapshots under the owner's storage policy. Restoring with exclusions
+does not itself erase the source snapshots.
+
 ## API
 
 - `GET /health`: liveness probe.
