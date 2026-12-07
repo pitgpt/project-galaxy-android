@@ -18,7 +18,10 @@ class LilaDesktopApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Lila — Galaxy")
-        self.root.geometry("920x700")
+        self.root.geometry("860x660")
+        self.root.minsize(580, 420)
+        self.history: list[dict] = []
+        self.history_hidden = False
         self.events: queue.Queue = queue.Queue()
         self.client: LilaClient | None = None
         self.conversation_id: str | None = None
@@ -33,7 +36,36 @@ class LilaDesktopApp:
         self.root.after(0, self._connect_saved_token)
 
     def _build(self) -> None:
-        connection = ttk.LabelFrame(self.root, text="Подключение к Galaxy Core")
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("TFrame", background="#f3f5fa")
+        style.configure("TLabel", background="#f3f5fa", foreground="#243047")
+        style.configure("TButton", padding=(10, 7))
+        style.configure("Send.TButton", background="#394aba", foreground="white")
+        style.map("Send.TButton", background=[("active", "#2d3e9b"), ("disabled", "#dce1ed")],
+                  foreground=[("disabled", "#44506a")])
+        self.root.configure(background="#f3f5fa")
+
+        header = ttk.Frame(self.root)
+        header.pack(fill="x", padx=20, pady=(16, 8))
+        ttk.Label(header, text="Лила", font=("Segoe UI", 19, "bold")).pack(side="left")
+        self.status = tk.StringVar(value="Не подключено")
+        ttk.Label(header, textvariable=self.status).pack(side="left", padx=14)
+        settings = ttk.Menubutton(header, text="Настройки")
+        settings.pack(side="right")
+        menu = tk.Menu(settings, tearoff=False)
+        menu.add_command(label="Открыть настройки", command=self._open_settings)
+        menu.add_separator()
+        menu.add_command(label="Очистить экран", command=self._clear_screen)
+        menu.add_command(label="Показать историю", command=self._show_history)
+        settings.configure(menu=menu)
+
+        self.settings_window = tk.Toplevel(self.root)
+        self.settings_window.title("Настройки Лилы")
+        self.settings_window.transient(self.root)
+        self.settings_window.withdraw()
+        self.settings_window.protocol("WM_DELETE_WINDOW", self.settings_window.withdraw)
+        connection = ttk.LabelFrame(self.settings_window, text="Подключение к Core")
         connection.pack(fill="x", padx=12, pady=(12, 6))
         self.core_url = tk.StringVar(value="http://127.0.0.1:18766")
         self.local_token = tk.StringVar()
@@ -56,10 +88,8 @@ class LilaDesktopApp:
         connection.columnconfigure(1, weight=1)
         self.connect_button = ttk.Button(connection, text="Войти и подключиться", command=self._connect)
         self.connect_button.grid(row=0, column=2, rowspan=2, padx=8, pady=3)
-        self.status = tk.StringVar(value="Не подключено")
-        ttk.Label(connection, textvariable=self.status).grid(row=2, column=2, rowspan=3, padx=8)
 
-        model_row = ttk.Frame(self.root)
+        model_row = ttk.Frame(self.settings_window)
         model_row.pack(fill="x", padx=12, pady=6)
         ttk.Label(model_row, text="Провайдер / модель:").pack(side="left")
         self.model_choice = tk.StringVar()
@@ -75,27 +105,53 @@ class LilaDesktopApp:
         self.speech_button = ttk.Button(model_row, text="Озвучить ответ", command=self._speak_answer, state="disabled")
         self.speech_button.pack(side="left", padx=(8, 0))
 
-        self.transcript = ScrolledText(self.root, wrap="word", state="disabled", font=("Segoe UI", 10))
-        self.transcript.pack(fill="both", expand=True, padx=12, pady=6)
+        self.transcript = ScrolledText(
+            self.root, wrap="word", state="disabled", font=("Segoe UI", 11),
+            background="#ffffff", foreground="#243047", borderwidth=0, padx=18, pady=16,
+            spacing1=2, spacing3=2,
+        )
+        self.transcript.tag_configure("speaker", foreground="#394aba", font=("Segoe UI", 10, "bold"))
+        self.transcript.pack(fill="both", expand=True, padx=20, pady=6)
         input_row = ttk.Frame(self.root)
-        input_row.pack(fill="x", padx=12, pady=(6, 12))
+        input_row.pack(fill="x", padx=20, pady=(8, 18))
         self.message = tk.StringVar()
         self.message_entry = ttk.Entry(input_row, textvariable=self.message, state="disabled")
         self.message_entry.pack(side="left", fill="x", expand=True)
         self.message_entry.bind("<Return>", lambda _event: self._send())
-        self.send_button = ttk.Button(input_row, text="Отправить", command=self._send, state="disabled")
+        self.send_button = ttk.Button(input_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
         self.send_button.pack(side="left", padx=(8, 0))
         self.retry_button = ttk.Button(input_row, text="Повторить", command=self._retry, state="disabled")
-        self.retry_button.pack(side="left", padx=(8, 0))
-        ttk.Label(input_row, text="Распознавание:").pack(side="left", padx=(8, 0))
+        speech_row = ttk.Frame(self.settings_window)
+        speech_row.pack(fill="x", padx=12, pady=(6, 14))
+        ttk.Label(speech_row, text="Распознавание:").pack(side="left")
         self.stt_engine = tk.StringVar(value="Windows STT")
         self.stt_picker = ttk.Combobox(
-            input_row, textvariable=self.stt_engine,
+            speech_row, textvariable=self.stt_engine,
             values=("Windows STT", "Whisper CUDA", "Whisper CPU INT8"), state="readonly", width=18,
         )
         self.stt_picker.pack(side="left", padx=(4, 0))
         self.dictation_button = ttk.Button(input_row, text="Микрофон", command=self._dictate)
         self.dictation_button.pack(side="left", padx=(8, 0))
+
+    def _open_settings(self) -> None:
+        self.settings_window.deiconify()
+        self.settings_window.lift()
+
+    def _clear_screen(self) -> None:
+        if self.operation_busy:
+            return
+        self.history_hidden = True
+        self.transcript.configure(state="normal")
+        self.transcript.delete("1.0", "end")
+        self.transcript.configure(state="disabled")
+        self.status.set("Экран очищен. История сохранена.")
+
+    def _show_history(self) -> None:
+        if self.operation_busy:
+            return
+        self.history_hidden = False
+        self._render_history(self.history)
+        self.status.set("История показана")
 
     def _connect_saved_token(self) -> None:
         try:
@@ -380,6 +436,7 @@ class LilaDesktopApp:
                         or conversation_id != self.conversation_id
                     ):
                         self.pending = None
+                        self.history_hidden = False
                     self.client, self.conversation_id = client, conversation_id
                     self.providers = providers
                     self._render_history(history)
@@ -439,7 +496,11 @@ class LilaDesktopApp:
                 elif name == "delta":
                     self._append_delta(event[1])
                 elif name == "turn_complete":
-                    _, _result, history = event
+                    _, result, history = event
+                    if self.history_hidden and result is None and history:
+                        self._transcript("Лила", history[-1].get("content", ""))
+                    elif self.history_hidden:
+                        self._append_delta("\n\n")
                     self.pending = None
                     self.retry_button.configure(state="disabled")
                     self._render_history(history)
@@ -473,20 +534,26 @@ class LilaDesktopApp:
         self.model_picker.configure(values=values)
 
     def _render_history(self, history: list[dict]) -> None:
+        self.history = history
         self.last_answer = next(
             (item["content"] for item in reversed(history) if item.get("role") == "assistant"), "",
         )
         self.speech_button.configure(state="normal" if self.last_answer and not self.speaking and self.dictation_stop is None else "disabled")
+        if self.history_hidden:
+            return
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         for item in history:
-            self.transcript.insert("end", f"{'Вы' if item.get('role') == 'user' else 'Лила'}\n{item.get('content', '')}\n\n")
+            speaker = "Вы" if item.get("role") == "user" else "Лила"
+            self.transcript.insert("end", f"{speaker}\n", "speaker")
+            self.transcript.insert("end", f"{item.get('content', '')}\n\n")
         self.transcript.configure(state="disabled")
         self.transcript.see("end")
 
     def _transcript(self, speaker: str, content: str) -> None:
         self.transcript.configure(state="normal")
-        self.transcript.insert("end", f"{speaker}\n{content}")
+        self.transcript.insert("end", f"{speaker}\n", "speaker")
+        self.transcript.insert("end", content)
         if content:
             self.transcript.insert("end", "\n\n")
         self.transcript.configure(state="disabled")
@@ -505,6 +572,10 @@ class LilaDesktopApp:
         self.refresh_button.configure(state="disabled" if busy or not self.client else "normal")
         self.profile_button.configure(state="disabled" if busy or not self.client else "normal")
         self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
+        if self.pending and not busy:
+            self.retry_button.pack(side="left", padx=(8, 0))
+        else:
+            self.retry_button.pack_forget()
         self.send_button.configure(state="disabled" if busy or self.pending or not self.client else "normal")
         self.model_picker.configure(state="disabled" if busy or not self.providers else "readonly")
 
