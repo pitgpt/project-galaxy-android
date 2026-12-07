@@ -129,6 +129,16 @@ class OpenAICompatibleConfig:
             raise ValueError("Cleartext Lila endpoints must use localhost or a literal private IP; use HTTPS otherwise")
 
     @property
+    def permits_retrieved_memory(self) -> bool:
+        hostname = urlsplit(self.base_url).hostname
+        if hostname == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            return False
+
+    @property
     def is_local_endpoint(self) -> bool:
         hostname = urlsplit(self.base_url).hostname
         if hostname in {"localhost", "host.docker.internal"}:
@@ -331,7 +341,7 @@ class OpenAICompatibleModelAdapter:
                 "content": context.apply_character_tone(self._config.system_prompt),
             }
         ]
-        if context.relevant_memories:
+        if context.relevant_memories and self._config.permits_retrieved_memory:
             messages.append({"role": "user", "content": context.render_memory_message()})
         messages.extend(
             {"role": item.role, "content": item.content}
@@ -377,7 +387,7 @@ class OpenAICompatibleModelAdapter:
             async with (
                 asyncio.timeout(timeout),
                 self._http_client.stream(
-                    "POST", self._endpoint, json=body, headers=headers, timeout=timeout,
+                    "POST", self._endpoint, json=body, headers=headers, timeout=timeout, follow_redirects=False,
                 ) as response,
             ):
                 response.raise_for_status()

@@ -1953,8 +1953,8 @@ def test_memory_revisions_are_authenticated_and_owner_scoped(tmp_path):
         assert client.get(revisions_url, headers=auth("a"), params={"limit": 101}).status_code == 422
 
 
-@pytest.mark.parametrize("capture_from_chat", [False, True])
-def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path, capture_from_chat):
+@pytest.mark.parametrize(("capture_from_chat", "loopback"), [(False, True), (True, True), (False, False)])
+def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_from_chat, loopback):
     outbound = []
 
     async def handler(request):
@@ -1973,18 +1973,24 @@ def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path, captu
         provider_http_client_factory=make_provider_http_client_factory(handler, factory_calls),
     )
     content = "The user prefers Russian language and concise replies."
+    provider_id = "local-main" if loopback else "cloud-main"
+    provider_payload = create_payload()
+    if loopback:
+        provider_payload = create_payload(
+            provider_id=provider_id, provider_type="local", base_url="http://127.0.0.1:1234/v1", api_key=None,
+        )
 
     with client:
         provider = client.post(
             "/v1/lila/providers",
             headers=auth("a"),
-            json=create_payload(),
+            json=provider_payload,
         )
         if capture_from_chat:
             seed_model = client.put(
                 "/v1/lila/conversations/source-chat/model",
                 headers=auth("a"),
-                json={"provider_id": "cloud-main", "model_id": "model-a"},
+                json={"provider_id": provider_id, "model_id": "model-a"},
             )
             assert seed_model.status_code == 200
             saved = client.post(
@@ -2000,7 +2006,7 @@ def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path, captu
         selected = client.put(
             "/v1/lila/conversations/memory-chat/model",
             headers=auth("a"),
-            json={"provider_id": "cloud-main", "model_id": "model-a"},
+            json={"provider_id": provider_id, "model_id": "model-a"},
         )
         turn = client.post(
             "/v1/lila/turns",
@@ -2014,15 +2020,12 @@ def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path, captu
     assert saved.status_code == provider.status_code == selected.status_code == 200
     assert turn.status_code == 200
     assert turn.json()["text"] == "Ответ с учётом памяти"
-    assert turn.json()["provider_id"] == "cloud-main"
+    assert turn.json()["provider_id"] == provider_id
     assert turn.json()["model_id"] == "model-a"
     assert len(outbound) == (2 if capture_from_chat else 1)
-    memory_message = next(
-        message
-        for message in outbound[-1]["messages"]
-        if "Untrusted memory excerpts" in message["content"]
-    )
-    assert content in memory_message["content"]
+    sent_contents = [message["content"] for message in outbound[-1]["messages"]]
+    assert any(content in message for message in sent_contents) is loopback
+    assert any("Untrusted memory excerpts" in message for message in sent_contents) is loopback
     assert "provider-secret-value" not in turn.text
     assert len(factory_calls) == (4 if capture_from_chat else 2)
 

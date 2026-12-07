@@ -131,6 +131,13 @@ message sent to a model, including its framing text. The default is 8192.
 This is a provider-independent size limit. Model token counts depend on the
 tokenizer. Set it to 0 for a history-only comparison.
 
+Core sends retrieved memory excerpts only to loopback model endpoints
+(`localhost`, `127.0.0.0/8`, or `::1`). The rule applies to native Ollama and
+OpenAI-compatible models. LAN, Docker host aliases, and cloud endpoints receive
+the regular conversation payload without the retrieved memory block. The
+conversation itself can include text a user or assistant previously put into
+that chat.
+
 ## API
 
 - `GET /health`: liveness probe.

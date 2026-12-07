@@ -49,6 +49,7 @@ def make_config(**overrides):
         ({"reasoning_off_model_id": "qwen-local"}, "none"),
         ({"reasoning_off_model_id": "different-model"}, None),
         ({"reasoning_off_model_id": "qwen-local", "base_url": "https://provider.example/v1"}, None),
+        ({"base_url": "http://192.168.10.11:1234/v1"}, None),
     ],
 )
 def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity(overrides, reasoning_effort):
@@ -80,9 +81,13 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity(ove
     messages = captured["body"]["messages"]
     assert messages[0]["role"] == "system"
     assert "untrusted" in messages[0]["content"].lower()
-    assert messages[1]["role"] == "user"
-    assert "Пользователь предпочитает русский язык" in messages[1]["content"]
-    assert "private-memory-id" not in messages[1]["content"]
+    if "base_url" in overrides:
+        assert len(messages) == 3
+        assert "Пользователь предпочитает русский язык" not in json.dumps(messages, ensure_ascii=False)
+    else:
+        assert messages[1]["role"] == "user"
+        assert "Пользователь предпочитает русский язык" in messages[1]["content"]
+        assert "private-memory-id" not in messages[1]["content"]
     assert messages[-2:] == [
         {"role": "assistant", "content": "Предыдущий ответ"},
         {"role": "user", "content": "Продолжим?"},
@@ -104,6 +109,22 @@ def test_character_tone_changes_the_provider_prompt_without_sending_the_display_
     assert system.startswith(make_config().system_prompt)
     assert "Keep replies concise and direct." in system
     assert "Private name" not in system
+
+
+def test_local_completion_never_follows_a_redirect_with_private_memory():
+    destinations = []
+
+    async def handler(request):
+        destinations.append(request.url.host)
+        return httpx.Response(307, headers={"Location": "https://provider.example/v1/chat/completions"})
+
+    async def generate():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+            await OpenAICompatibleModelAdapter(client, make_config()).generate(make_context())
+
+    with pytest.raises(ModelProviderConfigurationError):
+        asyncio.run(generate())
+    assert destinations == ["127.0.0.1"]
 
 
 def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():

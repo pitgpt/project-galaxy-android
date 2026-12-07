@@ -63,7 +63,7 @@ class OllamaModelAdapter:
         messages: list[dict[str, str]] = [
             {"role": "system", "content": context.apply_character_tone(self._config.system_prompt)}
         ]
-        if context.relevant_memories:
+        if context.relevant_memories and self._config.permits_retrieved_memory:
             messages.append({
                 "role": "user",
                 "content": context.render_memory_message(),
