@@ -45,6 +45,7 @@ from .lila_core.memory import (
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
     MemorySnippet,
+    MemoryState,
 )
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
@@ -135,6 +136,18 @@ class LilaMemorySearchResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     memories: list[MemorySnippet] = Field(default_factory=list, max_length=20)
+
+
+class LilaMemoryRevisionsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revisions: list[MemorySnippet] = Field(max_length=100)
+
+
+class LilaMemoryStateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: MemoryState
 
 
 def create_app(
@@ -546,12 +559,14 @@ def create_app(
     @app.get(
         "/v1/lila/memories/search",
         response_model=LilaMemorySearchResponse,
+        response_model_exclude_none=True,
     )
     async def search_lila_memories(
         request: Request,
         user_id: Annotated[str, Depends(current_user)],
         query: str = Query(min_length=1, max_length=512),
         limit: int = Query(default=8, ge=1, le=20),
+        state: MemoryState | None = None,
     ):
         reader = await require_lila_memory_component(request, user_id, writer=False)
         if not query.strip():
@@ -564,6 +579,7 @@ def create_app(
                 principal_id=user_id,
                 query=query,
                 limit=limit,
+                **({"state": state} if state is not None else {}),
             )
             memories = [MemorySnippet.model_validate(record) for record in records]
             return LilaMemorySearchResponse(memories=memories)
@@ -571,6 +587,86 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Lila memory search is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+
+    @app.get(
+        "/v1/lila/memories/{memory_id}",
+        response_model=MemorySnippet,
+        response_model_exclude_none=True,
+    )
+    async def get_lila_memory(
+        memory_id: str,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        reader = await require_lila_memory_component(request, user_id, writer=False)
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(status_code=422, detail="Lila memory ID is invalid")
+        try:
+            record = await reader.get_memory(principal_id=user_id, memory_id=memory_id)
+        except Exception:
+            raise HTTPException(
+                status_code=503, detail="Lila memory record is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        if record is None:
+            raise HTTPException(status_code=404, detail="Lila memory record was not found")
+        return record
+
+    @app.put(
+        "/v1/lila/memories/{memory_id}/state",
+        response_model=MemorySnippet,
+        response_model_exclude_none=True,
+    )
+    async def set_lila_memory_state(
+        memory_id: str,
+        payload: LilaMemoryStateRequest,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        writer = await require_lila_memory_component(request, user_id, writer=True)
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(status_code=422, detail="Lila memory ID is invalid")
+        try:
+            record = await writer.set_memory_state(
+                principal_id=user_id, memory_id=memory_id, state=payload.state
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=503, detail="Lila memory state is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        if record is None:
+            raise HTTPException(status_code=404, detail="Lila memory record was not found")
+        return record
+
+    @app.get(
+        "/v1/lila/memories/{memory_id}/revisions",
+        response_model=LilaMemoryRevisionsResponse,
+        response_model_exclude_none=True,
+    )
+    async def load_lila_memory_revisions(
+        memory_id: str,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        limit: int = Query(default=20, ge=1, le=100),
+    ):
+        reader = await require_lila_memory_component(request, user_id, writer=False)
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lila memory ID is invalid",
+            )
+        try:
+            records = await reader.load_memory_revisions(
+                principal_id=user_id, memory_id=memory_id, limit=limit
+            )
+            return LilaMemoryRevisionsResponse(revisions=list(records))
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Lila memory revisions are temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
 

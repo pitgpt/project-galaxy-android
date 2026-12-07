@@ -28,6 +28,217 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def test_committed_turn_queues_only_original_user_message_for_memory(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="private-queue-conversation",
+        user_message="Remember that I prefer observatories.",
+        assistant_message="I also prefer telescopes.",
+    ))
+    with closing(sqlite3.connect(path)) as connection:
+        rows = connection.execute(
+            "SELECT j.sequence, m.role, j.ciphertext FROM lila_memory_jobs AS j "
+            "JOIN lila_messages AS m USING (owner_key, conversation_key, sequence)"
+        ).fetchall()
+    assert [(sequence, role) for sequence, role, _ in rows] == [(1, "user")]
+    assert b"private-queue-conversation" not in rows[0][2]
+
+
+def test_queued_user_memory_is_extracted_after_restart_and_deduplicated(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    for chat in ("chat-one", "chat-two"):
+        run(store.append_turn(
+            principal_id="owner",
+            conversation_id=chat,
+            user_message="Remember that I prefer observatories.",
+            assistant_message="Remember that I prefer telescopes.",
+        ))
+    reopened = SqliteLilaStore(path, KEY)
+    assert not run(reopened.search_relevant_memories(
+        principal_id="other", query="observatories", limit=8
+    ))
+    memories = run(reopened.search_relevant_memories(
+        principal_id="owner", query="observatories", limit=8
+    ))
+    assert len(memories) == 1
+    assert memories[0].content == "I prefer observatories."
+    sources = memories[0].metadata.evidence
+    assert {(source.conversation_id, source.sequence) for source in sources} == {
+        ("chat-one", 1), ("chat-two", 1),
+    }
+    revisions = run(reopened.load_memory_revisions(
+        principal_id="owner", memory_id=memories[0].memory_id
+    ))
+    assert len(revisions) == 1
+    assert len(revisions[0].metadata.evidence) == 1
+    assert not run(reopened.search_relevant_memories(
+        principal_id="owner", query="telescopes", limit=8
+    ))
+    assert run(reopened.delete_memory(principal_id="owner", memory_id=memories[0].memory_id))
+    run(reopened.append_turn(
+        principal_id="owner",
+        conversation_id="chat-three",
+        user_message="Remember that I prefer observatories.",
+        assistant_message="Understood.",
+    ))
+    assert not run(reopened.search_relevant_memories(
+        principal_id="owner", query="observatories", limit=8
+    ))
+
+
+def test_ordinary_stable_preferences_are_captured_without_inventing_facts(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    for index, content in enumerate((
+        "Я предпочитаю короткие ответы.",
+        "I prefer Python for automation.",
+        "I might prefer Ruby.",
+        "I prefer Rust?",
+        "I prefer Go. What do you think?",
+        "Я предпочитаю Kotlin\nЭто пример фразы.",
+    )):
+        run(store.append_turn(
+            principal_id="owner", conversation_id=f"chat-{index}",
+            user_message=content, assistant_message="I prefer Java.",
+        ))
+
+    for query, source in (("короткие", "chat-0"), ("Python", "chat-1")):
+        memories = run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
+        assert len(memories) == 1
+        assert memories[0].metadata.kind == "preference"
+        assert memories[0].metadata.evidence[0].conversation_id == source
+    for query in ("Ruby", "Rust", "Go", "Kotlin", "Java"):
+        assert not run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
+
+
+def test_memory_processing_failure_rolls_back_batch_and_retries_after_restart(tmp_path, monkeypatch):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    for chat, topic in (("chat-1", "binoculars"), ("chat-2", "telescopes")):
+        run(store.append_turn(
+            principal_id="owner", conversation_id=chat,
+            user_message=f"I prefer {topic}.", assistant_message="Understood.",
+        ))
+    integrate = store._integrate_memory_job
+    processed = []
+
+    def interrupt_second_job(*args):
+        if processed:
+            raise RuntimeError("interrupted memory processing")
+        integrate(*args)
+        processed.append(True)
+
+    monkeypatch.setattr(store, "_integrate_memory_job", interrupt_second_job)
+    assert not run(store.search_relevant_memories(
+        principal_id="owner", query="binoculars telescopes", limit=8
+    ))
+    assert processed == [True]
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM lila_memory_jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM lila_memories").fetchone()[0] == 0
+    reopened = SqliteLilaStore(path, KEY)
+    recalled = run(reopened.search_relevant_memories(
+        principal_id="owner", query="binoculars telescopes", limit=8
+    ))
+    assert {memory.content for memory in recalled} == {"I prefer binoculars.", "I prefer telescopes."}
+
+
+@pytest.mark.parametrize("positive,negative,query", [
+    ("I prefer observatories.", "I no longer prefer observatories.", "observatories"),
+    ("Я не предпочитаю телескопы.", "Я предпочитаю телескопы.", "телескопы"),
+])
+def test_direct_preference_conflicts_are_disputed_with_provenance(tmp_path, positive, negative, query):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    for owner in ("owner", "other"):
+        run(store.append_turn(
+            principal_id=owner, conversation_id="first", user_message=positive,
+            assistant_message="Understood.",
+        ))
+    first, = run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
+    run(store.append_turn(
+        principal_id="owner", conversation_id="second", user_message=negative,
+        assistant_message="Understood.",
+    ))
+    assert not run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
+    assert len(run(store.search_relevant_memories(principal_id="other", query=query, limit=8))) == 1
+    assert run(store.load_memory_revisions(principal_id="owner", memory_id=first.memory_id)) == (first,)
+    disputed = run(store.set_memory_state(principal_id="owner", memory_id=first.memory_id, state="disputed"))
+    assert disputed.metadata.evidence[0].conversation_id == "first"
+    linked_id, = disputed.related_memory_ids
+    linked = run(store.set_memory_state(principal_id="owner", memory_id=linked_id, state="disputed"))
+    assert linked.content == negative
+    assert linked.metadata.evidence[0].conversation_id == "second"
+    assert linked.related_memory_ids == (first.memory_id,)
+
+
+def test_memory_corrections_preserve_owner_scoped_revisions(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    original = MemorySnippet(memory_id="base", content="Nebula station in the north")
+    corrected = MemorySnippet(memory_id="base", content="Nebula station in the south")
+    run(store.save_memory(principal_id="owner", memory=original))
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TABLE lila_memory_exclusions")
+        connection.execute("DROP TABLE lila_memory_jobs")
+        connection.execute("DROP TABLE lila_memory_revisions")
+        connection.execute("PRAGMA user_version=7")
+    store = SqliteLilaStore(path, KEY)
+    for memory in (corrected, corrected):
+        run(store.save_memory(principal_id="owner", memory=memory))
+
+    reopened = SqliteLilaStore(path, KEY)
+    assert run(reopened.load_memory_revisions(principal_id="owner", memory_id="base")) == (original,)
+    assert run(reopened.load_memory_revisions(principal_id="other", memory_id="base")) == ()
+    assert run(reopened.search_relevant_memories(
+        principal_id="owner", query="north", limit=1
+    )) == ()
+    assert run(reopened.delete_memory(principal_id="owner", memory_id="base"))
+    assert run(reopened.load_memory_revisions(principal_id="owner", memory_id="base")) == ()
+
+
+def test_memory_metadata_round_trips_in_encrypted_store(tmp_path):
+    path = tmp_path / "lila.sqlite3"
+    memory = MemorySnippet(
+        memory_id="pref-1",
+        content="Prefers observatories",
+        metadata={
+            "kind": "preference",
+            "subject": "private astronomy preference",
+            "observed_at_ms": 1000,
+            "confidence": 0.9,
+            "evidence": [{"conversation_id": "private-conversation", "sequence": 1}],
+        },
+    )
+    store = SqliteLilaStore(path, KEY)
+    run(store.append_turn(
+        principal_id="other-owner",
+        conversation_id="private-conversation",
+        user_message="I prefer telescopes",
+        assistant_message="Understood",
+    ))
+    with pytest.raises(ValueError, match="Memory evidence"):
+        run(store.save_memory(principal_id="owner", memory=memory))
+    assert not run(store.search_relevant_memories(
+        principal_id="owner", query="observatories", limit=1
+    ))
+    run(store.append_turn(
+        principal_id="owner",
+        conversation_id="private-conversation",
+        user_message="I prefer observatories",
+        assistant_message="Understood",
+    ))
+    run(store.save_memory(principal_id="owner", memory=memory))
+    reopened = SqliteLilaStore(path, KEY)
+    assert run(reopened.search_relevant_memories(
+        principal_id="owner", query="observatories", limit=1
+    )) == (memory,)
+    for db_file in tmp_path.glob("lila.sqlite3*"):
+        assert b"private astronomy preference" not in db_file.read_bytes()
+        assert b"private-conversation" not in db_file.read_bytes()
+
+
 def test_history_and_memory_survive_recreation_and_are_owner_scoped(tmp_path):
     path = tmp_path / "lila.sqlite3"
     first = SqliteLilaStore(path, KEY)
@@ -238,18 +449,27 @@ def test_online_backup_can_be_reopened_with_history_and_memory_intact(tmp_path):
     ))
     run(store.save_memory(
         principal_id="backup-owner",
+        memory=MemorySnippet(memory_id="backup-memory", content="superseded memory"),
+    ))
+    run(store.save_memory(
+        principal_id="backup-owner",
         memory=MemorySnippet(memory_id="backup-memory", content="memory before backup"),
     ))
 
     run(store.backup_to(backup_path))
 
-    restored = SqliteLilaStore(backup_path, KEY)
+    restore_path = backup_path.parent / "restored.sqlite3"
+    assert SqliteLilaStore(backup_path, KEY).stage_restore(restore_path) == SqliteLilaStore._SCHEMA_VERSION
+    restored = SqliteLilaStore(restore_path, KEY)
     assert [item.content for item in run(restored.load_recent_messages(
         principal_id="backup-owner", conversation_id="backup-conversation", limit=10
     ))] == ["message before backup", "response before backup"]
     assert run(restored.search_relevant_memories(
         principal_id="backup-owner", query="memory before", limit=5
     ))[0].content == "memory before backup"
+    assert run(restored.load_memory_revisions(
+        principal_id="backup-owner", memory_id="backup-memory"
+    )) == (MemorySnippet(memory_id="backup-memory", content="superseded memory"),)
 
 
 def backup_test_provider():
@@ -773,7 +993,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == SqliteLilaStore._SCHEMA_VERSION
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -1115,7 +1335,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == SqliteLilaStore._SCHEMA_VERSION
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -1157,7 +1377,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == SqliteLilaStore._SCHEMA_VERSION
     database.close()
 
 

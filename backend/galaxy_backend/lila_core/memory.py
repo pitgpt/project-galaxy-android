@@ -10,6 +10,7 @@ from .contracts import CoreTurnResponse
 
 
 ConversationRole = Literal["user", "assistant"]
+MemoryState = Literal["active", "disputed", "superseded", "archived"]
 
 
 class IdempotencyKeyConflict(RuntimeError):
@@ -42,6 +43,28 @@ class StoredConversationMessage(BaseModel):
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
+class MemoryEvidence(BaseModel):
+    """Address of an original message within the authenticated owner scope."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    sequence: int = Field(ge=1)
+
+
+class MemoryMetadata(BaseModel):
+    """Descriptive metadata stored inside the encrypted memory payload."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["fact", "hypothesis", "preference", "instruction", "observation"]
+    subject: str = Field(min_length=1, max_length=256)
+    observed_at_ms: int = Field(ge=0)
+    confidence: float = Field(ge=0, le=1)
+    importance: float = Field(default=0.5, ge=0, le=1)
+    evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=32)
+
+
 class MemorySnippet(BaseModel):
     """A user-scoped memory result kept separate from privileged instructions."""
 
@@ -49,6 +72,9 @@ class MemorySnippet(BaseModel):
 
     memory_id: str = Field(min_length=1, max_length=128)
     content: str = Field(min_length=1, max_length=4_000)
+    metadata: MemoryMetadata | None = None
+    state: MemoryState | None = None
+    related_memory_ids: tuple[str, ...] | None = Field(default=None, max_length=32)
 
 
 class ConversationHistoryReader(Protocol):

@@ -186,7 +186,7 @@ def test_schema_v4_migration_preserves_history_and_adds_provider_catalog(tmp_pat
     ]
     assert memories[0].content == "memory survives"
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == SqliteLilaStore._SCHEMA_VERSION
     assert database.execute(
         "SELECT COUNT(*) FROM lila_providers"
     ).fetchone()[0] == 1
@@ -653,7 +653,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
     assert providers[0]["provider_id"] == "cloud-main"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert database.execute("PRAGMA user_version").fetchone()[0] == SqliteLilaStore._SCHEMA_VERSION
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_conversation_models'"
     ).fetchone()[0] == 1
@@ -1807,7 +1807,55 @@ def test_authenticated_memory_api_upsert_search_and_delete_are_owner_scoped(tmp_
     assert after_delete.json()["memories"] == []
 
 
-def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path):
+def test_memory_archive_preserves_history_and_removes_record_from_retrieval(tmp_path):
+    client, _ = make_client(tmp_path)
+    memory_url = "/v1/lila/memories/home"
+    state_url = f"{memory_url}/state"
+    with client:
+        assert client.put(memory_url, headers=auth("a"), json={"content": "Home is Kazan"}).status_code == 200
+        assert client.put(state_url, json={"state": "archived"}).status_code == 401
+        assert client.put(state_url, headers=auth("b"), json={"state": "archived"}).status_code == 404
+        archived = client.put(state_url, headers=auth("a"), json={"state": "archived"})
+        assert archived.status_code == 200
+        assert archived.json()["state"] == "archived"
+        def find_home():
+            return client.get("/v1/lila/memories/search", headers=auth("a"), params={"query": "Kazan"})
+        assert find_home().json() == {"memories": []}
+        search_url = "/v1/lila/memories/search"
+        filters = {"query": "Kazan", "state": "archived"}
+        assert client.get(search_url, params=filters).status_code == 401
+        assert client.get(search_url, headers=auth("b"), params=filters).json() == {"memories": []}
+        assert client.get(search_url, headers=auth("a"), params=filters).json() == {
+            "memories": [archived.json()],
+        }
+        assert client.get(memory_url, headers=auth("b")).status_code == 404
+        assert client.get(memory_url, headers=auth("a")).json() == archived.json()
+        assert client.get(f"{memory_url}/revisions", headers=auth("a")).json() == {
+            "revisions": [{"memory_id": "home", "content": "Home is Kazan"}],
+        }
+        assert client.put(state_url, headers=auth("a"), json={"state": "active"}).status_code == 200
+        assert find_home().json()["memories"][0]["content"] == "Home is Kazan"
+
+
+def test_memory_revisions_are_authenticated_and_owner_scoped(tmp_path):
+    client, _ = make_client(tmp_path)
+    memory_url = "/v1/lila/memories/home"
+    revisions_url = f"{memory_url}/revisions"
+    with client:
+        for content in ("Home is Kazan", "Home is Moscow"):
+            assert client.put(memory_url, headers=auth("a"), json={"content": content}).status_code == 200
+        assert client.get(revisions_url).status_code == 401
+        response = client.get(revisions_url, headers=auth("a"))
+        assert response.status_code == 200
+        assert response.json() == {"revisions": [{"memory_id": "home", "content": "Home is Kazan"}]}
+        other = client.get(revisions_url, headers=auth("b"))
+        assert other.status_code == 200
+        assert other.json() == {"revisions": []}
+        assert client.get(revisions_url, headers=auth("a"), params={"limit": 101}).status_code == 422
+
+
+@pytest.mark.parametrize("capture_from_chat", [False, True])
+def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path, capture_from_chat):
     outbound = []
 
     async def handler(request):
@@ -1828,16 +1876,28 @@ def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path):
     content = "The user prefers Russian language and concise replies."
 
     with client:
-        saved = client.put(
-            "/v1/lila/memories/preferred-language",
-            headers=auth("a"),
-            json={"content": content},
-        )
         provider = client.post(
             "/v1/lila/providers",
             headers=auth("a"),
             json=create_payload(),
         )
+        if capture_from_chat:
+            seed_model = client.put(
+                "/v1/lila/conversations/source-chat/model",
+                headers=auth("a"),
+                json={"provider_id": "cloud-main", "model_id": "model-a"},
+            )
+            assert seed_model.status_code == 200
+            saved = client.post(
+                "/v1/lila/turns", headers=auth("a"),
+                json={"conversation_id": "source-chat", "message": f"Remember that {content}"},
+            )
+        else:
+            saved = client.put(
+                "/v1/lila/memories/preferred-language",
+                headers=auth("a"),
+                json={"content": content},
+            )
         selected = client.put(
             "/v1/lila/conversations/memory-chat/model",
             headers=auth("a"),
@@ -1857,15 +1917,15 @@ def test_saved_owner_memory_is_assembled_into_the_real_core_turn(tmp_path):
     assert turn.json()["text"] == "Ответ с учётом памяти"
     assert turn.json()["provider_id"] == "cloud-main"
     assert turn.json()["model_id"] == "model-a"
-    assert len(outbound) == 1
+    assert len(outbound) == (2 if capture_from_chat else 1)
     memory_message = next(
         message
-        for message in outbound[0]["messages"]
+        for message in outbound[-1]["messages"]
         if "Untrusted memory excerpts" in message["content"]
     )
     assert content in memory_message["content"]
     assert "provider-secret-value" not in turn.text
-    assert len(factory_calls) == 2
+    assert len(factory_calls) == (4 if capture_from_chat else 2)
 
 
 def test_memory_api_rejects_blank_content_and_obeys_per_user_rate_limit(tmp_path):
