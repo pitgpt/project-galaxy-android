@@ -47,6 +47,7 @@ from .lila_core.memory import (
     MemoryMetadata,
     MemorySnippet,
     MemoryState,
+    ResolvedMemoryEvidence,
 )
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
@@ -144,6 +145,12 @@ class LilaMemoryRevisionsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     revisions: list[MemorySnippet] = Field(max_length=100)
+
+
+class LilaMemoryEvidenceResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evidence: list[ResolvedMemoryEvidence] = Field(max_length=32)
 
 
 class LilaMemoryStateRequest(BaseModel):
@@ -654,6 +661,30 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail="Lila memory record was not found")
         return record
+
+    @app.get(
+        "/v1/lila/memories/{memory_id}/evidence",
+        response_model=LilaMemoryEvidenceResponse,
+        response_model_exclude_none=True,
+    )
+    async def load_lila_memory_evidence(
+        memory_id: str,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        reader = await require_lila_memory_component(request, user_id, writer=False)
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(status_code=422, detail="Lila memory ID is invalid")
+        try:
+            evidence = await reader.load_memory_evidence(principal_id=user_id, memory_id=memory_id)
+        except Exception:
+            raise HTTPException(
+                status_code=503, detail="Lila memory evidence is temporarily unavailable",
+                headers={"Retry-After": "5"},
+            ) from None
+        if evidence is None:
+            raise HTTPException(status_code=404, detail="Lila memory record was not found")
+        return LilaMemoryEvidenceResponse(evidence=list(evidence))
 
     @app.get(
         "/v1/lila/memories/{memory_id}/revisions",

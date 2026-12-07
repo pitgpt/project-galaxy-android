@@ -1807,6 +1807,44 @@ def test_authenticated_memory_api_upsert_search_and_delete_are_owner_scoped(tmp_
     assert after_delete.json()["memories"] == []
 
 
+def test_memory_evidence_reads_exact_source_and_is_owner_scoped(tmp_path):
+    client, store = make_client(tmp_path)
+    conversation_id = "shared-lantern-chat"
+    memory_url = "/v1/lila/memories/lantern"
+    messages = {"a": "The original lantern had cobalt glass.", "b": "The spare lantern had plain glass."}
+    for owner, content in messages.items():
+        asyncio.run(store.append_turn(
+            principal_id=f"owner-{owner}", conversation_id=conversation_id,
+            user_message=content, assistant_message="Understood.",
+        ))
+    for index in range(11):
+        asyncio.run(store.append_turn(
+            principal_id="owner-a", conversation_id=conversation_id,
+            user_message=f"Later entry {index}", assistant_message="Logged.",
+        ))
+    payload = {
+        "content": "Fixture record with a summarized source.",
+        "metadata": {
+            "kind": "fact", "subject": "lantern", "observed_at_ms": 1000, "confidence": 1,
+            "evidence": [{"conversation_id": conversation_id, "sequence": 1}],
+        },
+    }
+    with client:
+        assert client.put(memory_url, headers=auth("a"), json=payload).status_code == 200
+        url = f"{memory_url}/evidence"
+        assert client.get(url).status_code == 401
+        assert client.get(url, headers=auth("b")).status_code == 404
+        assert client.put(memory_url, headers=auth("b"), json=payload).status_code == 200
+        for owner, expected in messages.items():
+            response = client.get(url, headers=auth(owner))
+            assert response.status_code == 200
+            source, = response.json()["evidence"]
+            assert source["conversation_id"] == conversation_id
+            assert source["message"]["sequence"] == 1
+            assert source["message"]["role"] == "user"
+            assert source["message"]["content"] == expected
+
+
 def test_memory_search_applies_validity_window_and_keeps_old_records_inspectable(tmp_path):
     client, _ = make_client(tmp_path)
     memory_url = "/v1/lila/memories/seasonal-plan"

@@ -54,6 +54,15 @@ class MemoryEvidence(BaseModel):
     sequence: int = Field(ge=1)
 
 
+class ResolvedMemoryEvidence(BaseModel):
+    """Original committed message resolved for an authenticated memory owner."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    message: StoredConversationMessage
+
+
 class MemoryMetadata(BaseModel):
     """Descriptive metadata stored inside the encrypted memory payload."""
 

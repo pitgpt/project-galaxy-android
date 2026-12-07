@@ -41,6 +41,7 @@ from .memory import (
     MemoryMetadata,
     MemorySnippet,
     MemoryState,
+    ResolvedMemoryEvidence,
     StoredConversationMessage,
 )
 from .memory_extraction import extract_user_memory, normalize_memory_content, opposite_preferences
@@ -968,31 +969,32 @@ class SqliteLilaStore:
 
         has_more = len(rows) > limit
         page_rows = rows[:limit]
-        messages: list[StoredConversationMessage] = []
-        for row in reversed(page_rows):
-            sequence = int(row["sequence"])
-            role = str(row["role"])
-            plaintext = self._decrypt(
-                row["nonce"],
-                row["ciphertext"],
-                self._aad("message", owner_key, conversation_key, f"{sequence}:{role}"),
-            )
-            try:
-                messages.append(
-                    StoredConversationMessage(
-                        sequence=sequence,
-                        role=role,
-                        content=plaintext.decode("utf-8"),
-                        created_at_epoch_millis=int(row["created_at_ms"]),
-                        provider_id=row["provider_id"],
-                        model_id=row["model_id"],
-                    )
-                )
-            except Exception:
-                raise LilaStoreIntegrityError("Stored Lila data failed validation") from None
-
+        messages = tuple(
+            self._decode_conversation_message(owner_key, conversation_key, row) for row in reversed(page_rows)
+        )
         next_cursor = int(page_rows[-1]["sequence"]) if has_more and page_rows else None
-        return tuple(messages), next_cursor
+        return messages, next_cursor
+
+    def _decode_conversation_message(
+        self, owner_key: str, conversation_key: str, row: sqlite3.Row
+    ) -> StoredConversationMessage:
+        sequence = int(row["sequence"])
+        role = str(row["role"])
+        plaintext = self._decrypt(
+            row["nonce"], row["ciphertext"],
+            self._aad("message", owner_key, conversation_key, f"{sequence}:{role}"),
+        )
+        try:
+            return StoredConversationMessage(
+                sequence=sequence,
+                role=role,
+                content=plaintext.decode("utf-8"),
+                created_at_epoch_millis=int(row["created_at_ms"]),
+                provider_id=row["provider_id"],
+                model_id=row["model_id"],
+            )
+        except Exception:
+            raise LilaStoreIntegrityError("Stored Lila data failed validation") from None
 
     def _idempotency_material(
         self,
@@ -1971,6 +1973,46 @@ class SqliteLilaStore:
                 (owner_key, memory_key),
             ).fetchone()
         return self._decode_memory(owner_key, memory_key, *row) if row is not None else None
+
+    async def load_memory_evidence(
+        self, *, principal_id: str, memory_id: str
+    ) -> tuple[ResolvedMemoryEvidence, ...] | None:
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        memory_key = self._resource_key("memory", memory_id, 128)
+        return await asyncio.to_thread(self._load_memory_evidence_sync, owner_key, memory_key)
+
+    def _load_memory_evidence_sync(
+        self, owner_key: str, memory_key: str
+    ) -> tuple[ResolvedMemoryEvidence, ...] | None:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            record = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                (owner_key, memory_key),
+            ).fetchone()
+            if record is None:
+                return None
+            memory = self._decode_memory(owner_key, memory_key, *record)
+            sources = []
+            for reference in memory.metadata.evidence if memory.metadata else ():
+                conversation_key = self._resource_key("conversation", reference.conversation_id, 128)
+                row = connection.execute(
+                    "SELECT m.sequence, m.role, m.nonce, m.ciphertext, m.created_at_ms, "
+                    "t.provider_id, t.model_id FROM lila_messages AS m "
+                    "LEFT JOIN lila_turn_metadata AS t ON "
+                    "t.owner_key=m.owner_key AND t.conversation_key=m.conversation_key "
+                    "AND t.assistant_sequence=m.sequence "
+                    "WHERE m.owner_key=? AND m.conversation_key=? AND m.sequence=?",
+                    (owner_key, conversation_key, reference.sequence),
+                ).fetchone()
+                if row is None:
+                    raise LilaStoreIntegrityError("A memory source message is unavailable")
+                sources.append(ResolvedMemoryEvidence(
+                    conversation_id=reference.conversation_id,
+                    message=self._decode_conversation_message(owner_key, conversation_key, row),
+                ))
+            return tuple(sources)
 
     _MAX_PROVIDERS_PER_OWNER = 20
 
