@@ -27,6 +27,18 @@ _CLAIM = re.compile(
     r"(confirmed fact|подтвержд[её]нный факт|hypothesis|гипотеза):[^\S\r\n]*([^\r\n]{1,1000})",
     re.IGNORECASE,
 )
+_CONTINUITY_MARKERS: dict[str, MemoryLayer] = {
+    "goal": "working",
+    "цель": "working",
+    "commitment": "working",
+    "обязательство": "working",
+    "milestone": "autobiographical",
+    "веха": "autobiographical",
+    "decision": "semantic",
+    "решение": "semantic",
+    "capability": "semantic",
+    "возможность": "semantic",
+}
 
 
 class ExtractedMemory(NamedTuple):
@@ -50,6 +62,11 @@ def extract_user_memory(message: str) -> ExtractedMemory | None:
     lesson = _LESSON.fullmatch(content)
     if lesson is not None and (lesson_text := lesson[1].strip()):
         return ExtractedMemory(lesson_text, "observation", "procedural")
+    marker, _, detail = content.partition(":")
+    if 1 <= len(detail.strip()) <= 1000 and not {"\r", "\n"}.intersection(detail):
+        layer = _CONTINUITY_MARKERS.get(marker.strip().casefold())
+        if layer is not None:
+            return ExtractedMemory(content, "observation", layer)
     if _PREFERENCE.fullmatch(content) and not _UNCERTAINTY.search(content):
         return ExtractedMemory(content, "preference", "semantic")
     if request is not None:

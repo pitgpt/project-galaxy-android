@@ -12,6 +12,8 @@ Use `GET /v1/lila/memories/{memory_id}/evidence` to resolve the current record's
 
 An upsert can set `related_memory_ids` to existing record IDs from the same owner. An empty list clears the links. When a lexical query leaves room in the result limit, active search can add up to two active, currently valid targets from those links. It follows one hop and keeps direct matches first.
 
+`GET /v1/lila/continuity` returns the authenticated owner's character profile and an active continuity snapshot with `schema_version: 1`. Its working, autobiographical, semantic, and procedural sections each contain up to eight recent records with source references. User messages labeled `Goal:`, `Commitment:`, `Milestone:`, `Decision:`, or `Capability:`, or the supported Russian labels, can feed those sections. Archived and expired records stay available through the memory inspection API. The snapshot gives clients a versioned read interface without changing the owner profile or executing actions.
+
 ## Implementation order
 
 1. Extend `lila_core/memory.py` and `lila_core/sqlite_store.py` in place. Add encrypted metadata and revisions, owner-scoped evidence references and links, and explicit correction and exclusion states. Verify migration from a populated PR #154 database and a backup/restore round trip using the existing backup tools.

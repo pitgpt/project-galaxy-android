@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Protocol, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .contracts import CoreTurnResponse
+from .contracts import CoreTurnResponse, LilaCharacterProfile
 
 
 ConversationRole = Literal["user", "assistant"]
@@ -108,6 +108,19 @@ class MemorySnippet(BaseModel):
         return (self.state or "active") == state and (
             self.metadata is None or self.metadata.is_valid_at(epoch_ms)
         )
+
+
+class LilaContinuitySnapshot(BaseModel):
+    """Bounded owner-authorized continuity data for clients and future planners."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1] = 1
+    character_profile: LilaCharacterProfile
+    working_memory: tuple[MemorySnippet, ...] = Field(max_length=8)
+    autobiographical_memory: tuple[MemorySnippet, ...] = Field(max_length=8)
+    semantic_memory: tuple[MemorySnippet, ...] = Field(max_length=8)
+    procedural_memory: tuple[MemorySnippet, ...] = Field(max_length=8)
 
 
 class ConversationHistoryReader(Protocol):

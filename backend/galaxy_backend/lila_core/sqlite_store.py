@@ -36,8 +36,10 @@ from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    LilaContinuitySnapshot,
     MemoryEvidence,
     MemoryKind,
+    MemoryLayer,
     MemoryMetadata,
     MemorySnippet,
     MemoryState,
@@ -2078,12 +2080,56 @@ class SqliteLilaStore:
             return ()
         await self.initialize()
         owner_key = self._owner_key(principal_id)
+        await self._process_owner_memory_queue(owner_key)
+        epoch_ms = int(time.time() * 1000) if valid_at_ms is None else valid_at_ms
+        return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit, state, epoch_ms)
+
+    async def _process_owner_memory_queue(self, owner_key: str) -> None:
         try:
             await asyncio.to_thread(self._process_memory_jobs, owner_key)
         except Exception:
             logger.warning("Lila memory integration deferred after processing failure")
-        epoch_ms = int(time.time() * 1000) if valid_at_ms is None else valid_at_ms
-        return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit, state, epoch_ms)
+
+    async def load_continuity_snapshot(self, *, principal_id: str) -> LilaContinuitySnapshot:
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        await self._process_owner_memory_queue(owner_key)
+        return await asyncio.to_thread(self._load_continuity_snapshot_sync, owner_key)
+
+    def _load_continuity_snapshot_sync(self, owner_key: str) -> LilaContinuitySnapshot:
+        groups: dict[MemoryLayer, list[MemorySnippet]] = {
+            "working": [], "autobiographical": [], "semantic": [], "procedural": [],
+        }
+        epoch_ms = time.time_ns() // 1_000_000
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            profile_row = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_character_profiles WHERE owner_key=?", (owner_key,)
+            ).fetchone()
+            for memory_key, nonce, ciphertext in connection.execute(
+                "SELECT memory_key, nonce, ciphertext FROM lila_memories WHERE owner_key=? "
+                "ORDER BY updated_at_ms DESC, memory_key ASC LIMIT ?",
+                (owner_key, self._MAX_MEMORY_CANDIDATES),
+            ):
+                memory = self._decode_memory(owner_key, memory_key, nonce, ciphertext)
+                if memory.metadata is None or not memory.is_searchable_at("active", epoch_ms):
+                    continue
+                layer = memory.metadata.layer
+                if layer is not None and layer in groups and len(groups[layer]) < 8:
+                    groups[layer].append(memory)
+                if all(len(group) == 8 for group in groups.values()):
+                    break
+        profile = (
+            self._decode_character_profile(owner_key, *profile_row)
+            if profile_row is not None else LilaCharacterProfile()
+        )
+        return LilaContinuitySnapshot(
+            character_profile=profile,
+            working_memory=tuple(groups["working"]),
+            autobiographical_memory=tuple(groups["autobiographical"]),
+            semantic_memory=tuple(groups["semantic"]),
+            procedural_memory=tuple(groups["procedural"]),
+        )
 
     async def load_semantic_candidates(self, *, principal_id: str) -> tuple[MemorySnippet, ...]:
         await self.initialize()

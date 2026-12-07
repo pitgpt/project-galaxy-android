@@ -1807,6 +1807,51 @@ def test_authenticated_memory_api_upsert_search_and_delete_are_owner_scoped(tmp_
     assert after_delete.json()["memories"] == []
 
 
+def test_continuity_snapshot_carries_only_the_authenticated_owners_active_context(tmp_path):
+    client, store = make_client(tmp_path)
+    entries = [
+        ("Goal: Reopen the observatory.", "working_memory"),
+        ("Обязательство: Сверить каталог линз.", "working_memory"),
+        ("Milestone: Lila's first observatory inspection.", "autobiographical_memory"),
+        ("Решение: Использовать медные крепления.", "semantic_memory"),
+        ("Lesson learned: Verify the manifest before importing.", "procedural_memory"),
+    ]
+    for index, (content, _) in enumerate(entries):
+        asyncio.run(store.append_turn(
+            principal_id="owner-a", conversation_id=f"continuity-{index}",
+            user_message=content, assistant_message="Milestone: Assistant-generated fiction.",
+        ))
+    asyncio.run(store.append_turn(
+        principal_id="owner-b", conversation_id="continuity-0",
+        user_message="Goal: Foreign private request.", assistant_message="Understood.",
+    ))
+    with client:
+        assert client.put("/v1/lila/character-profile", headers=auth("a"), json={
+            "display_name": "Лила", "tone": "concise",
+        }).status_code == 200
+        url = "/v1/lila/continuity"
+        assert client.get(url).status_code == 401
+        response = client.get(url, headers=auth("a"))
+        assert response.status_code == 200
+        snapshot = response.json()
+        assert snapshot["schema_version"] == 1
+        assert snapshot["character_profile"]["tone"] == "concise"
+        for index, (content, layer) in enumerate(entries):
+            entry = next(item for item in snapshot[layer] if content.split(": ", 1)[1] in item["content"])
+            assert entry["metadata"]["evidence"] == [{"conversation_id": f"continuity-{index}", "sequence": 1}]
+        assert "Assistant-generated fiction" not in response.text
+        assert "Foreign private request" not in response.text
+        first_goal = next(item for item in snapshot["working_memory"] if "Reopen" in item["content"])
+        assert client.put(
+            f"/v1/lila/memories/{first_goal['memory_id']}/state", headers=auth("a"), json={"state": "archived"},
+        ).status_code == 200
+        assert "Reopen" not in client.get(url, headers=auth("a")).text
+        other = client.get(url, headers=auth("b"))
+        assert other.status_code == 200
+        assert "Foreign private request" in other.text
+        assert "observatory" not in other.text
+
+
 def test_search_follows_owner_memory_links_and_filters_archived_targets(tmp_path):
     client, _ = make_client(tmp_path)
     root = "/v1/lila/memories/workflow"

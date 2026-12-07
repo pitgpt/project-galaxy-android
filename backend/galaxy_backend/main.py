@@ -45,6 +45,7 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    LilaContinuitySnapshot,
     MemoryId,
     MemoryMetadata,
     MemorySnippet,
@@ -1506,6 +1507,19 @@ def create_app(
         except Exception:
             raise HTTPException(503, "Lila character profile is temporarily unavailable") from None
         return store
+
+    @app.get(
+        "/v1/lila/continuity", response_model=LilaContinuitySnapshot, response_model_exclude_none=True,
+    )
+    async def get_lila_continuity(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.load_continuity_snapshot(principal_id=user_id)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila continuity is temporarily unavailable") from None
 
     @app.get("/v1/lila/character-profile", response_model=LilaCharacterProfile)
     async def get_lila_character_profile(
