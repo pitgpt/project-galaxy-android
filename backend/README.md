@@ -59,6 +59,24 @@ python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k rea
 
 The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
 
+## Update the Python application of a native Windows service
+
+Export the application from the repository root. Supply the reviewed commit and an existing output directory.
+
+```powershell
+.\backend\Export-LilaCoreWindowsApp.ps1 -Revision HEAD -OutputDirectory C:\LilaRelease
+```
+
+The command names the ZIP after the resolved commit and reports its SHA-256. It includes the committed `backend/galaxy_backend` package. The runtime, dependencies, service configuration, and machine data stay outside the package. Verify the SHA-256 against the expected release checksum before extracting it.
+
+For the native `LilaCore` service, the application directory is `C:\ProgramData\LilaCore\app`. Perform the following steps in an elevated maintenance window:
+
+1. Review dependency and database changes. If either database needs a migration or the runtime dependencies change, rehearse the release against an isolated verified recovery copy with the candidate runtime first. Record the current deployed commit and create a verified history backup under the service identity using the steps below.
+2. Extract into a new staging directory under the protected service root. Place the extracted `backend\galaxy_backend` folder inside an `app-next` directory. Check the inherited ACL on the stage. Administrators and SYSTEM need full control, and the service identity needs read and execute access.
+3. Stop `LilaCore` and wait for the service to report `Stopped`. Rename `app` to an unused rollback directory name, then rename `app-next` to `app`. Keep the service configuration, data, key, and backups in place. If the second rename fails, rename the original directory back before starting the service.
+4. Start `LilaCore`, check `http://127.0.0.1:18766/ready`, then use the existing local credential to read a known conversation or saved turn. A readiness check alone does not verify authentication or history.
+5. If verification fails and the release made no incompatible database changes, stop the service and restore the previous application directory before restarting. For an incompatible database change, follow the verified recovery procedure below with a compatible runtime and a fresh local authentication database.
+
 ## Create, verify, and stage a backup
 
 Run these commands from `backend`. Supply the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
