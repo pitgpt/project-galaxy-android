@@ -41,6 +41,7 @@ class RaisingCoreService:
 class FakeResponse:
     def __init__(self, payload):
         self._payload = payload
+        self.headers = {"content-type": "application/json"}
 
     async def __aenter__(self):
         return self

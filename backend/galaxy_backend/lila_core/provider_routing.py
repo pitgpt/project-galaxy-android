@@ -5,6 +5,7 @@ A selected provider is never silently replaced by another provider.
 """
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -74,6 +75,14 @@ class ManagedProviderModelAdapter:
         self._http_client_factory = http_client_factory
 
     async def generate(self, context: AssembledContext):
+        return await self.generate_stream(context)
+
+    async def generate_stream(
+        self,
+        context: AssembledContext,
+        *,
+        emit_delta: Callable[[str], Awaitable[None]] | None = None,
+    ):
         client = self._http_client_factory(
             self._provider_type,
             self._timeout_seconds,
@@ -84,7 +93,13 @@ class ManagedProviderModelAdapter:
                 self._provider_type,
                 self._config,
             )
-            return await adapter.generate(context)
+            stream = getattr(adapter, "generate_stream", None)
+            if emit_delta is not None and callable(stream):
+                return await stream(context, emit_delta=emit_delta)
+            response = await adapter.generate(context)
+            if emit_delta is not None:
+                await emit_delta(response.text)
+            return response
 
 
 class OwnerScopedModelAdapterResolver:

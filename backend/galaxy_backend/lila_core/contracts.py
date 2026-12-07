@@ -19,6 +19,22 @@ Emotion = Literal[
 ]
 
 
+class LilaCharacterProfile(BaseModel):
+    """Owner-managed presentation and reply tone for the shared Lila character."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, frozen=True)
+
+    display_name: str = Field(default="Лила", min_length=1, max_length=64)
+    tone: Literal["default", "warm", "concise", "formal"] = "default"
+
+    @field_validator("display_name")
+    @classmethod
+    def reject_controls(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("Display name must contain only printable characters")
+        return value
+
+
 class CoreTurnRequest(BaseModel):
     """A single user turn; conversation history is loaded server-side."""
 
@@ -26,6 +42,7 @@ class CoreTurnRequest(BaseModel):
 
     conversation_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=12_000)
+    model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
     @field_validator("message")
     @classmethod

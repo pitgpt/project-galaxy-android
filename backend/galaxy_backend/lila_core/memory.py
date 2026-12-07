@@ -111,6 +111,7 @@ class ConversationHistoryWriter(Protocol):
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> CoreTurnResponse | None:
         """Claim a key or return its previously committed response.
 
@@ -126,6 +127,7 @@ class ConversationHistoryWriter(Protocol):
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -139,6 +141,7 @@ class ConversationHistoryWriter(Protocol):
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> None:
         """Release a reservation only when provider execution has not started."""
         ...

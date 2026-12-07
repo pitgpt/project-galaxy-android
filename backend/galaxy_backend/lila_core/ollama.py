@@ -6,7 +6,10 @@ out of the provider-neutral Core service.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import httpx
 
@@ -58,7 +61,7 @@ class OllamaModelAdapter:
 
     def _messages(self, context: AssembledContext) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": self._config.system_prompt}
+            {"role": "system", "content": context.apply_character_tone(self._config.system_prompt)}
         ]
         if context.relevant_memories:
             memory_payload = json.dumps(
@@ -103,13 +106,14 @@ class OllamaModelAdapter:
         response_body = bytearray()
         try:
             try:
-                async with self._http_client.stream(
-                    "GET",
-                    self._tags_endpoint,
-                    headers=self._headers(),
-                    timeout=httpx.Timeout(float(self._config.timeout_seconds)),
-                    follow_redirects=False,
-                ) as response:
+                timeout = float(self._config.timeout_seconds)
+                async with (
+                    asyncio.timeout(timeout),
+                    self._http_client.stream(
+                        "GET", self._tags_endpoint, headers=self._headers(),
+                        timeout=timeout, follow_redirects=False,
+                    ) as response,
+                ):
                     if response.status_code in {404, 405}:
                         return None
                     response.raise_for_status()
@@ -125,7 +129,7 @@ class OllamaModelAdapter:
                 raise ModelProviderConnectionUnavailable(
                     "The configured Lila model provider could not be reached"
                 ) from None
-            except httpx.HTTPError:
+            except (httpx.HTTPError, TimeoutError):
                 raise ModelProviderUnavailable(
                     "The configured Lila model provider is temporarily unavailable"
                 ) from None
@@ -161,43 +165,50 @@ class OllamaModelAdapter:
         finally:
             response_body[:] = b"\0" * len(response_body)
 
-    async def generate(self, context: AssembledContext) -> CoreTurnResponse:
-        """Generate one non-streaming native Ollama chat response."""
+    @asynccontextmanager
+    async def _chat(self, context: AssembledContext, *, stream: bool) -> AsyncIterator[httpx.Response]:
+        headers = self._headers()
+        if stream:
+            headers["Accept"] = "application/x-ndjson"
         body = {
             "model": self._config.model_id,
             "messages": self._messages(context),
-            "stream": False,
+            "stream": stream,
         }
+        timeout = float(self._config.timeout_seconds)
+        try:
+            async with (
+                asyncio.timeout(timeout),
+                self._http_client.stream(
+                    "POST", self._chat_endpoint, json=body, headers=headers,
+                    timeout=timeout, follow_redirects=False,
+                ) as response,
+            ):
+                response.raise_for_status()
+                yield response
+        except httpx.HTTPStatusError as exc:
+            self._raise_status(exc.response.status_code)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise ModelProviderConnectionUnavailable(
+                "The configured Lila model provider could not be reached"
+            ) from None
+        except (httpx.HTTPError, TimeoutError):
+            # The request may already have reached Ollama. Core retains its key.
+            raise ModelProviderUnavailable(
+                "The configured Lila model provider is temporarily unavailable"
+            ) from None
+
+    async def generate(self, context: AssembledContext) -> CoreTurnResponse:
+        """Generate one non-streaming native Ollama chat response."""
         response_body = bytearray()
         try:
-            try:
-                async with self._http_client.stream(
-                    "POST",
-                    self._chat_endpoint,
-                    json=body,
-                    headers=self._headers(),
-                    timeout=httpx.Timeout(float(self._config.timeout_seconds)),
-                    follow_redirects=False,
-                ) as response:
-                    response.raise_for_status()
-                    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                        if len(response_body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
-                            raise ModelAdapterContractError(
-                                "The configured Lila model provider response exceeds the supported size"
-                            )
-                        response_body.extend(chunk)
-            except httpx.HTTPStatusError as exc:
-                self._raise_status(exc.response.status_code)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                raise ModelProviderConnectionUnavailable(
-                    "The configured Lila model provider could not be reached"
-                ) from None
-            except httpx.HTTPError:
-                # Read/write/protocol failures may happen after Ollama received
-                # the request. Keep the outcome ambiguous; Core retains its key.
-                raise ModelProviderUnavailable(
-                    "The configured Lila model provider is temporarily unavailable"
-                ) from None
+            async with self._chat(context, stream=False) as response:
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if len(response_body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
+                        raise ModelAdapterContractError(
+                            "The configured Lila model provider response exceeds the supported size"
+                        )
+                    response_body.extend(chunk)
 
             try:
                 payload = json.loads(response_body)
@@ -213,20 +224,95 @@ class OllamaModelAdapter:
                 raise ModelAdapterContractError(
                     "The configured Lila model provider returned an incomplete response"
                 )
-            if not isinstance(content, str) or not content.strip():
-                raise ModelAdapterContractError(
-                    "The configured Lila model provider returned no assistant text"
-                )
-            if len(content) > 12_000:
+            return self._turn_response(context, content)
+        finally:
+            response_body[:] = b"\0" * len(response_body)
+
+    async def generate_stream(
+        self,
+        context: AssembledContext,
+        *,
+        emit_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> CoreTurnResponse:
+        fragments: list[str] = []
+        text_length = 0
+
+        async def consume(line: bytes | bytearray) -> bool:
+            nonlocal text_length
+            if not line.strip():
+                return False
+            done, content = self._stream_record(line)
+            text_length += len(content)
+            if text_length > 12_000:
                 raise ModelAdapterContractError(
                     "The configured Lila model provider response exceeds the supported text length"
                 )
+            if content:
+                fragments.append(content)
+                if emit_delta is not None:
+                    await emit_delta(content)
+            return done
 
-            return CoreTurnResponse(
-                conversation_id=context.conversation_id,
-                text=content,
-                provider_id=self._config.provider_id,
-                model_id=self._config.model_id,
+        received = 0
+        pending = bytearray()
+        async with self._chat(context, stream=True) as response:
+            async for chunk in response.aiter_bytes():
+                received += len(chunk)
+                if received > MAX_PROVIDER_RESPONSE_BYTES:
+                    raise ModelAdapterContractError(
+                        "The configured Lila model provider response exceeds the supported size"
+                    )
+                previous_length = len(pending)
+                pending.extend(chunk)
+                if pending.find(b"\n", previous_length) == -1:
+                    continue
+                lines = pending.split(b"\n")
+                pending = lines.pop()
+                for line in lines:
+                    if await consume(line):
+                        return self._turn_response(context, "".join(fragments))
+            if await consume(pending):
+                return self._turn_response(context, "".join(fragments))
+        raise ModelProviderUnavailable(
+            "The configured Lila model provider ended the stream before completion"
+        ) from None
+
+    @staticmethod
+    def _stream_record(line: bytes | bytearray) -> tuple[bool, str]:
+        try:
+            record = json.loads(line.decode("utf-8"))
+            if not isinstance(record, dict):
+                raise TypeError
+            if "error" in record:
+                raise ModelProviderUnavailable(
+                    "The configured Lila model provider reported an error during streaming"
+                )
+            done = record["done"]
+            if not isinstance(done, bool):
+                raise TypeError
+            if done and "message" not in record:
+                return True, ""
+            content = record["message"]["content"]
+            if not isinstance(content, str):
+                raise TypeError
+            return done, content
+        except (KeyError, TypeError, ValueError):
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned an unsupported stream record"
+            ) from None
+
+    def _turn_response(self, context: AssembledContext, content: str) -> CoreTurnResponse:
+        if not isinstance(content, str) or not content.strip():
+            raise ModelAdapterContractError(
+                "The configured Lila model provider returned no assistant text"
             )
-        finally:
-            response_body[:] = b"\0" * len(response_body)
+        if len(content) > 12_000:
+            raise ModelAdapterContractError(
+                "The configured Lila model provider response exceeds the supported text length"
+            )
+        return CoreTurnResponse(
+            conversation_id=context.conversation_id,
+            text=content,
+            provider_id=self._config.provider_id,
+            model_id=self._config.model_id,
+        )

@@ -32,6 +32,22 @@ def _read_secret_setting(name: str, *, max_bytes: int) -> tuple[str | None, bool
     return value or None, True
 
 
+def read_lila_storage_key() -> tuple[bytes | None, bool]:
+    """Load the storage key independently of server or provider settings."""
+    key_text, file_requested = _read_secret_setting("LILA_STORAGE_ENCRYPTION_KEY", max_bytes=128)
+    if key_text is None:
+        return None, file_requested
+    if len(key_text) != 64:
+        raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value")
+    try:
+        key = bytes.fromhex(key_text)
+    except ValueError:
+        raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value") from None
+    if len(key) != 32:
+        raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must decode to exactly 32 bytes")
+    return key, file_requested
+
+
 @dataclass(frozen=True)
 class Settings:
     # Realtime/voice credentials are optional so a local-only Lila deployment
@@ -61,6 +77,8 @@ class Settings:
     lila_database_path: str | None = None
     lila_storage_encryption_key: bytes | None = field(default=None, repr=False)
     lila_system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
+    lila_local_auth_database_path: str | None = None
+    lila_local_reasoning_off_model_id: str | None = None
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -97,13 +115,16 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        local_auth_path = os.getenv("LILA_LOCAL_AUTH_DATABASE_PATH") or None
+        if local_auth_path and not Path(local_auth_path).is_absolute():
+            raise RuntimeError("LILA_LOCAL_AUTH_DATABASE_PATH must be absolute")
         required = (
             "AUTH_JWKS_URL",
             "AUTH_ISSUER",
             "AUTH_AUDIENCE",
         )
         missing = [name for name in required if not os.getenv(name)]
-        if missing:
+        if missing and not local_auth_path:
             raise RuntimeError("Missing required environment configuration: " + ", ".join(missing))
 
         ttl = int(os.getenv("REALTIME_CLIENT_SECRET_TTL_SECONDS", "600"))
@@ -146,20 +167,7 @@ class Settings:
             "LILA_PROVIDER_API_KEY", max_bytes=4096
         )
         lila_database_path = os.getenv("LILA_DATABASE_PATH") or None
-        storage_key_text, storage_key_file_requested = _read_secret_setting(
-            "LILA_STORAGE_ENCRYPTION_KEY", max_bytes=128
-        )
-
-        lila_storage_encryption_key = None
-        if storage_key_text is not None:
-            if len(storage_key_text) != 64:
-                raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value")
-            try:
-                lila_storage_encryption_key = bytes.fromhex(storage_key_text)
-            except ValueError:
-                raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must be a 64-character hexadecimal value") from None
-            if len(lila_storage_encryption_key) != 32:
-                raise RuntimeError("LILA_STORAGE_ENCRYPTION_KEY must decode to exactly 32 bytes")
+        lila_storage_encryption_key, storage_key_file_requested = read_lila_storage_key()
 
         if lila_database_path is not None and not Path(lila_database_path).is_absolute():
             raise RuntimeError("LILA_DATABASE_PATH must be an absolute path on persistent local storage")
@@ -178,7 +186,7 @@ class Settings:
 
         lila_storage_requested = any((
             lila_database_path,
-            storage_key_text,
+            lila_storage_encryption_key is not None,
             storage_key_file_requested,
         ))
         lila_storage_complete = bool(
@@ -227,9 +235,10 @@ class Settings:
 
         return cls(
             openai_api_key=os.getenv("OPENAI_API_KEY") or None,
-            auth_jwks_url=os.environ["AUTH_JWKS_URL"],
-            auth_issuer=os.environ["AUTH_ISSUER"],
-            auth_audience=os.environ["AUTH_AUDIENCE"],
+            auth_jwks_url=os.getenv("AUTH_JWKS_URL", ""),
+            auth_issuer=os.getenv("AUTH_ISSUER", ""),
+            auth_audience=os.getenv("AUTH_AUDIENCE", ""),
+            lila_local_auth_database_path=local_auth_path,
             safety_identifier_hmac_key=os.getenv("SAFETY_IDENTIFIER_HMAC_KEY") or None,
             allowed_voices=voices,
             allowed_character_ids=characters,
@@ -248,6 +257,7 @@ class Settings:
             lila_provider_model_id=lila_provider_model_id,
             lila_provider_api_key=lila_provider_api_key,
             lila_provider_timeout_seconds=lila_provider_timeout_seconds,
+            lila_local_reasoning_off_model_id=os.getenv("LILA_LOCAL_REASONING_OFF_MODEL_ID") or None,
             lila_database_path=lila_database_path,
             lila_storage_encryption_key=lila_storage_encryption_key,
             lila_system_prompt=lila_system_prompt,

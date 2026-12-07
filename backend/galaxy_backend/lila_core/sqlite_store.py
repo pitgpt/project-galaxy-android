@@ -11,22 +11,26 @@ never persisted by this adapter.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import hmac
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from threading import Lock
-from typing import Sequence
+from typing import Callable, Sequence
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .contracts import CoreTurnResponse
+from .contracts import CoreTurnResponse, LilaCharacterProfile
 from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
@@ -56,6 +60,193 @@ class LilaStoreIntegrityError(RuntimeError):
     """Stored Lila data failed authenticated decryption or validation."""
 
 
+_WINDOWS_ADMINISTRATIVE_SIDS = {"SY", "BA", "S-1-5-18", "S-1-5-32-544"}
+_WINDOWS_OWNER_SIDS = {"CO", "OW", "S-1-3-0", "S-1-3-4"}
+
+
+def _is_windows_platform() -> bool:
+    return os.name == "nt"
+
+
+def _check_private_directory(path: Path) -> None:
+    if _is_windows_platform():
+        is_private = _windows_acl_is_private(path)
+    else:
+        is_private = not (stat.S_IMODE(path.stat().st_mode) & 0o077)
+    if not is_private:
+        raise RuntimeError("Lila database directory must be private to the service account")
+
+
+def _has_sqlite_sidecars(path: Path) -> bool:
+    return any(
+        os.path.lexists(path.with_name(path.name + suffix))
+        for suffix in ("-wal", "-shm", "-journal")
+    )
+
+
+def _sid_is_private(sid: str, owner_sid: str, service_sid: str | None = None) -> bool:
+    sid = sid.upper()
+    return (
+        sid == owner_sid.upper()
+        or (service_sid is not None and sid == service_sid.upper())
+        or sid in _WINDOWS_ADMINISTRATIVE_SIDS
+        or sid in _WINDOWS_OWNER_SIDS
+    )
+
+
+def _windows_process_user_sid(
+    sid_to_string: Callable[[ctypes.c_void_p], str | None],
+) -> str | None:
+    """Read TokenUser of the Core process."""
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_process = kernel32.GetCurrentProcess
+    get_process.argtypes = []
+    get_process.restype = ctypes.c_void_p
+    open_token = advapi32.OpenProcessToken
+    open_token.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+    ]
+    open_token.restype = ctypes.c_int
+    get_token_info = advapi32.GetTokenInformation
+    get_token_info.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    get_token_info.restype = ctypes.c_int
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+
+    token = ctypes.c_void_p()
+    if not open_token(get_process(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+        return None
+    try:
+        size = ctypes.c_uint32()
+        get_token_info(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        if not size.value:
+            return None
+        info = ctypes.create_string_buffer(size.value)
+        if not get_token_info(token, 1, info, size.value, ctypes.byref(size)):
+            return None
+        # TOKEN_USER begins with SID_AND_ATTRIBUTES, whose first field is PSID.
+        user_sid = ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p)).contents
+        return sid_to_string(user_sid) if user_sid else None
+    finally:
+        close_handle(token)
+
+
+def _windows_acl_is_private(path: Path) -> bool:
+    """Check ownership and the inherited DACL without changing permissions."""
+    if not _is_windows_platform():
+        return False
+    try:
+        if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    except OSError:
+        return False
+
+    class AclSizeInformation(ctypes.Structure):
+        _fields_ = [
+            ("ace_count", ctypes.c_uint32),
+            ("acl_bytes_in_use", ctypes.c_uint32),
+            ("acl_bytes_free", ctypes.c_uint32),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_named_security_info = advapi32.GetNamedSecurityInfoW
+    get_named_security_info.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_named_security_info.restype = ctypes.c_uint32
+    get_acl_information = advapi32.GetAclInformation
+    get_acl_information.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+    ]
+    get_acl_information.restype = ctypes.c_int
+    get_ace = advapi32.GetAce
+    get_ace.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    get_ace.restype = ctypes.c_int
+    convert_sid_to_string = advapi32.ConvertSidToStringSidW
+    convert_sid_to_string.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    convert_sid_to_string.restype = ctypes.c_int
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    try:
+        error = get_named_security_info(
+            str(path), 1, 5, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+            ctypes.byref(descriptor)
+        )
+        if error != 0 or not owner.value or not dacl.value:
+            return False
+
+        def sid_to_string(sid: ctypes.c_void_p) -> str | None:
+            value = ctypes.c_wchar_p()
+            if not convert_sid_to_string(sid, ctypes.byref(value)):
+                return None
+            try:
+                return value.value
+            finally:
+                local_free(ctypes.cast(value, ctypes.c_void_p))
+
+        owner_sid = sid_to_string(owner)
+        if not owner_sid:
+            return False
+        # An object owner can normally rewrite its DACL without an explicit ACE.
+        service_sid = _windows_process_user_sid(sid_to_string)
+        if not service_sid or (
+            owner_sid != service_sid and owner_sid not in _WINDOWS_ADMINISTRATIVE_SIDS
+        ):
+            return False
+        acl_info = AclSizeInformation()
+        if not get_acl_information(
+            dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
+        ):
+            return False
+        for index in range(acl_info.ace_count):
+            ace = ctypes.c_void_p()
+            if not get_ace(dacl, index, ctypes.byref(ace)) or not ace.value:
+                return False
+            ace_type = ctypes.c_ubyte.from_address(ace.value).value
+            if ace_type not in {0, 5, 9, 11}:  # ACCESS_ALLOWED* ACE variants
+                if ace_type == 4:  # Obsolete ACCESS_ALLOWED_COMPOUND_ACE.
+                    return False
+                continue
+            if ace_type in {5, 11}:  # Object ACEs place optional GUIDs before the SID.
+                object_flags = ctypes.c_uint32.from_address(ace.value + 8).value
+                sid_offset = 12 + (16 if object_flags & 1 else 0) + (16 if object_flags & 2 else 0)
+            else:
+                sid_offset = 8
+            sid = ctypes.c_void_p(ace.value + sid_offset)
+            sid_string = sid_to_string(sid)
+            if not sid_string:
+                return False
+            if not _sid_is_private(sid_string, owner_sid, service_sid):
+                return False
+    except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        return False
+    finally:
+        if descriptor.value:
+            local_free(descriptor)
+    return True
+
+
 class SqliteLilaStore:
     """One-file encrypted store implementing history and memory reader/writers.
 
@@ -66,7 +257,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 6
+    _SCHEMA_VERSION = 7
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -96,6 +287,78 @@ class SqliteLilaStore:
     async def initialize(self) -> None:
         await asyncio.to_thread(self._ensure_initialized_sync)
 
+    async def backup_to(self, backup_path: str | Path) -> None:
+        """Create a private, standalone SQLite snapshot without replacing files."""
+        destination = self._backup_destination(backup_path)
+        await self.initialize()
+        await asyncio.to_thread(self._backup_sync, destination, require_current_schema=True)
+
+    def backup_existing_to(self, backup_path: str | Path) -> int:
+        """Snapshot an existing database without initializing or migrating it."""
+        destination = self._backup_destination(backup_path)
+        return self._backup_sync(destination, require_current_schema=False)
+
+    def _backup_destination(self, backup_path: str | Path) -> Path:
+        destination = Path(backup_path)
+        if not destination.is_absolute() or destination == self._path:
+            raise ValueError("Lila backup path must be absolute and distinct from the database")
+        if destination.name in {"", ".", ".."}:
+            raise ValueError("Lila backup path must identify a file")
+        return destination
+
+    def verify_backup(self) -> int:
+        """Verify an offline standalone snapshot without migrations or file changes."""
+        self._check_backup_file()
+        return self._verify_backup_file(self._path)
+
+    def stage_restore(self, restore_path: str | Path) -> int:
+        """Publish a verified recovery copy under a new name in a private directory."""
+        destination = Path(restore_path)
+        if not destination.is_absolute() or destination.name in {"", ".", ".."}:
+            raise ValueError("Lila restore destination must be an absolute file path")
+        self._check_backup_file()
+        if not stat.S_ISDIR(destination.parent.lstat().st_mode):
+            raise ValueError("Lila restore destination must be in an existing private directory")
+        _check_private_directory(destination.parent)
+        if os.path.lexists(destination) or _has_sqlite_sidecars(destination):
+            raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".restore.tmp", dir=destination.parent
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as target:
+                _check_private_directory(temporary)
+                with self._path.open("rb") as source:
+                    shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            version = self._verify_backup_file(temporary)
+            if _has_sqlite_sidecars(destination):
+                raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
+            os.link(temporary, destination)
+            return version
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _check_backup_file(self) -> None:
+        self._check_private_database_file()
+        if _has_sqlite_sidecars(self._path):
+            raise LilaStoreIntegrityError("Lila backup must be standalone without SQLite sidecars")
+
+    def _check_private_database_file(self) -> None:
+        file_stat = self._path.lstat()
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+            raise LilaStoreIntegrityError("Lila database must be a private regular file")
+        _check_private_directory(self._path.parent)
+        _check_private_directory(self._path)
+
+    def _verify_backup_file(self, path: Path) -> int:
+        uri = path.as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as snapshot:
+            return self._validate_backup(snapshot, require_current_schema=False)
+
     def _ensure_initialized_sync(self) -> None:
         with self._init_lock:
             if self._initialized:
@@ -113,11 +376,124 @@ class SqliteLilaStore:
         connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
+    def _backup_sync(self, destination: Path, *, require_current_schema: bool) -> int:
+        self._check_private_database_file()
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _check_private_directory(destination.parent)
+        if os.path.lexists(destination) or _has_sqlite_sidecars(destination):
+            raise FileExistsError("Lila backup destination already exists or has SQLite sidecars")
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".backup.tmp", dir=destination.parent
+        )
+        temporary = Path(temporary_name)
+        os.close(descriptor)
+        try:
+            if _is_windows_platform():
+                _check_private_directory(temporary)
+            else:
+                os.chmod(temporary, 0o600)
+            source_uri = self._path.as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(str(temporary), timeout=5.0, isolation_level=None)) as snapshot:
+                with closing(sqlite3.connect(source_uri, uri=True, timeout=5.0)) as source:
+                    source.backup(snapshot)
+                if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise LilaStoreIntegrityError("Lila backup could not be made standalone")
+                version = self._validate_backup(snapshot, require_current_schema=require_current_schema)
+            if _has_sqlite_sidecars(destination):
+                raise FileExistsError("Lila backup destination already exists or has SQLite sidecars")
+            os.link(temporary, destination)
+            return version
+        finally:
+            temporary.unlink(missing_ok=True)
+            temporary.with_name(temporary.name + "-journal").unlink(missing_ok=True)
+
+    def _validate_backup(self, snapshot: sqlite3.Connection, *, require_current_schema: bool) -> int:
+        try:
+            result = snapshot.execute("PRAGMA integrity_check").fetchall()
+        except sqlite3.DatabaseError:
+            raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation") from None
+        if result != [("ok",)]:
+            raise LilaStoreIntegrityError("Lila backup failed SQLite integrity validation")
+        return self._validate_backup_data(snapshot, require_current_schema=require_current_schema)
+
+    def _validate_backup_data(
+        self, snapshot: sqlite3.Connection, *, require_current_schema: bool,
+    ) -> int:
+        """Check authenticated records one at a time in the private snapshot."""
+        try:
+            version = snapshot.execute("PRAGMA user_version").fetchone()[0]
+            row = snapshot.execute("SELECT key_check FROM lila_meta WHERE singleton=1").fetchone()
+            if (
+                not 1 <= version <= self._SCHEMA_VERSION
+                or (require_current_schema and version != self._SCHEMA_VERSION)
+                or row is None
+                or not isinstance(row[0], bytes)
+                or not hmac.compare_digest(row[0], self._key_check())
+            ):
+                raise LilaStoreIntegrityError("Snapshot schema or key does not match the store")
+            if snapshot.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise LilaStoreIntegrityError("Snapshot contains invalid references")
+            tables = {
+                name for (name,) in snapshot.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            schema_tables = {
+                "lila_meta": 1,
+                "lila_messages": 1,
+                "lila_memories": 1,
+                "lila_memory_terms": 2,
+                "lila_turn_requests": 3,
+                "lila_turn_metadata": 4,
+                "lila_providers": 5,
+                "lila_conversation_models": 6,
+                "lila_character_profiles": 7,
+            }
+            if any(name not in tables for name, added in schema_tables.items() if version >= added):
+                raise LilaStoreIntegrityError("Snapshot is missing a required table")
+
+            for owner, conversation, sequence, role, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, conversation_key, sequence, role, nonce, ciphertext FROM lila_messages"
+            ):
+                content = self._decrypt(
+                    nonce, ciphertext, self._aad("message", owner, conversation, f"{sequence}:{role}"),
+                )
+                ConversationMessage(role=role, content=content.decode("utf-8"))
+            for owner, memory, nonce, ciphertext in snapshot.execute(
+                "SELECT owner_key, memory_key, nonce, ciphertext FROM lila_memories"
+            ):
+                self._decode_memory(owner, memory, nonce, ciphertext)
+            if "lila_turn_requests" in tables:
+                for owner, request, conversation, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, request_key, conversation_key, response_nonce, response_ciphertext "
+                    "FROM lila_turn_requests WHERE state='completed'"
+                ):
+                    plaintext = self._decrypt(nonce, ciphertext, self._aad("turn_response", owner, request))
+                    response = CoreTurnResponse.model_validate_json(plaintext)
+                    if self._resource_key("conversation", response.conversation_id, 128) != conversation:
+                        raise LilaStoreIntegrityError("Snapshot turn belongs to a different conversation")
+            if "lila_providers" in tables:
+                for owner, provider, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, provider_key, nonce, ciphertext FROM lila_providers"
+                ):
+                    self._decode_provider(owner, provider, nonce, ciphertext)
+            if "lila_conversation_models" in tables:
+                for owner, conversation, provider, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, conversation_key, provider_key, nonce, ciphertext "
+                    "FROM lila_conversation_models"
+                ):
+                    self._decode_conversation_model(owner, conversation, provider, nonce, ciphertext)
+            if "lila_character_profiles" in tables:
+                for owner, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, nonce, ciphertext FROM lila_character_profiles"
+                ):
+                    self._decode_character_profile(owner, nonce, ciphertext)
+            return version
+        except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
+            raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
+
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        directory_mode = stat.S_IMODE(self._path.parent.stat().st_mode)
-        if directory_mode & 0o077:
-            raise RuntimeError("Lila database directory must be private to the service account")
+        _check_private_directory(self._path.parent)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         if self._path.is_symlink():
             raise RuntimeError("Lila database path must not be a symbolic link")
@@ -126,7 +502,10 @@ class SqliteLilaStore:
             file_stat = os.fstat(descriptor)
             if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
                 raise RuntimeError("Lila database path must be a private regular file")
-            os.fchmod(descriptor, 0o600)
+            if _is_windows_platform():
+                _check_private_directory(self._path)
+            else:
+                os.fchmod(descriptor, 0o600)
         finally:
             os.close(descriptor)
 
@@ -173,7 +552,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, self._SCHEMA_VERSION}:
+                elif not 1 <= version <= self._SCHEMA_VERSION:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -264,6 +643,13 @@ class SqliteLilaStore:
                         PRIMARY KEY(owner_key, conversation_key)
                     ) WITHOUT ROWID"""
                 )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_character_profiles (
+                        owner_key TEXT PRIMARY KEY NOT NULL,
+                        nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                        ciphertext BLOB NOT NULL
+                    ) WITHOUT ROWID"""
+                )
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -342,8 +728,10 @@ class SqliteLilaStore:
         return nonce, self._cipher.encrypt(nonce, plaintext, aad)
 
     def _decrypt(self, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
+        if not isinstance(nonce, bytes) or not isinstance(ciphertext, bytes):
+            raise LilaStoreIntegrityError("Stored Lila data failed authentication")
         try:
-            return self._cipher.decrypt(bytes(nonce), bytes(ciphertext), aad)
+            return self._cipher.decrypt(nonce, ciphertext, aad)
         except (InvalidTag, ValueError, TypeError):
             raise LilaStoreIntegrityError("Stored Lila data failed authentication") from None
 
@@ -523,24 +911,25 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> tuple[str, str, str, str]:
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
         owner_key = self._owner_key(principal_id)
         conversation_key = self._resource_key("conversation", conversation_id, 128)
         request_key = self._resource_key("turn", idempotency_key, 128)
-        digest = hmac.new(
-            self._index_key,
-            b"lila-idempotency-request-v1"
-            + bytes((0,))
-            + owner_key.encode("ascii")
-            + bytes((0,))
-            + conversation_key.encode("ascii")
-            + bytes((0,))
-            + user_message.encode("utf-8"),
+        selected = model_id if model_id is not None else "<configured-default>"
+        digest = self._sign_turn_request(
+            owner_key, conversation_key, f"{user_message}\0{selected}",
+        )
+        return owner_key, conversation_key, request_key, digest
+
+    def _sign_turn_request(self, owner_key: str, conversation_key: str, body: str) -> str:
+        message = "\0".join(("lila-idempotency-request-v1", owner_key, conversation_key, body))
+        return hmac.new(
+            self._index_key, message.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        return owner_key, conversation_key, request_key, digest
 
     async def reserve_idempotent_turn(
         self,
@@ -549,19 +938,29 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> CoreTurnResponse | None:
         ConversationMessage(role="user", content=user_message)
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message
+            principal_id, conversation_id, idempotency_key, user_message, model_id
+        )
+        # Older stores did not include model selection in the signed request.
+        # Match those rows only for a default-model retry whose message cannot
+        # be mistaken for a model suffix in the newer encoding.
+        legacy_digest = (
+            self._sign_turn_request(owner_key, conversation_key, user_message)
+            if model_id is None and "\0" not in user_message else None
         )
         return await asyncio.to_thread(
-            self._reserve_idempotent_turn_sync,
+            self._load_or_reserve_idempotent_turn_sync,
             owner_key,
             conversation_key,
             request_key,
             digest,
             conversation_id,
+            legacy_digest,
+            reserve_if_missing=True,
         )
 
     async def get_idempotent_turn_result(
@@ -628,18 +1027,46 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Stored Lila idempotency result belongs to another conversation")
         return "completed", response
 
-    def _reserve_idempotent_turn_sync(
+    async def lookup_selected_turn_replay(
+        self,
+        *,
+        principal_id: str,
+        conversation_id: str,
+        idempotency_key: str,
+        user_message: str,
+        model_id: str,
+    ) -> CoreTurnResponse | None:
+        """Check an explicitly selected turn without creating a reservation."""
+        await self.initialize()
+        owner_key, conversation_key, request_key, digest = self._idempotency_material(
+            principal_id, conversation_id, idempotency_key, user_message, model_id
+        )
+        return await asyncio.to_thread(
+            self._load_or_reserve_idempotent_turn_sync,
+            owner_key,
+            conversation_key,
+            request_key,
+            digest,
+            conversation_id,
+            None,
+            reserve_if_missing=False,
+        )
+
+    def _load_or_reserve_idempotent_turn_sync(
         self,
         owner_key: str,
         conversation_key: str,
         request_key: str,
         request_digest: str,
         conversation_id: str,
+        legacy_digest: str | None,
+        *,
+        reserve_if_missing: bool,
     ) -> CoreTurnResponse | None:
         cached: tuple[bytes, bytes] | None = None
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN IMMEDIATE" if reserve_if_missing else "BEGIN")
             try:
                 row = connection.execute(
                     "SELECT conversation_key, request_digest, state, response_nonce, response_ciphertext "
@@ -647,20 +1074,22 @@ class SqliteLilaStore:
                     (owner_key, request_key),
                 ).fetchone()
                 if row is None:
-                    now = int(time.time() * 1000)
-                    connection.execute(
-                        "INSERT INTO lila_turn_requests(owner_key, request_key, conversation_key, "
-                        "request_digest, state, response_nonce, response_ciphertext, created_at_ms, updated_at_ms) "
-                        "VALUES(?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)",
-                        (owner_key, request_key, conversation_key, request_digest, now, now),
-                    )
+                    if reserve_if_missing:
+                        now = int(time.time() * 1000)
+                        connection.execute(
+                            "INSERT INTO lila_turn_requests(owner_key, request_key, conversation_key, "
+                            "request_digest, state, response_nonce, response_ciphertext, created_at_ms, updated_at_ms) "
+                            "VALUES(?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)",
+                            (owner_key, request_key, conversation_key, request_digest, now, now),
+                        )
                     connection.execute("COMMIT")
                     return None
 
-                if (
-                    row["conversation_key"] != conversation_key
-                    or not hmac.compare_digest(str(row["request_digest"]), request_digest)
-                ):
+                stored_digest = str(row["request_digest"])
+                digest_matches = hmac.compare_digest(stored_digest, request_digest) or (
+                    legacy_digest is not None and hmac.compare_digest(stored_digest, legacy_digest)
+                )
+                if row["conversation_key"] != conversation_key or not digest_matches:
                     raise IdempotencyKeyConflict(
                         "Idempotency key was already used for a different request"
                     )
@@ -699,6 +1128,7 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -709,7 +1139,7 @@ class SqliteLilaStore:
             raise ValueError("idempotent response conversation does not match the request")
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message
+            principal_id, conversation_id, idempotency_key, user_message, model_id
         )
         response_payload = bytearray(validated_response.model_dump_json().encode("utf-8"))
         try:
@@ -816,6 +1246,7 @@ class SqliteLilaStore:
         conversation_id: str,
         idempotency_key: str,
         user_message: str,
+        model_id: str | None = None,
     ) -> None:
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
@@ -1279,6 +1710,45 @@ class SqliteLilaStore:
         return self._decode_provider(
             owner_key, provider_key, row["nonce"], row["ciphertext"]
         )
+
+    def _decode_character_profile(
+        self, owner_key: str, nonce: bytes, ciphertext: bytes
+    ) -> LilaCharacterProfile:
+        plaintext = self._decrypt(nonce, ciphertext, self._aad("character_profile", owner_key, "default"))
+        try:
+            return LilaCharacterProfile.model_validate_json(plaintext)
+        except ValueError:
+            raise LilaStoreIntegrityError("Stored character profile is invalid") from None
+
+    async def get_character_profile(self, principal_id: str) -> LilaCharacterProfile:
+        await self.initialize()
+        return await asyncio.to_thread(self._get_character_profile_sync, self._owner_key(principal_id))
+
+    def _get_character_profile_sync(self, owner_key: str) -> LilaCharacterProfile:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_character_profiles WHERE owner_key=?", (owner_key,)
+            ).fetchone()
+        if row is None:
+            return LilaCharacterProfile()
+        return self._decode_character_profile(owner_key, row["nonce"], row["ciphertext"])
+
+    async def save_character_profile(
+        self, *, principal_id: str, profile: LilaCharacterProfile
+    ) -> None:
+        await self.initialize()
+        await asyncio.to_thread(self._save_character_profile_sync, self._owner_key(principal_id), profile)
+
+    def _save_character_profile_sync(self, owner_key: str, profile: LilaCharacterProfile) -> None:
+        nonce, ciphertext = self._encrypt(
+            profile.model_dump_json().encode("utf-8"), self._aad("character_profile", owner_key, "default"),
+        )
+        with closing(self._connect()) as connection:
+            connection.execute(
+                "INSERT INTO lila_character_profiles VALUES (?, ?, ?) "
+                "ON CONFLICT(owner_key) DO UPDATE SET nonce=excluded.nonce, ciphertext=excluded.ciphertext",
+                (owner_key, nonce, ciphertext),
+            )
 
     async def list_providers(
         self, *, principal_id: str

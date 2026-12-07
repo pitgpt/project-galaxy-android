@@ -21,6 +21,96 @@ uvicorn galaxy_backend.main:app --host 127.0.0.1 --port 8000
 
 The auth issuer, audience and JWKS URL must belong to the authentication provider selected for Galaxy. The service deliberately fails closed when those values or secrets are missing. Do not use a fake token verifier in production.
 
+## Offline Core authentication
+
+For a local Windows instance, set `LILA_LOCAL_AUTH_DATABASE_PATH` to an absolute path in a private directory and bind Core to `127.0.0.1`. The setting selects local bearer authentication. Leave it unset to use a JWT issuer such as Supabase. Use a separate SQLite file from the encrypted conversation database.
+
+```powershell
+python -m galaxy_backend.local_auth --database "C:\LilaData\auth.sqlite3" issue --owner local-owner --token-file "C:\LilaData\local-owner.token"
+```
+
+The CLI prints a token ID. Read the token from the private file and use it in the `Authorization: Bearer` header. Tokens default to 24 hours. To rotate a token, issue a new one with the same owner ID and revoke the old token with `python -m galaxy_backend.local_auth --database <absolute-path> revoke <token-id>`. Keep the auth database, the conversation database and its encryption key in protected storage.
+
+After restoring history from a backup, create a fresh authentication database before starting Core on the restored copy. Restoring an old authentication database can bring revoked tokens back into use. Use the same owner IDs to retain access to their recovered conversations:
+
+```powershell
+python -m galaxy_backend.local_auth --database "C:\LilaRecovery\auth.sqlite3" issue --new-database --owner local-owner --token-file "C:\LilaRecovery\local-owner.token"
+```
+
+The command refuses an existing database or SQLite sidecars. Keep the recovered files in a private directory. Point `LILA_LOCAL_AUTH_DATABASE_PATH` at the new auth database and `LILA_DATABASE_PATH` at the restored history. Issue tokens for any additional owners against that new database, omitting `--new-database` after the first issuance.
+
+## Native Ollama acceptance
+
+Start a local Ollama server on `127.0.0.1:11434` and set `LILA_LIVE_OLLAMA_MODEL_ID` to an installed chat model. Run from `backend`:
+
+```bash
+python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k real_native_ollama
+```
+
+The test discovers the model through the owner registry, streams a synthetic turn, and reads the saved response after Core restarts. Pull request CI runs the same test with an isolated Ollama server in local-only mode and the small SmolLM2 test model.
+
+## Live cloud provider acceptance
+
+Set `LILA_LIVE_CLOUD_BASE_URL` to an approved public HTTPS OpenAI-compatible base URL, set `LILA_LIVE_CLOUD_MODEL_ID`, and supply the test credential as `LILA_LIVE_CLOUD_API_KEY` in the test process environment. Run from `backend`:
+
+```bash
+python -m pytest -q tests/test_lila_core_configured_local_provider_e2e.py -k real_cloud_runtime
+```
+
+The test uses disposable storage and a temporary identity issuer. It sends one synthetic generation request, which may be billable, and checks encrypted history and the saved response after Core restarts. The cloud test runs only when those three dedicated settings are supplied.
+
+### Local models with long reasoning responses
+
+For an operator-configured local OpenAI-compatible provider that accepts `reasoning_effort: "none"`, set `LILA_LOCAL_REASONING_OFF_MODEL_ID` to the exact model ID to opt out of reasoning for that model. For example, `LILA_LOCAL_REASONING_OFF_MODEL_ID=qwen3.5-9b` allows other models on the same LM Studio server to retain their defaults when switching. The option applies to chat requests sent through the operator provider, including a model explicitly selected in the turn request. The provider deadline still applies.
+
+## Update the Python application of a native Windows service
+
+Export the application from the repository root. Supply the reviewed commit and an existing output directory.
+
+```powershell
+.\backend\Export-LilaCoreWindowsApp.ps1 -Revision HEAD -OutputDirectory C:\LilaRelease
+```
+
+The command names the ZIP after the resolved commit and reports its SHA-256. It includes the committed `backend/galaxy_backend` package. The runtime, dependencies, service configuration, and machine data stay outside the package. Verify the SHA-256 against the expected release checksum before extracting it.
+
+For the native `LilaCore` service, the application directory is `C:\ProgramData\LilaCore\app`. Perform the following steps in an elevated maintenance window:
+
+1. Review dependency and database changes. If either database needs a migration or the runtime dependencies change, rehearse the release against an isolated verified recovery copy with the candidate runtime first. Record the current deployed commit and create a verified history backup under the service identity using the steps below.
+2. Extract into a new staging directory under the protected service root. Place the extracted `backend\galaxy_backend` folder inside an `app-next` directory. Check the inherited ACL on the stage. Administrators and SYSTEM need full control, and the service identity needs read and execute access.
+3. Stop `LilaCore` and wait for the service to report `Stopped`. Rename `app` to an unused rollback directory name, then rename `app-next` to `app`. Keep the service configuration, data, key, and backups in place. If the second rename fails, rename the original directory back before starting the service.
+4. Start `LilaCore`, check `http://127.0.0.1:18766/ready`, then use the existing local credential to read a known conversation or saved turn. A readiness check alone does not verify authentication or history.
+5. If verification fails and the release made no incompatible database changes, stop the service and restore the previous application directory before restarting. For an incompatible database change, follow the verified recovery procedure below with a compatible runtime and a fresh local authentication database.
+
+## Create, verify, and stage a backup
+
+Run these commands from `backend`. Supply the same `LILA_STORAGE_ENCRYPTION_KEY_FILE` or `LILA_STORAGE_ENCRYPTION_KEY` configuration as Core.
+
+For persistent storage outside the supplied backend image, check the SQLite library loaded by the actual Core interpreter with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`. Use a build with the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug). The backend image and Windows storage CI use SQLite 3.54.1.
+
+Run backup creation under the account that reads the existing database. Use its absolute `LILA_DATABASE_PATH` as the first argument and a new filename in private storage as the second.
+
+```powershell
+python -m galaxy_backend.lila_core.create_backup "C:\LilaData\lila.sqlite3" "C:\LilaBackups\lila.sqlite3"
+```
+
+Core may keep running while SQLite takes the snapshot, including committed writes in the write-ahead log. The command opens the existing database read-only, preserves its schema version, and publishes the snapshot after validating its structure and encrypted records.
+
+Verify the finished snapshot under the account that will read the restored database.
+
+```powershell
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3"
+```
+
+Use the absolute path of a finished, standalone backup in a private directory. Keep the file unchanged while it is being checked. The verifier checks the current account's storage permissions, SQLite structure and references, and the encrypted records with the supplied key. It reports the schema version without updating even an older supported snapshot. SQLite sidecars cause verification to fail. The command needs neither the running API nor a model or identity provider.
+
+For a restore rehearsal, use an existing private directory and choose a new database filename. Keep the directory reserved for the rehearsal until the command finishes.
+
+```powershell
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3" --restore-to "C:\LilaRecovery\lila.sqlite3"
+```
+
+The command verifies the staged copy before publishing it. It rejects a destination with an existing file or SQLite sidecars. Keep the backup for future recovery. Start a separate Core instance against the recovery copy, letting Core migrate older schemas on first launch, and check the expected owner's history, memory and replies.
+
 ## API
 
 - `GET /health`: liveness probe.

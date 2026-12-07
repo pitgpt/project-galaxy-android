@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 from pydantic import BaseModel, ConfigDict, Field
 
-from .contracts import CoreTurnRequest
+from .contracts import CoreTurnRequest, LilaCharacterProfile
 from .memory import (
     ConversationHistoryReader,
     ConversationMessage,
@@ -21,6 +23,15 @@ class AssembledContext(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=128)
     messages: tuple[ConversationMessage, ...]
     relevant_memories: tuple[MemorySnippet, ...] = ()
+    character_profile: LilaCharacterProfile = Field(default_factory=LilaCharacterProfile)
+
+    def apply_character_tone(self, system_prompt: str) -> str:
+        guidance = {
+            "warm": "Use a warm, conversational tone.",
+            "concise": "Keep replies concise and direct.",
+            "formal": "Use a formal, professional tone.",
+        }.get(self.character_profile.tone)
+        return f"{system_prompt}\n\nReply style: {guidance}" if guidance else system_prompt
 
 
 class ContextAssembler:
@@ -33,6 +44,7 @@ class ContextAssembler:
         *,
         history_limit: int = 20,
         memory_limit: int = 8,
+        profile_reader: Callable[[str], Awaitable[LilaCharacterProfile]] | None = None,
     ) -> None:
         if not 0 <= history_limit <= 100:
             raise ValueError("history_limit must be between 0 and 100")
@@ -43,6 +55,7 @@ class ContextAssembler:
         self._memory_reader = memory_reader
         self._history_limit = history_limit
         self._memory_limit = memory_limit
+        self._profile_reader = profile_reader
 
     async def assemble(
         self,
@@ -96,4 +109,5 @@ class ContextAssembler:
             conversation_id=request.conversation_id,
             messages=history + (current_message,),
             relevant_memories=memories,
+            character_profile=await self._profile_reader(principal_id) if self._profile_reader else LilaCharacterProfile(),
         )
