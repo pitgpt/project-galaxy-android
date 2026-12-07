@@ -74,6 +74,29 @@ async def test_context_assembly_scopes_reads_to_authenticated_principal():
 
 
 @pytest.mark.asyncio
+async def test_context_caps_approximate_memory_tokens_and_retrieval_count_independently():
+    memories = FakeMemoryReader([
+        MemorySnippet(memory_id="long", content="界" * 100),
+        MemorySnippet(memory_id="fits", content='Сохрани "фокус"'),
+        MemorySnippet(memory_id="beyond-count", content="Small"),
+    ])
+    settings = {"memory_limit": 2, "memory_context_bytes": 1000, "memory_context_tokens": 200}
+    request = CoreTurnRequest(conversation_id="memory-budget", message="Focus?")
+    context = await ContextAssembler(FakeHistoryReader(), memories, **settings).assemble(
+        request, principal_id="owner",
+    )
+    assert memories.calls[0]["limit"] == 2
+    assert [memory.memory_id for memory in context.relevant_memories] == ["fits"]
+    assert len(context.render_memory_message().encode("utf-8")) + 16 <= 200
+    settings["memory_context_tokens"] = 0
+    disabled = await ContextAssembler(FakeHistoryReader(), memories, **settings).assemble(
+        request, principal_id="owner",
+    )
+    assert not disabled.relevant_memories
+    assert len(memories.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_context_bounds_encoded_memory_payload_and_skips_oversized_excerpts():
     memories = FakeMemoryReader([
         MemorySnippet(memory_id="long", content="界" * 100),

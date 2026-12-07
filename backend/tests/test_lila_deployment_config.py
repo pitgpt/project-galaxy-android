@@ -12,6 +12,20 @@ LILA_DATA_PATH = "/var/lib/galaxy/lila"
 LILA_DATABASE_PATH = f"{LILA_DATA_PATH}/lila.sqlite3"
 
 
+def test_memory_budget_settings_are_independently_configurable(tmp_path, monkeypatch):
+    from galaxy_backend.config import Settings
+
+    monkeypatch.setenv("LILA_LOCAL_AUTH_DATABASE_PATH", str(tmp_path / "auth.sqlite3"))
+    monkeypatch.setenv("LILA_MEMORY_RETRIEVAL_LIMIT", "4")
+    monkeypatch.setenv("LILA_MEMORY_CONTEXT_TOKENS", "512")
+    settings = Settings.from_env()
+    assert settings.lila_memory_retrieval_limit == 4
+    assert settings.lila_memory_context_tokens == 512
+    monkeypatch.setenv("LILA_MEMORY_RETRIEVAL_LIMIT", "21")
+    with pytest.raises(RuntimeError, match="LILA_MEMORY_RETRIEVAL_LIMIT"):
+        Settings.from_env()
+
+
 def _resolved_compose_config():
     if shutil.which("docker") is None:
         pytest.skip("Docker Compose is unavailable in this environment")

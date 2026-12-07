@@ -2,7 +2,12 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 
-from .lila_core.context import DEFAULT_MEMORY_CONTEXT_BYTES, MAX_MEMORY_CONTEXT_BYTES
+from .lila_core.context import (
+    DEFAULT_MEMORY_CONTEXT_BYTES,
+    DEFAULT_MEMORY_RETRIEVAL_LIMIT,
+    MAX_MEMORY_CONTEXT_BYTES,
+    MAX_MEMORY_RETRIEVAL_LIMIT,
+)
 from .lila_core.openai_compatible import DEFAULT_LILA_SYSTEM_PROMPT
 
 
@@ -81,6 +86,8 @@ class Settings:
     lila_local_auth_database_path: str | None = None
     lila_local_reasoning_off_model_id: str | None = None
     lila_memory_context_bytes: int = DEFAULT_MEMORY_CONTEXT_BYTES
+    lila_memory_context_tokens: int | None = None
+    lila_memory_retrieval_limit: int = DEFAULT_MEMORY_RETRIEVAL_LIMIT
     lila_embedding_base_url: str | None = None
     lila_embedding_model_id: str | None = None
     lila_memory_maintenance_interval_seconds: int = 30
@@ -150,6 +157,16 @@ class Settings:
             raise RuntimeError("LILA_MEMORY_CONTEXT_BYTES must be an integer") from None
         if not 0 <= memory_context_bytes <= MAX_MEMORY_CONTEXT_BYTES:
             raise RuntimeError(f"LILA_MEMORY_CONTEXT_BYTES must be between 0 and {MAX_MEMORY_CONTEXT_BYTES}")
+        memory_context_tokens = os.getenv("LILA_MEMORY_CONTEXT_TOKENS")
+        try:
+            memory_token_budget = int(memory_context_tokens) if memory_context_tokens is not None else None
+            memory_retrieval_limit = int(os.getenv("LILA_MEMORY_RETRIEVAL_LIMIT", str(DEFAULT_MEMORY_RETRIEVAL_LIMIT)))
+        except ValueError:
+            raise RuntimeError("Lila memory token and retrieval limits must be integers") from None
+        if memory_token_budget is not None and not 0 <= memory_token_budget <= MAX_MEMORY_CONTEXT_BYTES:
+            raise RuntimeError(f"LILA_MEMORY_CONTEXT_TOKENS must be between 0 and {MAX_MEMORY_CONTEXT_BYTES}")
+        if not 0 <= memory_retrieval_limit <= MAX_MEMORY_RETRIEVAL_LIMIT:
+            raise RuntimeError(f"LILA_MEMORY_RETRIEVAL_LIMIT must be between 0 and {MAX_MEMORY_RETRIEVAL_LIMIT}")
         local_auth_path = os.getenv("LILA_LOCAL_AUTH_DATABASE_PATH") or None
         if local_auth_path and not Path(local_auth_path).is_absolute():
             raise RuntimeError("LILA_LOCAL_AUTH_DATABASE_PATH must be absolute")
@@ -297,6 +314,8 @@ class Settings:
             lila_storage_encryption_key=lila_storage_encryption_key,
             lila_system_prompt=lila_system_prompt,
             lila_memory_context_bytes=memory_context_bytes,
+            lila_memory_context_tokens=memory_token_budget,
+            lila_memory_retrieval_limit=memory_retrieval_limit,
             lila_embedding_base_url=os.getenv("LILA_EMBEDDING_BASE_URL") or None,
             lila_embedding_model_id=os.getenv("LILA_EMBEDDING_MODEL_ID") or None,
             lila_memory_maintenance_interval_seconds=maintenance_interval,

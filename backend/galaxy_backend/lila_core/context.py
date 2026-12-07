@@ -18,6 +18,9 @@ from .memory import (
 
 DEFAULT_MEMORY_CONTEXT_BYTES = 8192
 MAX_MEMORY_CONTEXT_BYTES = 65536
+DEFAULT_MEMORY_RETRIEVAL_LIMIT = 8
+MAX_MEMORY_RETRIEVAL_LIMIT = 20
+_MEMORY_MESSAGE_FRAME_RESERVE = 16
 
 
 def _render_memory_message(memories: Sequence[MemorySnippet]) -> str:
@@ -74,16 +77,25 @@ class ContextAssembler:
         memory_reader: MemoryReader,
         *,
         history_limit: int = 20,
-        memory_limit: int = 8,
+        memory_limit: int = DEFAULT_MEMORY_RETRIEVAL_LIMIT,
         memory_context_bytes: int = DEFAULT_MEMORY_CONTEXT_BYTES,
+        memory_context_tokens: int | None = None,
         profile_reader: Callable[[str], Awaitable[LilaCharacterProfile]] | None = None,
     ) -> None:
         if not 0 <= history_limit <= 100:
             raise ValueError("history_limit must be between 0 and 100")
-        if not 0 <= memory_limit <= 20:
-            raise ValueError("memory_limit must be between 0 and 20")
+        if not 0 <= memory_limit <= MAX_MEMORY_RETRIEVAL_LIMIT:
+            raise ValueError(f"memory_limit must be between 0 and {MAX_MEMORY_RETRIEVAL_LIMIT}")
         if not 0 <= memory_context_bytes <= MAX_MEMORY_CONTEXT_BYTES:
             raise ValueError("memory_context_bytes must be between 0 and 65536")
+        if memory_context_tokens is not None:
+            if not 0 <= memory_context_tokens <= MAX_MEMORY_CONTEXT_BYTES:
+                raise ValueError("memory_context_tokens must be between 0 and 65536")
+            # Use one token per UTF-8 byte plus a conservative reserve for
+            # local chat framing when the model tokenizer is unavailable.
+            memory_context_bytes = min(
+                memory_context_bytes, max(0, memory_context_tokens - _MEMORY_MESSAGE_FRAME_RESERVE),
+            )
 
         self._history_reader = history_reader
         self._memory_reader = memory_reader

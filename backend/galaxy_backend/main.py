@@ -384,6 +384,8 @@ def create_app(
                 ContextAssembler(
                     store, app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
                     memory_context_bytes=app.state.settings.lila_memory_context_bytes,
+                    memory_context_tokens=app.state.settings.lila_memory_context_tokens,
+                    memory_limit=app.state.settings.lila_memory_retrieval_limit,
                 ),
                 None,
                 store,
@@ -466,6 +468,8 @@ def create_app(
             ContextAssembler(
                 store, request.app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
                 memory_context_bytes=request.app.state.settings.lila_memory_context_bytes,
+                memory_context_tokens=request.app.state.settings.lila_memory_context_tokens,
+                memory_limit=request.app.state.settings.lila_memory_retrieval_limit,
             ),
             selected_adapter,
             store,

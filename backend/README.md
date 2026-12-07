@@ -139,6 +139,13 @@ message sent to a model, including its framing text. The default is 8192.
 This is a provider-independent size limit. Model token counts depend on the
 tokenizer. Set it to 0 for a history-only comparison.
 
+`LILA_MEMORY_RETRIEVAL_LIMIT` limits the number of records requested by
+inference (default 8, range 0–20). Optionally set `LILA_MEMORY_CONTEXT_TOKENS`
+to cap the estimated token cost of the memory message as well. This estimate
+reserves 16 framing tokens and budgets one token per UTF-8 byte. It is
+conservative for common byte-level tokenizers. Actual counts come from the
+model provider. A zero value for either setting omits the memory message.
+
 Core sends retrieved memory excerpts only to loopback model endpoints
 (`localhost`, `127.0.0.0/8`, or `::1`). The rule applies to native Ollama and
 OpenAI-compatible models. LAN, Docker host aliases, and cloud endpoints receive
