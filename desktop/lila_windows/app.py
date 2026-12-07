@@ -70,6 +70,8 @@ class LilaDesktopApp:
         self.refresh_button.pack(side="left")
         self.memory_button = ttk.Button(model_row, text="Общая память", command=self._open_memory, state="disabled")
         self.memory_button.pack(side="left", padx=(8, 0))
+        self.profile_button = ttk.Button(model_row, text="Профиль", command=self._load_profile, state="disabled")
+        self.profile_button.pack(side="left", padx=(8, 0))
         self.speech_button = ttk.Button(model_row, text="Озвучить ответ", command=self._speak_answer, state="disabled")
         self.speech_button.pack(side="left", padx=(8, 0))
 
@@ -191,6 +193,43 @@ class LilaDesktopApp:
                 self.events.put(("speech_done", str(error)))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _load_profile(self) -> None:
+        if self.client and not self.operation_busy:
+            self._busy(True, "Загружаю профиль…")
+            self._run_api("profile_loaded", self.client.get_character_profile)
+
+    def _edit_profile(self, profile: dict) -> None:
+        client = self.client
+        if client is None:
+            return
+
+        tones = {"default": "Обычный", "warm": "Тёплый", "concise": "Краткий", "formal": "Формальный"}
+        window = tk.Toplevel(self.root)
+        window.title("Профиль Лилы")
+        window.transient(self.root)
+        window.grab_set()
+        ttk.Label(window, text="Имя").pack(anchor="w", padx=12, pady=(12, 4))
+        name = ttk.Entry(window, width=36)
+        name.insert(0, profile.get("display_name", "Лила"))
+        name.pack(fill="x", padx=12)
+        ttk.Label(window, text="Тон ответа").pack(anchor="w", padx=12, pady=(10, 4))
+        tone = ttk.Combobox(window, state="readonly", values=list(tones.values()))
+        tone.set(tones.get(profile.get("tone"), tones["default"]))
+        tone.pack(fill="x", padx=12)
+
+        def save() -> None:
+            display_name = name.get().strip()
+            if not 1 <= len(display_name) <= 64 or not display_name.isprintable():
+                messagebox.showerror("Профиль", "Введи имя длиной от 1 до 64 символов.", parent=window)
+                return
+            chosen = next(key for key, label in tones.items() if label == tone.get())
+            window.destroy()
+            self._busy(True, "Сохраняю профиль…")
+            self._run_api("profile_saved", lambda: client.save_character_profile(display_name, chosen))
+
+        ttk.Button(window, text="Сохранить", command=save).pack(anchor="e", padx=12, pady=12)
+        name.focus_set()
 
     def _open_memory(self) -> None:
         if not self.client:
@@ -365,6 +404,11 @@ class LilaDesktopApp:
                     self._set_providers(self.providers)
                     self.model_picker.configure(state="readonly" if self.providers else "disabled")
                     self._busy(False, "Список обновлён")
+                elif name == "profile_loaded":
+                    self._busy(False, "Профиль загружен")
+                    self._edit_profile(event[1])
+                elif name == "profile_saved":
+                    self._busy(False, "Профиль сохранён в Core")
                 elif name == "memory_results":
                     _, found, display = event
                     display(found)
@@ -459,6 +503,7 @@ class LilaDesktopApp:
         self.status.set(text)
         self.connect_button.configure(state="disabled" if busy else "normal")
         self.refresh_button.configure(state="disabled" if busy or not self.client else "normal")
+        self.profile_button.configure(state="disabled" if busy or not self.client else "normal")
         self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
         self.send_button.configure(state="disabled" if busy or self.pending or not self.client else "normal")
         self.model_picker.configure(state="disabled" if busy or not self.providers else "readonly")

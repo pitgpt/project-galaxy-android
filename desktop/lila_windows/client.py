@@ -274,6 +274,14 @@ class LilaClient:
             raise LilaApiError(None, "Core вернул некорректную историю диалога.")
         return messages
 
+    def get_character_profile(self) -> dict:
+        return self._read_json(self._api_request("GET", "/v1/lila/character-profile"))
+
+    def save_character_profile(self, display_name: str, tone: str) -> dict:
+        return self._read_json(self._api_request(
+            "PUT", "/v1/lila/character-profile", {"display_name": display_name, "tone": tone},
+        ))
+
     def get_turn_status(self, conversation_id: str, idempotency_key: str) -> str:
         conversation = urllib.parse.quote(conversation_id, safe="")
         key = urllib.parse.quote(idempotency_key, safe="")
