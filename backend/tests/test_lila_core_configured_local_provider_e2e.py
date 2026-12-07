@@ -28,7 +28,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from galaxy_backend.config import Settings
+from galaxy_backend.lila_core.context import ContextAssembler
+from galaxy_backend.lila_core.contracts import CoreTurnRequest
 from galaxy_backend.lila_core.memory import MemorySnippet
+from galaxy_backend.lila_core.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleModelAdapter
 from galaxy_backend.lila_core.provider_registry import (
     DEFAULT_LOCAL_PROVIDER_PORTS,
     validate_provider_endpoint,
@@ -445,6 +448,72 @@ def test_local_model_applies_a_procedural_memory_in_a_new_chat(live_settings, si
     assert len(outgoing_turns) == 2
     assert all(lesson not in item["content"] for item in outgoing_turns[0]["messages"])
     assert any(lesson in item["content"] for item in outgoing_turns[1]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_real_model_recall_token_and_latency_comparison(live_settings, loopback_only):
+    models = (
+        live_settings.lila_provider_model_id, os.getenv("LILA_LIVE_LOCAL_SECOND_MODEL_ID", "").strip()
+    )
+    if not models[1]:
+        pytest.skip("Set LILA_LIVE_LOCAL_SECOND_MODEL_ID for the two-model comparison")
+    assert models[0] != models[1]
+    store = SqliteLilaStore(live_settings.lila_database_path, STORE_KEY)
+    owner = "usage-evaluation-owner"
+    seed = "The lighthouse lantern is made of cobalt glass."
+    await store.append_turn(
+        principal_id=owner, conversation_id="usage-seed",
+        user_message=f"Remember that {seed}", assistant_message="Understood.",
+    )
+    request = CoreTurnRequest(
+        conversation_id="usage-recall",
+        message=(
+            "What material is the lighthouse lantern made of? "
+            "Answer with the exact material if given in the context. Otherwise answer only UNKNOWN."
+        ),
+    )
+    contexts = {
+        name: await ContextAssembler(store, store, memory_context_bytes=budget).assemble(
+            request, principal_id=owner
+        )
+        for name, budget in (("history", 0), ("memory", 8192))
+    }
+    assert contexts["history"].messages == contexts["memory"].messages
+    assert seed in contexts["memory"].render_memory_message()
+
+    usage_by_request = []
+
+    async def record_usage(response):
+        if response.request.url.path.endswith("/chat/completions") and response.is_success:
+            await response.aread()
+            usage_by_request.append(response.json()["usage"])
+
+    results = []
+    async with httpx.AsyncClient(trust_env=False, event_hooks={"response": [record_usage]}) as client:
+        for model in models:
+            adapter = OpenAICompatibleModelAdapter(client, OpenAICompatibleConfig(
+                provider_id="usage-local", base_url=live_settings.lila_provider_base_url,
+                model_id=model, api_key=live_settings.lila_provider_api_key,
+                timeout_seconds=live_settings.lila_provider_timeout_seconds,
+                reasoning_off_model_id=live_settings.lila_local_reasoning_off_model_id,
+            ))
+            for mode, context in contexts.items():
+                start = time.perf_counter()
+                response = await adapter.generate_non_streaming(context)
+                usage = usage_by_request[-1]
+                result = {
+                    "model": model, "mode": mode, "latency_seconds": round(time.perf_counter() - start, 2),
+                    "prompt_tokens": usage["prompt_tokens"], "completion_tokens": usage["completion_tokens"],
+                    "answer": response.text,
+                }
+                results.append(result)
+                print(json.dumps(result, sort_keys=True))
+
+    assert len(usage_by_request) == len(results) == 4
+    for history, memory in zip(results[::2], results[1::2], strict=True):
+        assert history["answer"].strip().rstrip(".").casefold() == "unknown"
+        assert "cobalt glass" in memory["answer"].casefold()
+        assert 0 < history["prompt_tokens"] < memory["prompt_tokens"]
 
 
 def _check_live_registry_turn(

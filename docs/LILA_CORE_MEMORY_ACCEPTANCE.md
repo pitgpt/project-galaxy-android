@@ -44,3 +44,12 @@ The Windows run found the expected evidence for 12 of 12 queries within five ret
 The real-model `test_local_model_applies_a_procedural_memory_in_a_new_chat` case compared the same task on Qwen 3.5 9B with and without memory. The history-only conversation returned `UNKNOWN`. With memory enabled, Qwen named the correct “Amber Finch” checklist from another conversation. The test verified that the provider request contained the lesson only in the memory-enabled case and that the stored procedural record still points to the original message. The Windows run passed in 9.97 seconds with Qwen reasoning disabled. This case measures one procedural answer, without estimating general answer accuracy or token counts.
 
 The two-model `cross-session-memory` run passed in 28.50 seconds with a process-level network guard rejecting non-loopback TCP connects and socket address resolution in the Core test process. Guard probes verified both rejection paths before running the scenario. Authentication, backup and restoration, model calls, recall and evidence checks completed without any attempted non-loopback operation through those interfaces. The guard applies to the test process. It leaves Windows networking and the separately running model server unchanged.
+
+The `test_real_model_recall_token_and_latency_comparison` case uses the same Core context assembly and OpenAI-compatible adapter with ordinary JSON completions to read token usage reported by LM Studio. Run it with the same four environment settings as the two-model acceptance case. Both models answered `UNKNOWN` in the history condition and recalled “cobalt glass” in the memory condition. The Windows run reported:
+
+| Model | Input tokens, history → memory | Output tokens, history → memory | Generation seconds, history → memory |
+|---|---:|---:|---:|
+| GPT-OSS 20B | 159 → 194 | 191 → 145 | 14.23 → 4.11 |
+| Qwen 3.5 9B | 104 → 143 | 2 → 20 | 7.35 → 2.32 |
+
+These are two comparisons on one synthetic prompt. The history request ran first for each model, so timing includes warm-up effects and does not establish a speed change caused by memory. The initial run had correct recalled values in full sentences and exposed an overly strict exact-string assertion. The test now evaluates recall of the expected answer regardless of wrapper prose.
