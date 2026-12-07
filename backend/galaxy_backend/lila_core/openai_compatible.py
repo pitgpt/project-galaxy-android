@@ -328,7 +328,7 @@ class OpenAICompatibleModelAdapter:
         messages: list[dict[str, str]] = [
             {
                 "role": "system",
-                "content": self._config.system_prompt,
+                "content": context.apply_character_tone(self._config.system_prompt),
             }
         ]
         if context.relevant_memories:

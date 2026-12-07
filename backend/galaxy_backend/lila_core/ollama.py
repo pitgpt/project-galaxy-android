@@ -61,7 +61,7 @@ class OllamaModelAdapter:
 
     def _messages(self, context: AssembledContext) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": self._config.system_prompt}
+            {"role": "system", "content": context.apply_character_tone(self._config.system_prompt)}
         ]
         if context.relevant_memories:
             memory_payload = json.dumps(

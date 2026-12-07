@@ -186,7 +186,7 @@ def test_schema_v4_migration_preserves_history_and_adds_provider_catalog(tmp_pat
     ]
     assert memories[0].content == "memory survives"
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
     assert database.execute(
         "SELECT COUNT(*) FROM lila_providers"
     ).fetchone()[0] == 1
@@ -653,7 +653,7 @@ def test_schema_v5_migration_preserves_encrypted_provider_catalog(tmp_path):
     assert providers[0]["provider_id"] == "cloud-main"
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_conversation_models'"
     ).fetchone()[0] == 1

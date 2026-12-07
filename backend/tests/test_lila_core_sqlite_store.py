@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import galaxy_backend.lila_core.sqlite_store as sqlite_store_module
-from galaxy_backend.lila_core.contracts import CoreTurnResponse
+from galaxy_backend.lila_core.contracts import CoreTurnResponse, LilaCharacterProfile
 from galaxy_backend.lila_core.memory import (
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
@@ -773,7 +773,7 @@ def test_schema_v1_migration_backfills_existing_encrypted_memories(tmp_path, mon
         "history survives schema migration", "confirmed"
     ]
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
     assert database.execute(
         "SELECT COUNT(DISTINCT memory_key) FROM lila_memory_terms"
     ).fetchone()[0] == 3
@@ -1115,7 +1115,7 @@ def test_schema_v3_migration_adds_turn_metadata_without_data_loss(tmp_path):
     assert page[1].provider_id is None and page[1].model_id is None
 
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
     assert database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lila_turn_metadata'"
     ).fetchone()[0] == 1
@@ -1157,7 +1157,7 @@ def test_schema_v2_migration_adds_idempotency_ledger_without_data_loss(tmp_path)
         user_message="new turn",
     )) is None
     database = sqlite3.connect(path)
-    assert database.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert database.execute("PRAGMA user_version").fetchone()[0] == 7
     database.close()
 
 
@@ -1179,3 +1179,34 @@ def test_online_backup_refuses_a_dangling_symlink_destination(tmp_path):
     assert os.readlink(backup_path) == str(missing_target)
     assert not missing_target.exists()
     assert not list(tmp_path.glob(".backup.sqlite3.*.backup.tmp"))
+
+
+def test_character_profile_is_encrypted_owner_scoped_and_survives_recovery(tmp_path):
+    path = tmp_path / "live.sqlite3"
+    snapshot = tmp_path / "backup.sqlite3"
+    recovered = tmp_path / "restored.sqlite3"
+    profile = LilaCharacterProfile(display_name="Private character name", tone="warm")
+    store = SqliteLilaStore(path, KEY)
+
+    async def scenario():
+        await store.append_turn(
+            principal_id="owner", conversation_id="before-profile",
+            user_message="Before migration", assistant_message="Preserved",
+        )
+        with closing(sqlite3.connect(path)) as database:
+            database.execute("DROP TABLE lila_character_profiles")
+            database.execute("PRAGMA user_version=6")
+        upgraded = SqliteLilaStore(path, KEY)
+        await upgraded.save_character_profile(principal_id="owner", profile=profile)
+        assert await upgraded.get_character_profile(principal_id="other") == LilaCharacterProfile()
+        await upgraded.backup_to(snapshot)
+        SqliteLilaStore(snapshot, KEY).stage_restore(recovered)
+        restored = SqliteLilaStore(recovered, KEY)
+        assert await restored.get_character_profile(principal_id="owner") == profile
+        messages = await restored.load_recent_messages(
+            principal_id="owner", conversation_id="before-profile", limit=2,
+        )
+        assert [message.content for message in messages] == ["Before migration", "Preserved"]
+
+    asyncio.run(scenario())
+    assert b"Private character name" not in snapshot.read_bytes()

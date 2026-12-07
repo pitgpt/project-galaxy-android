@@ -6,6 +6,7 @@ import uuid
 from dataclasses import replace
 from uuid import UUID
 from contextlib import asynccontextmanager
+import sqlite3
 from typing import Annotated, Any
 
 import anyio
@@ -15,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .lila_core.contracts import (
+    LilaCharacterProfile,
     ConversationHistoryPage,
     IdempotentTurnStatusResponse,
     CoreTurnRequest,
@@ -303,7 +305,7 @@ def create_app(
                 http_client_factory=app.state.lila_provider_http_client_factory,
             )
             app.state.lila_core_service = CoreTurnService(
-                ContextAssembler(store, store),
+                ContextAssembler(store, store, profile_reader=store.get_character_profile),
                 None,
                 store,
                 model_adapter_resolver=adapter_resolver,
@@ -362,7 +364,11 @@ def create_app(
             raise HTTPException(status_code=422, detail="Selected Lila model is not available in the configured provider catalog")
         selected_config = replace(provider_config, model_id=payload.model_id)
         selected_adapter = OpenAICompatibleModelAdapter(operator_client, selected_config)
-        return CoreTurnService(ContextAssembler(store, store), selected_adapter, store)
+        return CoreTurnService(
+            ContextAssembler(store, store, profile_reader=store.get_character_profile),
+            selected_adapter,
+            store,
+        )
 
     async def lookup_selected_turn(
         request: Request,
@@ -1303,6 +1309,42 @@ def create_app(
             status=turn_status,
             response=response,
         )
+
+    async def require_lila_profile_store(request: Request, user_id: str) -> SqliteLilaStore:
+        store = request.app.state.lila_store
+        if store is None:
+            raise HTTPException(503, "Lila character profile storage is not configured")
+        try:
+            await request.app.state.lila_turn_result_rate_limiter.check(user_id)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(503, "Lila character profile is temporarily unavailable") from None
+        return store
+
+    @app.get("/v1/lila/character-profile", response_model=LilaCharacterProfile)
+    async def get_lila_character_profile(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.get_character_profile(user_id)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila character profile is temporarily unavailable") from None
+
+    @app.put("/v1/lila/character-profile", response_model=LilaCharacterProfile)
+    async def put_lila_character_profile(
+        profile: LilaCharacterProfile,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            await store.save_character_profile(principal_id=user_id, profile=profile)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila character profile is temporarily unavailable") from None
+        return profile
 
     @app.get("/v1/lila/models")
     async def list_lila_models(

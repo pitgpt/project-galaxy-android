@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from galaxy_backend.lila_core.context import AssembledContext
-from galaxy_backend.lila_core.contracts import CoreTurnResponse
+from galaxy_backend.lila_core.contracts import CoreTurnResponse, LilaCharacterProfile
 from galaxy_backend.lila_core.memory import ConversationMessage, MemorySnippet
 from galaxy_backend.lila_core.openai_compatible import (
     ModelProviderConfigurationError,
@@ -93,6 +93,17 @@ def test_adapter_sends_bounded_context_and_returns_non_secret_model_identity(ove
         assert "reasoning_effort" not in captured["body"]
     else:
         assert captured["body"]["reasoning_effort"] == reasoning_effort
+
+
+def test_character_tone_changes_the_provider_prompt_without_sending_the_display_name():
+    context = make_context().model_copy(update={
+        "character_profile": LilaCharacterProfile(display_name="Private name", tone="concise"),
+    })
+    adapter = OpenAICompatibleModelAdapter(object(), make_config())
+    system = adapter._messages(context)[0]["content"]
+    assert system.startswith(make_config().system_prompt)
+    assert "Keep replies concise and direct." in system
+    assert "Private name" not in system
 
 
 def test_adapter_assembles_openai_sse_deltas_from_a_streaming_provider():

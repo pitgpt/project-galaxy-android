@@ -30,7 +30,7 @@ from typing import Callable, Sequence
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .contracts import CoreTurnResponse
+from .contracts import CoreTurnResponse, LilaCharacterProfile
 from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
@@ -257,7 +257,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 6
+    _SCHEMA_VERSION = 7
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -446,6 +446,7 @@ class SqliteLilaStore:
                 "lila_turn_metadata": 4,
                 "lila_providers": 5,
                 "lila_conversation_models": 6,
+                "lila_character_profiles": 7,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -481,6 +482,11 @@ class SqliteLilaStore:
                     "FROM lila_conversation_models"
                 ):
                     self._decode_conversation_model(owner, conversation, provider, nonce, ciphertext)
+            if "lila_character_profiles" in tables:
+                for owner, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, nonce, ciphertext FROM lila_character_profiles"
+                ):
+                    self._decode_character_profile(owner, nonce, ciphertext)
             return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
@@ -546,7 +552,7 @@ class SqliteLilaStore:
                         ) WITHOUT ROWID"""
                     )
                     version = 1
-                elif version not in {1, 2, 3, 4, 5, self._SCHEMA_VERSION}:
+                elif not 1 <= version <= self._SCHEMA_VERSION:
                     raise RuntimeError("Unsupported Lila database schema version")
                 else:
                     row = connection.execute(
@@ -635,6 +641,13 @@ class SqliteLilaStore:
                         created_at_ms INTEGER NOT NULL,
                         updated_at_ms INTEGER NOT NULL,
                         PRIMARY KEY(owner_key, conversation_key)
+                    ) WITHOUT ROWID"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_character_profiles (
+                        owner_key TEXT PRIMARY KEY NOT NULL,
+                        nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                        ciphertext BLOB NOT NULL
                     ) WITHOUT ROWID"""
                 )
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
@@ -1697,6 +1710,45 @@ class SqliteLilaStore:
         return self._decode_provider(
             owner_key, provider_key, row["nonce"], row["ciphertext"]
         )
+
+    def _decode_character_profile(
+        self, owner_key: str, nonce: bytes, ciphertext: bytes
+    ) -> LilaCharacterProfile:
+        plaintext = self._decrypt(nonce, ciphertext, self._aad("character_profile", owner_key, "default"))
+        try:
+            return LilaCharacterProfile.model_validate_json(plaintext)
+        except ValueError:
+            raise LilaStoreIntegrityError("Stored character profile is invalid") from None
+
+    async def get_character_profile(self, principal_id: str) -> LilaCharacterProfile:
+        await self.initialize()
+        return await asyncio.to_thread(self._get_character_profile_sync, self._owner_key(principal_id))
+
+    def _get_character_profile_sync(self, owner_key: str) -> LilaCharacterProfile:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_character_profiles WHERE owner_key=?", (owner_key,)
+            ).fetchone()
+        if row is None:
+            return LilaCharacterProfile()
+        return self._decode_character_profile(owner_key, row["nonce"], row["ciphertext"])
+
+    async def save_character_profile(
+        self, *, principal_id: str, profile: LilaCharacterProfile
+    ) -> None:
+        await self.initialize()
+        await asyncio.to_thread(self._save_character_profile_sync, self._owner_key(principal_id), profile)
+
+    def _save_character_profile_sync(self, owner_key: str, profile: LilaCharacterProfile) -> None:
+        nonce, ciphertext = self._encrypt(
+            profile.model_dump_json().encode("utf-8"), self._aad("character_profile", owner_key, "default"),
+        )
+        with closing(self._connect()) as connection:
+            connection.execute(
+                "INSERT INTO lila_character_profiles VALUES (?, ?, ?) "
+                "ON CONFLICT(owner_key) DO UPDATE SET nonce=excluded.nonce, ciphertext=excluded.ciphertext",
+                (owner_key, nonce, ciphertext),
+            )
 
     async def list_providers(
         self, *, principal_id: str

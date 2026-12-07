@@ -37,6 +37,13 @@ def test_local_tokens_isolate_owners_and_revoke_without_remote_issuer(tmp_path, 
             "Local owner's question", "Local owner's answer",
         ]
         assert client.get(route, headers=other_headers).json()["messages"] == []
+        profile_route = "/v1/lila/character-profile"
+        assert client.get(profile_route).status_code == 401
+        profile = {"display_name": "Lila private", "tone": "concise"}
+        assert client.put(profile_route, headers=headers, json=profile).json() == profile
+        assert client.get(profile_route, headers=headers).json() == profile
+        assert client.get(profile_route, headers=other_headers).json()["tone"] == "default"
+        assert client.put(profile_route, headers=headers, json={**profile, "tone": "unknown"}).status_code == 422
         assert store.revoke(first_id)
         assert client.get(route, headers=headers).status_code == 401
         assert client.get(route, headers=other_headers).status_code == 200

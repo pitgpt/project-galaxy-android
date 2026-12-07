@@ -205,14 +205,25 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
         **authorization(),
         "Idempotency-Key": str(uuid4()),
     }
+    upstream = []
+
+    async def record_profile(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            upstream.append(json.loads(request.content)["messages"][0]["content"])
 
     with TestClient(app) as client:
         catalog = client.get("/v1/lila/models", headers=authorization())
         assert catalog.status_code == 200
         assert model_id in {entry["id"] for entry in catalog.json()["models"]}
+        profile = {"display_name": "Private acceptance display name", "tone": "concise"}
+        assert client.put("/v1/lila/character-profile", headers=headers, json=profile).json() == profile
+        app.state.lila_operator_http_client.event_hooks["request"].append(record_profile)
 
         response = client.post("/v1/lila/turns/stream", headers=headers, json=payload)
         completed = _completed_stream(response)
+        assert len(upstream) == 1
+        assert "Keep replies concise and direct." in upstream[0]
+        assert profile["display_name"] not in upstream[0]
         assert completed["provider_id"] == "live-local"
         assert completed["model_id"] == model_id
         provider_key = os.getenv("LILA_LIVE_LOCAL_API_KEY")
@@ -222,6 +233,7 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
     restarted = create_app(settings=live_settings)
     history_path = f"/v1/lila/conversations/{payload['conversation_id']}/messages"
     with TestClient(restarted) as client:
+        assert client.get("/v1/lila/character-profile", headers=headers).json() == profile
         history = client.get(history_path, headers=headers)
         assert history.status_code == 200
         messages = history.json()["messages"]
