@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,11 +22,20 @@ CHARACTER_ID = "galaxy.default"
 @dataclass(frozen=True)
 class ConnectionSettings:
     core_url: str
-    supabase_url: str
-    publishable_key: str = field(repr=False)
+    supabase_url: str = ""
+    publishable_key: str = field(default="", repr=False)
+
+    @property
+    def is_local(self) -> bool:
+        return not self.supabase_url and not self.publishable_key
 
     def validated(self) -> "ConnectionSettings":
         core = _validate_url(self.core_url, "Core URL", allow_path=True)
+        if self.is_local:
+            parsed = urlsplit(core)
+            if parsed.hostname not in {"127.0.0.1", "::1", "localhost"} or parsed.path:
+                raise ValueError("Для локального токена нужен адрес Core на этом ПК без пути.")
+            return ConnectionSettings(core)
         auth = _validate_url(self.supabase_url, "Supabase URL", allow_path=False)
         key = self.publishable_key.strip()
         if not key or len(key) > 4096 or any(ord(char) < 32 for char in key):
@@ -144,16 +154,47 @@ def iter_sse_events(response) -> Iterator[tuple[str, dict]]:
             yield event_type, payload
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class LilaClient:
     def __init__(
         self,
         settings: ConnectionSettings,
         *,
-        opener: Callable = urllib.request.urlopen,
+        opener: Callable | None = None,
     ):
         self.settings = settings.validated()
-        self._opener = opener
+        if opener is None and self.settings.is_local:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirect(),
+            ).open
+        self._opener = opener or urllib.request.urlopen
         self.session: AuthSession | None = None
+
+    def connect_local(self, token: str) -> None:
+        token = token.strip()
+        if not self.settings.is_local or re.fullmatch(r"lila_[A-Za-z0-9_-]{43}", token) is None:
+            raise ValueError("Укажи действительный локальный токен Lila Core.")
+        self.session = AuthSession(token, "local-owner")
+        try:
+            self._read_json(self._api_request("GET", "/v1/lila/providers"))
+        except LilaApiError:
+            self.session = None
+            raise
+
+    def list_local_models(self) -> list[dict]:
+        payload = self._read_json(self._api_request("GET", "/v1/lila/models"))
+        provider_id, models = payload.get("provider_id"), payload.get("models")
+        if not isinstance(provider_id, str) or not provider_id or not isinstance(models, list):
+            raise LilaApiError(None, "Core вернул некорректный каталог моделей.")
+        return [
+            {"provider_id": provider_id, "provider_type": "local", "model_id": item["id"]}
+            for item in models
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and 1 <= len(item["id"]) <= 256
+        ]
 
     def login(self, email: str, password: str) -> AuthSession:
         if not email.strip() or not password:
@@ -256,6 +297,8 @@ class LilaClient:
         message: str,
         idempotency_key: str,
         on_delta: Callable[[str], None],
+        *,
+        model_id: str | None = None,
     ) -> dict:
         try:
             parsed_key = uuid.UUID(idempotency_key)
@@ -263,11 +306,10 @@ class LilaClient:
             parsed_key = None
         if parsed_key is None or str(parsed_key) != idempotency_key.lower():
             raise ValueError("Idempotency key must be a UUID")
-        request = self._api_request(
-            "POST",
-            "/v1/lila/turns/stream",
-            {"conversation_id": conversation_id, "message": message},
-        )
+        payload = {"conversation_id": conversation_id, "message": message}
+        if model_id is not None:
+            payload["model_id"] = model_id
+        request = self._api_request("POST", "/v1/lila/turns/stream", payload)
         request.add_header("Accept", "text/event-stream")
         request.add_header("Idempotency-Key", idempotency_key)
         try:

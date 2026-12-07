@@ -21,14 +21,15 @@ class LilaDesktopApp:
         self.client: LilaClient | None = None
         self.conversation_id: str | None = None
         self.providers: list[dict] = []
-        self.pending: tuple[str, str] | None = None
+        self.pending: tuple[str, str, str | None] | None = None
         self._build()
         self.root.after(75, self._drain_events)
 
     def _build(self) -> None:
         connection = ttk.LabelFrame(self.root, text="Подключение к Galaxy Core")
         connection.pack(fill="x", padx=12, pady=(12, 6))
-        self.core_url = tk.StringVar(value="https://")
+        self.core_url = tk.StringVar(value="http://127.0.0.1:18766")
+        self.local_token = tk.StringVar()
         self.supabase_url = tk.StringVar(value="https://")
         self.publishable_key = tk.StringVar()
         self.email = tk.StringVar()
@@ -39,10 +40,11 @@ class LilaDesktopApp:
             ("Publishable / anon key", self.publishable_key, 2),
             ("Email", self.email, 3),
             ("Пароль", self.password, 4),
+            ("Локальный токен Core", self.local_token, 5),
         )
         for label, variable, row in fields:
             ttk.Label(connection, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
-            entry = ttk.Entry(connection, textvariable=variable, show="•" if row == 4 else "")
+            entry = ttk.Entry(connection, textvariable=variable, show="•" if row in {4, 5} else "")
             entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3)
         connection.columnconfigure(1, weight=1)
         self.connect_button = ttk.Button(connection, text="Войти и подключиться", command=self._connect)
@@ -79,16 +81,26 @@ class LilaDesktopApp:
         self._busy(True, "Входим…")
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
+        token = self.local_token.get()
+        self.local_token.set("")
+        self.password.set("")
 
         def work():
             try:
-                client = LilaClient(ConnectionSettings(*fields))
-                session = client.login(email, password)
-                conversation_id = stable_conversation_id(session.user_id)
-                providers = client.list_providers()
-                selection = client.get_selected_model(conversation_id)
-                history = client.get_history(conversation_id)
-                self.events.put(("connected", client, conversation_id, providers, selection, history))
+                if token.strip() or not email.strip():
+                    client = LilaClient(ConnectionSettings(fields[0]))
+                    client.connect_local(token)
+                    conversation_id = stable_conversation_id("local-owner")
+                    history = client.get_history(conversation_id)
+                    self.events.put(("connected", client, conversation_id, [], {}, history))
+                else:
+                    client = LilaClient(ConnectionSettings(*fields))
+                    session = client.login(email, password)
+                    conversation_id = stable_conversation_id(session.user_id)
+                    providers = client.list_providers()
+                    selection = client.get_selected_model(conversation_id)
+                    history = client.get_history(conversation_id)
+                    self.events.put(("connected", client, conversation_id, providers, selection, history))
             except Exception as error:
                 self.events.put(("failure", "Не удалось подключиться", _safe_message(error)))
 
@@ -98,7 +110,8 @@ class LilaDesktopApp:
         if not self.client:
             return
         self._busy(True, "Загружаю провайдеры…")
-        self._run_api("catalog", self.client.list_providers)
+        load = self.client.list_local_models if self.client.settings.is_local else self.client.list_providers
+        self._run_api("catalog", load)
 
     def _open_memory(self) -> None:
         if not self.client:
@@ -169,6 +182,9 @@ class LilaDesktopApp:
         selected = self._selected_provider()
         if selected is None:
             return
+        if self.client.settings.is_local:
+            self.status.set("Модель выбрана для следующего сообщения")
+            return
         self._busy(True, "Сохраняю выбор модели…")
         self._run_api(
             "model_selected",
@@ -190,7 +206,8 @@ class LilaDesktopApp:
         message = self.message.get().strip()
         if not message:
             return
-        self.pending = (message, str(uuid.uuid4()))
+        selected = self._selected_provider() if self.client.settings.is_local else None
+        self.pending = (message, str(uuid.uuid4()), selected["model_id"] if selected else None)
         self.message.set("")
         self._transcript("Вы", message)
         self._submit_pending()
@@ -201,7 +218,7 @@ class LilaDesktopApp:
 
     def _submit_pending(self) -> None:
         assert self.client is not None and self.conversation_id is not None and self.pending is not None
-        message, key = self.pending
+        message, key, model_id = self.pending
         self._busy(True, "Лила отвечает…")
         self._transcript("Лила", "")
 
@@ -212,6 +229,7 @@ class LilaDesktopApp:
                     message,
                     key,
                     lambda text: self.events.put(("delta", text)),
+                    model_id=model_id,
                 )
                 history = self.client.get_history(self.conversation_id)
                 self.events.put(("turn_complete", result, history))
@@ -227,7 +245,8 @@ class LilaDesktopApp:
                 name = event[0]
                 if name == "connected":
                     _, self.client, self.conversation_id, providers, selection, history = event
-                    self.password.set("")
+                    self.pending = None
+                    self.retry_button.configure(state="disabled")
                     self.providers = providers
                     self._render_history(history)
                     self._set_providers(providers)
@@ -244,6 +263,8 @@ class LilaDesktopApp:
                     self.message_entry.configure(state="normal")
                     self.send_button.configure(state="normal")
                     self._busy(False, "Подключено")
+                    if self.client.settings.is_local:
+                        self._load_catalog()
                 elif name == "catalog":
                     self.providers = event[1]
                     self._set_providers(self.providers)
@@ -314,9 +335,10 @@ class LilaDesktopApp:
 
     def _busy(self, busy: bool, text: str) -> None:
         self.status.set(text)
-        if self.client is None:
-            self.connect_button.configure(state="disabled" if busy else "normal")
-        self.send_button.configure(state="disabled" if busy or self.pending else "normal")
+        self.connect_button.configure(state="disabled" if busy else "normal")
+        self.refresh_button.configure(state="disabled" if busy or not self.client else "normal")
+        self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
+        self.send_button.configure(state="disabled" if busy or self.pending or not self.client else "normal")
         self.model_picker.configure(state="disabled" if busy or not self.providers else "readonly")
 
 

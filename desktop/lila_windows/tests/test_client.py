@@ -73,6 +73,41 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(first[14], "5")
         self.assertIn(first[19], "89ab")
 
+    def test_local_token_auth_and_model_discovery(self):
+        token = "lila_" + "A" * 43
+        calls = []
+
+        def opener(request, timeout):
+            self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+            calls.append(request.full_url)
+            if request.full_url.endswith("/providers"):
+                return FakeResponse(b'{"providers":[]}')
+            return FakeResponse(b'{"provider_id":"lm-studio","models":[{"id":"qwen"}]}')
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
+        client.connect_local(token)
+        self.assertNotIn(token, repr(client.session))
+        self.assertEqual(client.list_local_models(), [
+            {"provider_id": "lm-studio", "provider_type": "local", "model_id": "qwen"},
+        ])
+        self.assertEqual(len(calls), 2)
+        with self.assertRaises(ValueError):
+            LilaClient(ConnectionSettings("https://remote.example"))
+
+    def test_local_model_is_in_stream_request(self):
+        import uuid
+
+        def opener(request, timeout):
+            self.assertEqual(json.loads(request.data)["model_id"], "qwen")
+            return FakeResponse(
+                b'event: completed\ndata: {"response":{"conversation_id":"desktop","text":"Ready"}}\n\n'
+            )
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
+        client.session = AuthSession("test-token", "local-owner")
+        result = client.stream_turn("desktop", "Hello", str(uuid.uuid4()), lambda _: None, model_id="qwen")
+        self.assertEqual(result["text"], "Ready")
+
     def test_login_keeps_access_token_out_of_session_repr(self):
         token = "temporary-access-token"
 

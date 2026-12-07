@@ -1,6 +1,6 @@
 # Lila Windows Desktop (MVP)
 
-This client connects to the existing Galaxy Core and Supabase project. It does not contain a second Core or provider credentials.
+This client connects to the existing Galaxy Core. The local path uses a Core-issued bearer token, loopback and no cloud credentials.
 
 ## Run
 
@@ -10,7 +10,7 @@ Use Windows with Python 3.13 or newer and Tkinter installed. From the repository
 python -m desktop.lila_windows.app
 ```
 
-Enter the Galaxy Core URL, Supabase project URL, Supabase publishable/legacy anon key, and Galaxy account credentials. HTTPS is required for remote services; plain HTTP is accepted only for localhost development.
+For the deployed Windows service, leave Core at http://127.0.0.1:18766 and enter the local bearer token in the masked Core token field. The token stays in memory for the session. Use the model picker to send the next turn with a specific model or leave the Core default selected. The existing Supabase sign-in remains available by leaving the local token empty and supplying the Supabase fields.
 
 The access token is kept in process memory and is never written to disk. The password field is cleared after sign-in. Provider API keys are managed by Core and are never downloaded by this client. The shared conversation ID uses the same owner partition and stable-ID algorithm as Galaxy Android (`galaxy.default`).
 
