@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import unittest
+import urllib.error
 
 from desktop.lila_windows.client import (
     AuthSession,
@@ -107,6 +108,24 @@ class ClientTests(unittest.TestCase):
         client.session = AuthSession("test-token", "local-owner")
         result = client.stream_turn("desktop", "Hello", str(uuid.uuid4()), lambda _: None, model_id="qwen")
         self.assertEqual(result["text"], "Ready")
+
+    def test_retry_queries_owner_scoped_turn_status_without_sending_a_turn(self):
+        def opener(request, timeout):
+            self.assertEqual(request.method, "GET")
+            self.assertTrue(request.full_url.endswith("/conversations/desktop/turns/key"))
+            self.assertEqual(request.get_header("Authorization"), "Bearer token")
+            return FakeResponse(b'{"conversation_id":"desktop","status":"completed"}')
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
+        client.session = AuthSession("token", "local-owner")
+        self.assertEqual(client.get_turn_status("desktop", "key"), "completed")
+
+        def missing(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 404, "Missing", {}, io.BytesIO(b"{}"))
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=missing)
+        client.session = AuthSession("token", "local-owner")
+        self.assertEqual(client.get_turn_status("desktop", "key"), "missing")
 
     def test_login_keeps_access_token_out_of_session_repr(self):
         token = "temporary-access-token"

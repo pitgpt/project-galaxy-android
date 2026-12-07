@@ -229,7 +229,8 @@ class LilaClient:
             with self._opener(request, timeout=30) as response:
                 raw = response.read(MAX_JSON_BYTES + 1)
         except urllib.error.HTTPError as error:
-            detail = "Вход не выполнен. Проверь адрес Supabase и данные аккаунта." if auth_error else _error_detail(error)
+            with error:
+                detail = "Вход не выполнен. Проверь адрес Supabase и данные аккаунта." if auth_error else _error_detail(error)
             raise LilaApiError(error.code, detail) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise LilaApiError(None, "Не удалось подключиться к сервису. Проверь соединение и адрес.") from None
@@ -272,6 +273,21 @@ class LilaClient:
         if payload.get("conversation_id") != conversation_id or not isinstance(messages, list) or len(messages) > 20:
             raise LilaApiError(None, "Core вернул некорректную историю диалога.")
         return messages
+
+    def get_turn_status(self, conversation_id: str, idempotency_key: str) -> str:
+        conversation = urllib.parse.quote(conversation_id, safe="")
+        key = urllib.parse.quote(idempotency_key, safe="")
+        try:
+            result = self._read_json(self._api_request(
+                "GET", f"/v1/lila/conversations/{conversation}/turns/{key}",
+            ))
+        except LilaApiError as error:
+            if error.status == 404:
+                return "missing"
+            raise
+        if result.get("conversation_id") != conversation_id or result.get("status") not in {"pending", "completed"}:
+            raise LilaApiError(None, "Core вернул некорректное состояние ответа.")
+        return result["status"]
 
     def search_memories(self, query: str, limit: int = 8) -> list[dict]:
         value = query.strip()

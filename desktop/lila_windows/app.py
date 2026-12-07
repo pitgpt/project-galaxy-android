@@ -26,6 +26,7 @@ class LilaDesktopApp:
         self.last_answer = ''
         self.speaking = False
         self.dictation_stop: threading.Event | None = None
+        self.operation_busy = False
         self.pending: tuple[str, str, str | None] | None = None
         self._build()
         self.root.after(75, self._drain_events)
@@ -84,6 +85,13 @@ class LilaDesktopApp:
         self.send_button.pack(side="left", padx=(8, 0))
         self.retry_button = ttk.Button(input_row, text="Повторить", command=self._retry, state="disabled")
         self.retry_button.pack(side="left", padx=(8, 0))
+        ttk.Label(input_row, text="Распознавание:").pack(side="left", padx=(8, 0))
+        self.stt_engine = tk.StringVar(value="Windows STT")
+        self.stt_picker = ttk.Combobox(
+            input_row, textvariable=self.stt_engine,
+            values=("Windows STT", "Whisper CUDA", "Whisper CPU INT8"), state="readonly", width=18,
+        )
+        self.stt_picker.pack(side="left", padx=(4, 0))
         self.dictation_button = ttk.Button(input_row, text="Микрофон", command=self._dictate)
         self.dictation_button.pack(side="left", padx=(8, 0))
 
@@ -97,6 +105,8 @@ class LilaDesktopApp:
             self._connect(token)
 
     def _connect(self, saved_token: str | None = None) -> None:
+        if self.operation_busy:
+            return
         self._busy(True, "Входим…")
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
@@ -144,14 +154,23 @@ class LilaDesktopApp:
             return
         if self.speaking:
             return
+        engine = {"Whisper CUDA": "whisper", "Whisper CPU INT8": "whisper_cpu"}.get(self.stt_engine.get(), "windows")
         stop = self.dictation_stop = threading.Event()
-        self.status.set("Записываю речь локально…")
+        self.status.set(
+            "Whisper: проверяю VRAM и загружаю модель; затем начнётся запись…"
+            if engine == "whisper" else ("Whisper CPU INT8: загружаю модель; затем начнётся запись…" if engine == "whisper_cpu" else "Записываю речь локально…")
+        )
         self.dictation_button.configure(text="Стоп")
+        self.stt_picker.configure(state="disabled")
         self.speech_button.configure(state="disabled")
 
         def work():
             try:
-                self.events.put(("dictation_done", dictate(stop), None))
+                self.events.put((
+                    "dictation_done",
+                    dictate(stop, engine, lambda: self.events.put(("dictation_recording", engine))),
+                    None,
+                ))
             except Exception as error:
                 self.events.put(("dictation_done", "", _safe_message(error)))
 
@@ -261,7 +280,7 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _send(self) -> None:
-        if not self.client or not self.conversation_id or self.pending:
+        if self.operation_busy or not self.client or not self.conversation_id or self.pending:
             return
         message = self.message.get().strip()
         if not message:
@@ -273,17 +292,28 @@ class LilaDesktopApp:
         self._submit_pending()
 
     def _retry(self) -> None:
-        if self.pending:
-            self._submit_pending()
+        if self.pending and not self.operation_busy:
+            self._submit_pending(reconcile=True)
 
-    def _submit_pending(self) -> None:
+    def _submit_pending(self, *, reconcile: bool = False) -> None:
         assert self.client is not None and self.conversation_id is not None and self.pending is not None
         message, key, model_id = self.pending
-        self._busy(True, "Лила отвечает…")
-        self._transcript("Лила", "")
+        self._busy(True, "Проверяю состояние ответа…" if reconcile else "Лила отвечает…")
+        if not reconcile:
+            self._transcript("Лила", "")
 
         def work():
             try:
+                if reconcile:
+                    status = self.client.get_turn_status(self.conversation_id, key)
+                    if status == "completed":
+                        history = self.client.get_history(self.conversation_id)
+                        self.events.put(("turn_complete", None, history))
+                        return
+                    if status == "pending":
+                        self.events.put(("turn_pending",))
+                        return
+                    self.events.put(("retry_stream",))
                 result = self.client.stream_turn(
                     self.conversation_id,
                     message,
@@ -304,9 +334,14 @@ class LilaDesktopApp:
                 event = self.events.get_nowait()
                 name = event[0]
                 if name == "connected":
-                    _, self.client, self.conversation_id, providers, selection, history = event
-                    self.pending = None
-                    self.retry_button.configure(state="disabled")
+                    _, client, conversation_id, providers, selection, history = event
+                    if (
+                        not self.client or client.session != self.client.session
+                        or client.settings.core_url != self.client.settings.core_url
+                        or conversation_id != self.conversation_id
+                    ):
+                        self.pending = None
+                    self.client, self.conversation_id = client, conversation_id
                     self.providers = providers
                     self._render_history(history)
                     self._set_providers(providers)
@@ -340,10 +375,14 @@ class LilaDesktopApp:
                     self.status.set("Воспоминание удалено из общей памяти")
                 elif name == "model_selected":
                     self._busy(False, "Выбор модели сохранён для общего диалога")
+                elif name == "dictation_recording":
+                    engine = event[1]
+                    self.status.set("Записываю речь в Whisper…" if engine.startswith("whisper") else "Записываю речь локально…")
                 elif name == "dictation_done":
                     _, text, error = event
                     self.dictation_stop = None
                     self.dictation_button.configure(text="Микрофон")
+                    self.stt_picker.configure(state="readonly")
                     self.speech_button.configure(state="normal" if self.last_answer else "disabled")
                     if text:
                         self.message.set(" ".join(filter(None, (self.message.get().strip(), text))))
@@ -361,6 +400,11 @@ class LilaDesktopApp:
                     self.retry_button.configure(state="disabled")
                     self._render_history(history)
                     self._busy(False, "Ответ сохранён в истории")
+                elif name == "retry_stream":
+                    self._transcript("Лила", "")
+                    self.status.set("Лила отвечает…")
+                elif name == "turn_pending":
+                    self._busy(False, "Ответ на сервере ещё не завершён. Можно проверить снова.")
                 elif name == "turn_failed":
                     self.retry_button.configure(state="normal")
                     self._busy(False, "Ошибка. Повтор доступен с тем же ключом")
@@ -411,6 +455,7 @@ class LilaDesktopApp:
         self.transcript.see("end")
 
     def _busy(self, busy: bool, text: str) -> None:
+        self.operation_busy = busy
         self.status.set(text)
         self.connect_button.configure(state="disabled" if busy else "normal")
         self.refresh_button.configure(state="disabled" if busy or not self.client else "normal")
