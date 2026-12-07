@@ -80,7 +80,7 @@ class LilaDesktopApp:
         self.root.option_add("*TCombobox*Listbox.foreground", text)
         self.root.configure(background=background)
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=1)
+        self.root.rowconfigure(2, weight=1)
 
         header = ttk.Frame(self.root)
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
@@ -126,14 +126,19 @@ class LilaDesktopApp:
         self.connect_button = ttk.Button(connection, text="Войти и подключиться", command=self._connect)
         self.connect_button.grid(row=0, column=2, rowspan=2, padx=8, pady=3)
 
+        model_bar = ttk.Frame(self.root)
+        model_bar.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 5))
+        model_bar.columnconfigure(0, weight=1)
+        self.model_choice = tk.StringVar(value="По умолчанию Core")
+        selection = ttk.Label(model_bar, textvariable=self.model_choice, justify="left")
+        selection.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        selection.bind("<Configure>", lambda event: selection.configure(wraplength=event.width))
+        self.model_picker = ttk.Button(model_bar, text="Провайдер и модель", command=self._choose_model, state="disabled")
+        self.model_picker.grid(row=0, column=1, sticky="e")
+
         model_row = ttk.Frame(self.settings_window)
         model_row.pack(fill="x", padx=12, pady=6)
-        ttk.Label(model_row, text="Провайдер / модель:").pack(side="left")
-        self.model_choice = tk.StringVar()
-        self.model_picker = ttk.Combobox(model_row, textvariable=self.model_choice, state="disabled")
-        self.model_picker.pack(side="left", fill="x", expand=True, padx=8)
-        self.model_picker.bind("<<ComboboxSelected>>", lambda _event: self._select_model())
-        self.refresh_button = ttk.Button(model_row, text="Обновить список", command=self._load_catalog, state="disabled")
+        self.refresh_button = ttk.Button(model_row, text="Обновить список моделей", command=self._load_catalog, state="disabled")
         self.refresh_button.pack(side="left")
         self.memory_button = ttk.Button(model_row, text="Общая память", command=self._open_memory, state="disabled")
         self.memory_button.pack(side="left", padx=(8, 0))
@@ -146,9 +151,9 @@ class LilaDesktopApp:
             spacing1=2, spacing3=2,
         )
         self.transcript.tag_configure("speaker", foreground="#aab5ff", font=("Segoe UI", 10, "bold"))
-        self.transcript.grid(row=1, column=0, sticky="nsew", padx=20, pady=6)
+        self.transcript.grid(row=2, column=0, sticky="nsew", padx=20, pady=6)
         input_row = ttk.Frame(self.root)
-        input_row.grid(row=2, column=0, sticky="ew", padx=20, pady=(8, 18))
+        input_row.grid(row=3, column=0, sticky="ew", padx=20, pady=(8, 18))
         action_row = ttk.Frame(input_row)
         action_row.pack(side="bottom", fill="x", pady=(8, 0))
         self.message = tk.StringVar()
@@ -494,7 +499,7 @@ class LilaDesktopApp:
                         self.model_choice.set("По умолчанию Core")
                     self.refresh_button.configure(state="normal")
                     self.memory_button.configure(state="normal")
-                    self.model_picker.configure(state="readonly" if providers else "disabled")
+                    self.model_picker.configure(state="normal" if providers else "disabled")
                     self.message_entry.configure(state="normal")
                     self.send_button.configure(state="normal")
                     self._busy(False, "Подключено")
@@ -503,7 +508,7 @@ class LilaDesktopApp:
                 elif name == "catalog":
                     self.providers = event[1]
                     self._set_providers(self.providers)
-                    self.model_picker.configure(state="readonly" if self.providers else "disabled")
+                    self.model_picker.configure(state="normal" if self.providers else "disabled")
                     self._busy(False, "Список обновлён")
                 elif name == "profile_loaded":
                     self._busy(False, "Профиль загружен")
@@ -574,8 +579,61 @@ class LilaDesktopApp:
         return None
 
     def _set_providers(self, providers: list[dict]) -> None:
-        values = [_provider_label(item) for item in providers]
-        self.model_picker.configure(values=values)
+        if self.model_choice.get() not in {_provider_label(item) for item in providers}:
+            self.model_choice.set("По умолчанию Core")
+
+    def _choose_model(self) -> None:
+        if not self.client or self.operation_busy or not self.providers:
+            return
+
+        picker = tk.Toplevel(self.root, background="#151923")
+        picker.title("Провайдер и модель")
+        picker.transient(self.root)
+        picker.geometry(f"{max(460, min(780, self.root.winfo_width()))}x380")
+        picker.minsize(360, 240)
+        picker.grab_set()
+        picker.bind("<Escape>", lambda _event: picker.destroy())
+
+        actions = ttk.Frame(picker)
+        actions.pack(side="bottom", fill="x", padx=12, pady=10)
+        catalog = ScrolledText(picker, wrap="word", borderwidth=0, padx=8, pady=8,
+                               background="#202634", cursor="arrow", takefocus=False)
+        catalog.pack(fill="both", expand=True, padx=12, pady=(12, 0))
+
+        selected = tk.StringVar(value=self.model_choice.get())
+        labels = [_provider_label(item) for item in self.providers]
+        if self.client.settings.is_local:
+            labels.insert(0, "По умолчанию Core")
+        elif selected.get() not in labels:
+            selected.set(labels[0])
+
+        entries = []
+        for label in labels:
+            entry = tk.Radiobutton(
+                catalog, text=label, value=label, variable=selected, anchor="w", justify="left",
+                background="#202634", foreground="#edf1f8", selectcolor="#394aba",
+                activebackground="#303a4d", activeforeground="white", padx=8, pady=5,
+            )
+            catalog.window_create("end", window=entry)
+            catalog.insert("end", "\n")
+            entries.append(entry)
+        catalog.configure(state="disabled")
+
+        def resize(event):
+            for entry in entries:
+                entry.configure(wraplength=max(180, event.width - 64))
+
+        catalog.bind("<Configure>", resize)
+
+        def apply() -> None:
+            self.model_choice.set(selected.get())
+            picker.destroy()
+            self._select_model()
+
+        ttk.Button(actions, text="Выбрать", command=apply).pack(side="right")
+        picker.bind("<Return>", lambda _event: apply())
+        entries[0].focus_set()
+        picker.after_idle(self._apply_dark_frame, picker)
 
     def _render_history(self, history: list[dict]) -> None:
         self.history = history
@@ -621,7 +679,7 @@ class LilaDesktopApp:
         else:
             self.retry_button.pack_forget()
         self.send_button.configure(state="disabled" if busy or self.pending or not self.client else "normal")
-        self.model_picker.configure(state="disabled" if busy or not self.providers else "readonly")
+        self.model_picker.configure(state="disabled" if busy or not self.providers else "normal")
 
 
 def _provider_label(item: dict) -> str:
