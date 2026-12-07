@@ -11,6 +11,7 @@ import asyncio
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 import socket
@@ -39,6 +40,54 @@ from galaxy_backend.main import create_app
 STORE_KEY = bytes.fromhex(
     "3031323334353637383961626364656630313233343536373839616263646566"
 )
+
+
+@pytest.fixture
+def loopback_only(monkeypatch):
+    """Keep the Windows Core test process offline while retaining local TCP."""
+    getaddrinfo = socket.getaddrinfo
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
+    blocked = []
+
+    def allow_host(host):
+        if host is None or host in ("localhost", b"localhost"):
+            return
+        if isinstance(host, bytes):
+            host = host.decode("ascii")
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return
+        except ValueError:
+            pass
+        blocked.append(host)
+        raise OSError("Non-loopback networking is disabled for this acceptance test")
+
+    def resolve(host, *args, **kwargs):
+        allow_host(host)
+        results = getaddrinfo(host, *args, **kwargs)
+        for family, _, _, _, address in results:
+            if family in (socket.AF_INET, socket.AF_INET6):
+                allow_host(address[0])
+        return results
+
+    def guard_connection(method):
+        def guarded(sock, address):
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                allow_host(address[0])
+            return method(sock, address)
+        return guarded
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket.socket, "connect", guard_connection(connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", guard_connection(connect_ex))
+    with socket.socket() as probe, pytest.raises(OSError, match="Non-loopback networking"):
+        probe.connect(("192.0.2.1", 443))
+    with pytest.raises(OSError, match="Non-loopback networking"):
+        socket.getaddrinfo("offline-probe.invalid", 443)
+    blocked.clear()
+    yield
+    assert not blocked, f"Unexpected non-loopback network attempts: {blocked!r}"
 
 
 @pytest.fixture
@@ -250,7 +299,7 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
 
 @pytest.mark.parametrize("capture_from_chat", [False, True], ids=["manual-memory", "cross-session-memory"])
 def test_switching_local_models_after_restore_preserves_context_and_history(
-    live_settings, signed_auth, tmp_path, capture_from_chat,
+    live_settings, signed_auth, tmp_path, capture_from_chat, loopback_only,
 ):
     first_model = live_settings.lila_provider_model_id
     second_model = os.getenv("LILA_LIVE_LOCAL_SECOND_MODEL_ID", "").strip()

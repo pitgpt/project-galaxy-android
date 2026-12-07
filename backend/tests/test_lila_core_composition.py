@@ -63,8 +63,9 @@ class ScriptedHttpClient:
         self.calls = []
 
     @asynccontextmanager
-    async def stream(self, method, url, *, json, headers, timeout):
+    async def stream(self, method, url, *, json, headers, timeout, follow_redirects):
         assert method == "POST"
+        assert follow_redirects is False
         self.calls.append({
             "url": url,
             "json": json,
