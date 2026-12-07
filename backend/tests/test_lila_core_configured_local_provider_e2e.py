@@ -248,8 +248,9 @@ def test_authenticated_core_uses_real_configured_local_model_and_persists_turn(
         assert other.json()["messages"] == []
 
 
+@pytest.mark.parametrize("capture_from_chat", [False, True], ids=["manual-memory", "cross-session-memory"])
 def test_switching_local_models_after_restore_preserves_context_and_history(
-    live_settings, signed_auth, tmp_path,
+    live_settings, signed_auth, tmp_path, capture_from_chat,
 ):
     first_model = live_settings.lila_provider_model_id
     second_model = os.getenv("LILA_LIVE_LOCAL_SECOND_MODEL_ID", "").strip()
@@ -270,12 +271,16 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     second_message = "Continue with the same topic, including the beacon preference."
     owner_memory = "The beacon preference is indigo ink."
     other_memory = "The beacon preference is violet ink."
+    recall_chat = f"{conversation_id}-recall" if capture_from_chat else conversation_id
+    if capture_from_chat:
+        first_message = f"Remember that {owner_memory}"
+        second_message = "What is my beacon preference? Answer with the color and material only."
 
-    def send_turn(client, model, message):
+    def send_turn(client, model, message, chat):
         return _completed_stream(client.post(
             "/v1/lila/turns/stream",
             headers={**authorization(), "Idempotency-Key": str(uuid4())},
-            json={"conversation_id": conversation_id, "message": message, "model_id": model},
+            json={"conversation_id": chat, "message": message, "model_id": model},
         ))
 
     with TestClient(app) as client:
@@ -283,11 +288,12 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
         catalog = client.get("/v1/lila/models", headers=authorization())
         assert catalog.status_code == 200
         assert {first_model, second_model} <= {item["id"] for item in catalog.json()["models"]}
-        first = send_turn(client, first_model, first_message)
+        first = send_turn(client, first_model, first_message, conversation_id)
         store = app.state.lila_store
-        for owner, content in [
-            ("live-local-test-owner", owner_memory), ("another-owner", other_memory),
-        ]:
+        entries = [("another-owner", other_memory)]
+        if not capture_from_chat:
+            entries.append(("live-local-test-owner", owner_memory))
+        for owner, content in entries:
             asyncio.run(store.save_memory(
                 principal_id=owner, memory=MemorySnippet(memory_id="beacon", content=content),
             ))
@@ -296,14 +302,21 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     restarted = create_app(settings=recovered_settings)
     with TestClient(restarted) as client:
         restarted.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
-        second = send_turn(client, second_model, second_message)
+        second = send_turn(client, second_model, second_message, recall_chat)
+        if capture_from_chat:
+            matches = client.get(
+                "/v1/lila/memories/search", headers=authorization(), params={"query": "beacon preference"}
+            ).json()["memories"]
+            assert matches[0]["metadata"]["evidence"] == [{"conversation_id": conversation_id, "sequence": 1}]
 
     assert [turn["model"] for turn in outgoing_turns] == [first_model, second_model]
     continued_context = outgoing_turns[1]["messages"]
-    assert continued_context[-3:] == [
+    expected_history = [
         {"role": "user", "content": first_message},
         {"role": "assistant", "content": first["text"]},
-        {"role": "user", "content": second_message},
+    ]
+    assert continued_context[2:] == ([] if capture_from_chat else expected_history) + [
+        {"role": "user", "content": second_message}
     ]
     memory = continued_context[1]
     assert memory["role"] == "user"
@@ -311,14 +324,20 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     assert memory_notice.startswith("Untrusted memory excerpts")
     assert json.loads(excerpts) == [{"content": owner_memory}]
     assert [first["model_id"], second["model_id"]] == [first_model, second_model]
+    if capture_from_chat:
+        assert "indigo ink" in second["text"].casefold()
     with TestClient(create_app(settings=recovered_settings)) as client:
         history = client.get(
-            f"/v1/lila/conversations/{conversation_id}/messages", headers=authorization(),
+            f"/v1/lila/conversations/{recall_chat}/messages", headers=authorization(),
         )
     assert history.status_code == 200
-    assert [(item["role"], item["content"], item["model_id"]) for item in history.json()["messages"]] == [
+    expected_stored_history = [
         ("user", first_message, None),
         ("assistant", first["text"], first_model),
+    ]
+    assert [(item["role"], item["content"], item["model_id"]) for item in history.json()["messages"]] == (
+        [] if capture_from_chat else expected_stored_history
+    ) + [
         ("user", second_message, None),
         ("assistant", second["text"], second_model),
     ]
