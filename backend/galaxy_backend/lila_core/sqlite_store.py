@@ -1926,6 +1926,11 @@ class SqliteLilaStore:
             owner_key, query, self._MAX_QUERY_TERMS
         )
         query_term_set = set(query_term_keys)
+        normalized_query = normalize_memory_content(query)
+        phrase = (
+            re.compile(r"(?<!\w)" + re.escape(normalized_query) + r"(?!\w)")
+            if len(query_term_set) > 1 and len(normalized_query) <= 4000 else None
+        )
         connection = self._connect()
         try:
             if not query_term_keys:
@@ -1984,7 +1989,7 @@ class SqliteLilaStore:
         finally:
             connection.close()
 
-        ranked: list[tuple[float, int, MemorySnippet]] = []
+        ranked: list[tuple[tuple[float, bool, float, float, int, str], MemorySnippet]] = []
         for row in rows:
             memory_key = str(row["memory_key"])
             memory = self._decode_memory(
@@ -2002,14 +2007,22 @@ class SqliteLilaStore:
                 if overlap == 0:
                     continue
                 score = overlap / len(query_term_set | memory_term_set)
+                exact_phrase = phrase is not None and phrase.search(normalize_memory_content(memory.content)) is not None
+                importance = memory.metadata.importance if memory.metadata is not None else 0.5
+                confidence = memory.metadata.confidence if memory.metadata is not None else 0.5
             else:
                 score = 0.0
-            ranked.append((score, int(row["updated_at_ms"]), memory))
+                exact_phrase, importance, confidence = False, 0.0, 0.0
+            sort_key = (
+                -score, not exact_phrase, -importance, -confidence,
+                -int(row["updated_at_ms"]), memory.memory_id,
+            )
+            ranked.append((sort_key, memory))
             if not query_term_keys and len(ranked) == limit:
                 break
 
-        ranked.sort(key=lambda item: (-item[0], -item[1], item[2].memory_id))
-        selected = tuple(item[2] for item in ranked[:limit])
+        ranked.sort(key=lambda item: item[0])
+        selected = tuple(memory for _, memory in ranked[:limit])
         if not query_term_keys or state != "active" or len(selected) == limit:
             return selected
         return selected + self._expand_memory_links(owner_key, selected, epoch_ms, min(2, limit - len(selected)))

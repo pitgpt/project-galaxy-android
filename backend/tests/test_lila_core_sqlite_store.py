@@ -239,6 +239,30 @@ def test_direct_preference_conflicts_are_disputed_with_provenance(tmp_path, posi
     assert linked.related_memory_ids == (first.memory_id,)
 
 
+def test_lexical_ties_prefer_exact_phrase_then_importance_and_confidence(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    for memory_id, content, importance, confidence in (
+        ("confirmed", "Amber valve spare", 0.9, 1.0),
+        ("uncertain", "Amber valve cabinet", 0.9, 0.4),
+        ("low-importance", "Amber valve inventory", 0.3, 1.0),
+        ("fragmented", "Amber spare valve", 1.0, 1.0),
+    ):
+        run(store.save_memory(
+            principal_id="owner",
+            memory=MemorySnippet(
+                memory_id=memory_id, content=content,
+                metadata={
+                    "kind": "observation", "subject": "valve", "observed_at_ms": 1,
+                    "importance": importance, "confidence": confidence,
+                },
+            ),
+        ))
+    matches = run(store.search_relevant_memories(principal_id="owner", query="Amber valve?", limit=8))
+    assert [item.memory_id for item in matches] == [
+        "confirmed", "uncertain", "low-importance", "fragmented",
+    ]
+
+
 def test_memory_corrections_preserve_owner_scoped_revisions(tmp_path):
     path = tmp_path / "lila.sqlite3"
     store = SqliteLilaStore(path, KEY)
