@@ -86,6 +86,7 @@ class Settings:
     lila_memory_maintenance_interval_seconds: int = 30
     lila_memory_archive_after_days: int = 0
     lila_memory_archive_max_importance: float = 0.25
+    lila_memory_consolidation_min_sources: int = 2
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -135,6 +136,12 @@ class Settings:
             raise RuntimeError("Lila memory archive age and importance must be numeric") from None
         if not 0 <= archive_after_days <= 36500 or not 0 <= archive_max_importance <= 1:
             raise RuntimeError("Lila memory archive age or importance is outside the supported range")
+        try:
+            consolidation_min_sources = int(os.getenv("LILA_MEMORY_CONSOLIDATION_MIN_SOURCES", "2"))
+        except ValueError:
+            raise RuntimeError("LILA_MEMORY_CONSOLIDATION_MIN_SOURCES must be an integer") from None
+        if consolidation_min_sources != 0 and not 2 <= consolidation_min_sources <= 32:
+            raise RuntimeError("LILA_MEMORY_CONSOLIDATION_MIN_SOURCES must be 0 or between 2 and 32")
         try:
             memory_context_bytes = int(os.getenv("LILA_MEMORY_CONTEXT_BYTES", str(DEFAULT_MEMORY_CONTEXT_BYTES)))
         except ValueError:
@@ -293,4 +300,5 @@ class Settings:
             lila_memory_maintenance_interval_seconds=maintenance_interval,
             lila_memory_archive_after_days=archive_after_days,
             lila_memory_archive_max_importance=archive_max_importance,
+            lila_memory_consolidation_min_sources=consolidation_min_sources,
         )

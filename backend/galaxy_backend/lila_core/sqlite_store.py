@@ -286,7 +286,9 @@ class SqliteLilaStore:
     _MAX_MEMORY_TERMS = 256
     _MAX_QUERY_TERMS = 64
 
-    def __init__(self, database_path: str | Path, encryption_key: bytes) -> None:
+    def __init__(
+        self, database_path: str | Path, encryption_key: bytes, *, consolidation_min_sources: int = 2,
+    ) -> None:
         path = Path(database_path)
         if not path.is_absolute():
             raise ValueError("Lila database path must be absolute")
@@ -294,12 +296,15 @@ class SqliteLilaStore:
             raise ValueError("Lila database path must identify a file")
         if not isinstance(encryption_key, (bytes, bytearray)) or len(encryption_key) != 32:
             raise ValueError("Lila storage encryption key must contain exactly 32 bytes")
+        if consolidation_min_sources != 0 and not 2 <= consolidation_min_sources <= 32:
+            raise ValueError("Lila memory consolidation source count must be 0 or between 2 and 32")
 
         master = bytes(encryption_key)
         encryption_subkey = hmac.new(master, b"lila-storage-encryption-v1", hashlib.sha256).digest()
         self._index_key = hmac.new(master, b"lila-storage-index-v1", hashlib.sha256).digest()
         self._cipher = AESGCM(encryption_subkey)
         self._path = path
+        self._consolidation_min_sources = consolidation_min_sources
         self._initialized = False
         self._init_lock = Lock()
 
@@ -1699,18 +1704,27 @@ class SqliteLilaStore:
         if previous is not None:
             memory = self._decode_memory(owner_key, memory_key, *previous)
             metadata = memory.metadata
+            compatible_layers = (None, "episodic", "semantic") if layer == "episodic" else (None, layer)
             if (
                 metadata is None or metadata.kind != kind
-                or metadata.layer not in (None, layer)
+                or metadata.layer not in compatible_layers
                 or memory.state not in (None, "active")
                 or normalize_memory_content(memory.content) != normalized
                 or len(metadata.evidence) >= 32
                 or any(item.conversation_id == conversation_id for item in metadata.evidence)
             ):
                 return
+            evidence = (*metadata.evidence, source)
+            updated_layer = metadata.layer or layer
+            if (
+                updated_layer == "episodic" and self._consolidation_min_sources
+                and len({reference.conversation_id for reference in evidence}) >= self._consolidation_min_sources
+            ):
+                updated_layer = "semantic"
             self._archive_memory_revision(connection, owner_key, memory_key, memory)
             updated = memory.model_copy(update={"metadata": metadata.model_copy(update={
-                "evidence": metadata.evidence + (source,),
+                "evidence": evidence,
+                "layer": updated_layer,
                 "observed_at_ms": max(metadata.observed_at_ms, row["created_at_ms"]),
             })})
             self._update_memory_payload(connection, owner_key, memory_key, updated)

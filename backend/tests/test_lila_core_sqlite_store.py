@@ -113,6 +113,40 @@ def test_ordinary_stable_preferences_are_captured_without_inventing_facts(tmp_pa
         assert not run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
 
 
+def test_repeated_observations_consolidate_at_the_configured_cross_chat_threshold(tmp_path):
+    database_path = tmp_path / "consolidation.sqlite3"
+    store = SqliteLilaStore(database_path, KEY, consolidation_min_sources=3)
+    owner = "owner"
+    content = "The observatory checklist uses an amber stamp."
+
+    def observe(chat):
+        run(store.append_turn(
+            principal_id=owner, conversation_id=chat,
+            user_message=f"Remember that {content}", assistant_message="Understood.",
+        ))
+        current, = run(store.search_relevant_memories(principal_id=owner, query="amber stamp", limit=8))
+        return current
+
+    first = observe("episode-a")
+    assert first.metadata.layer == "episodic"
+    assert observe("episode-a") == first
+    before = observe("episode-b")
+    assert before.metadata.layer == "episodic"
+    store = SqliteLilaStore(database_path, KEY, consolidation_min_sources=3)
+    consolidated = observe("episode-c")
+    assert consolidated.memory_id == first.memory_id
+    assert consolidated.metadata.layer == "semantic"
+    assert consolidated.metadata.kind == "observation"
+    assert len(consolidated.metadata.evidence) == 3
+    repeated = observe("episode-d")
+    assert repeated.metadata.layer == "semantic"
+    assert len(repeated.metadata.evidence) == 4
+    revisions = run(store.load_memory_revisions(principal_id=owner, memory_id=first.memory_id))
+    assert [item.metadata.layer for item in revisions] == ["semantic", "episodic", "episodic"]
+    sources = run(store.load_memory_evidence(principal_id=owner, memory_id=first.memory_id))
+    assert {source.conversation_id for source in sources} == {"episode-a", "episode-b", "episode-c", "episode-d"}
+
+
 def test_user_confirmation_supersedes_an_identical_hypothesis_without_erasing_source(tmp_path):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     for chat, text in (

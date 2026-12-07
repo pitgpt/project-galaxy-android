@@ -289,6 +289,7 @@ def create_app(
             store = lila_store or SqliteLilaStore(
                 app.state.settings.lila_database_path,
                 app.state.settings.lila_storage_encryption_key,
+                consolidation_min_sources=app.state.settings.lila_memory_consolidation_min_sources,
             )
             await store.initialize()
             app.state.lila_store = store

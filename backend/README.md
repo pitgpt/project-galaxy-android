@@ -167,6 +167,13 @@ since the last update. The sweep checkpoint, state changes, and revisions are
 committed together. Owners can still inspect the records and their sources or
 set the records back to active.
 
+The queue consolidates repeated, exactly matching episodic observations into
+semantic observations after evidence from two distinct conversations. Raw
+messages, the record ID, and earlier revisions are preserved. Set
+`LILA_MEMORY_CONSOLIDATION_MIN_SOURCES` to an integer from 2 through 32 to
+choose the threshold, or 0 to disable the layer change. Repeated reports still
+accumulate their source references when the layer change is disabled.
+
 ## API
 
 - `GET /health`: liveness probe.
