@@ -9,6 +9,8 @@ from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 import uuid
 
+from .voice import speak
+from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
 
 
@@ -21,9 +23,12 @@ class LilaDesktopApp:
         self.client: LilaClient | None = None
         self.conversation_id: str | None = None
         self.providers: list[dict] = []
+        self.last_answer = ''
+        self.speaking = False
         self.pending: tuple[str, str, str | None] | None = None
         self._build()
         self.root.after(75, self._drain_events)
+        self.root.after(0, self._connect_saved_token)
 
     def _build(self) -> None:
         connection = ttk.LabelFrame(self.root, text="Подключение к Galaxy Core")
@@ -63,6 +68,8 @@ class LilaDesktopApp:
         self.refresh_button.pack(side="left")
         self.memory_button = ttk.Button(model_row, text="Общая память", command=self._open_memory, state="disabled")
         self.memory_button.pack(side="left", padx=(8, 0))
+        self.speech_button = ttk.Button(model_row, text="Озвучить ответ", command=self._speak_answer, state="disabled")
+        self.speech_button.pack(side="left", padx=(8, 0))
 
         self.transcript = ScrolledText(self.root, wrap="word", state="disabled", font=("Segoe UI", 10))
         self.transcript.pack(fill="both", expand=True, padx=12, pady=6)
@@ -77,11 +84,26 @@ class LilaDesktopApp:
         self.retry_button = ttk.Button(input_row, text="Повторить", command=self._retry, state="disabled")
         self.retry_button.pack(side="left", padx=(8, 0))
 
-    def _connect(self) -> None:
+    def _connect_saved_token(self) -> None:
+        try:
+            token = load_desktop_token()
+        except (ValueError, OSError) as error:
+            self.status.set(_safe_message(error))
+            return
+        if token:
+            self._connect(token)
+
+    def _connect(self, saved_token: str | None = None) -> None:
         self._busy(True, "Входим…")
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
         token = self.local_token.get()
+        if not token and not email.strip() and fields[0].strip().rstrip("/") == "http://127.0.0.1:18766":
+            try:
+                token = saved_token or load_desktop_token() or ""
+            except (ValueError, OSError) as error:
+                self._busy(False, _safe_message(error))
+                return
         self.local_token.set("")
         self.password.set("")
 
@@ -112,6 +134,22 @@ class LilaDesktopApp:
         self._busy(True, "Загружаю провайдеры…")
         load = self.client.list_local_models if self.client.settings.is_local else self.client.list_providers
         self._run_api("catalog", load)
+
+    def _speak_answer(self) -> None:
+        if not self.last_answer or self.speaking:
+            return
+        answer = self.last_answer
+        self.speaking = True
+        self.speech_button.configure(state="disabled")
+
+        def work():
+            try:
+                speak(answer)
+                self.events.put(("speech_done", None))
+            except RuntimeError as error:
+                self.events.put(("speech_done", str(error)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _open_memory(self) -> None:
         if not self.client:
@@ -280,6 +318,11 @@ class LilaDesktopApp:
                     self.status.set("Воспоминание удалено из общей памяти")
                 elif name == "model_selected":
                     self._busy(False, "Выбор модели сохранён для общего диалога")
+                elif name == "speech_done":
+                    self.speaking = False
+                    self.speech_button.configure(state="normal" if self.last_answer else "disabled")
+                    if event[1]:
+                        messagebox.showerror("Озвучивание", event[1])
                 elif name == "delta":
                     self._append_delta(event[1])
                 elif name == "turn_complete":
@@ -312,6 +355,10 @@ class LilaDesktopApp:
         self.model_picker.configure(values=values)
 
     def _render_history(self, history: list[dict]) -> None:
+        self.last_answer = next(
+            (item["content"] for item in reversed(history) if item.get("role") == "assistant"), "",
+        )
+        self.speech_button.configure(state="normal" if self.last_answer and not self.speaking else "disabled")
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         for item in history:
