@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 
 import httpx
 import pytest
@@ -24,10 +26,12 @@ async def test_local_semantic_search_recovers_paraphrase_and_falls_back(tmp_path
     assert not await store.search_relevant_memories(principal_id="owner", query=query, limit=5)
 
     offline = False
+    embedding_batches = []
 
     async def handler(request):
         assert request.url.host == "127.0.0.1"
         inputs = json.loads(request.content)["input"]
+        embedding_batches.append(inputs)
         assert "Private other owner" not in inputs
         if offline:
             return httpx.Response(503)
@@ -44,8 +48,33 @@ async def test_local_semantic_search_recovers_paraphrase_and_falls_back(tmp_path
         )
         reader = HybridMemoryReader(store, adapter)
         assert await reader.search_relevant_memories(principal_id="owner", query=query, limit=5) == (target,)
+        reopened = SqliteLilaStore(tmp_path / "memory.sqlite3", bytes(range(32)))
+        recovered_reader = HybridMemoryReader(reopened, adapter)
+        assert await recovered_reader.search_relevant_memories(principal_id="owner", query=query, limit=5) == (target,)
+        assert embedding_batches[-1] == [query]
+        with closing(sqlite3.connect(tmp_path / "memory.sqlite3")) as connection:
+            cached = connection.execute("SELECT ciphertext FROM lila_memory_vectors").fetchall()
+            assert len(cached) == 2
+            assert all(b"[1.0,0.0]" not in value for (value,) in cached)
+        assert await reopened.load_cached_memory_vectors(
+            principal_id="other", cache_namespace=adapter.cache_namespace, memories=(target,)
+        ) == {}
+        backup = tmp_path / "backup" / "semantic.sqlite3"
+        await reopened.backup_to(backup)
+        restored = SqliteLilaStore(backup, bytes(range(32)))
+        assert restored.verify_backup() == SqliteLilaStore._SCHEMA_VERSION
+        assert await restored.load_cached_memory_vectors(
+            principal_id="owner", cache_namespace=adapter.cache_namespace, memories=(target,)
+        ) == {"target": (1.0, 0.0)}
+        await reopened.save_memory(principal_id="owner", memory=target.model_copy(update={"content": "Steel beacon."}))
+        with closing(sqlite3.connect(tmp_path / "memory.sqlite3")) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM lila_memory_vectors").fetchone()[0] == 1
+        assert await reopened.delete_memory(principal_id="owner", memory_id=distractor.memory_id)
+        with closing(sqlite3.connect(tmp_path / "memory.sqlite3")) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM lila_memory_vectors").fetchone()[0] == 0
         offline = True
-        assert await reader.search_relevant_memories(principal_id="owner", query="beacon", limit=5) == (target,)
+        fallback, = await recovered_reader.search_relevant_memories(principal_id="owner", query="beacon", limit=5)
+        assert fallback.content == "Steel beacon."
 
 
 def test_embedding_adapter_rejects_non_loopback_endpoints():

@@ -149,8 +149,11 @@ that chat.
 Optional semantic recall before inference uses `LILA_EMBEDDING_BASE_URL` and
 `LILA_EMBEDDING_MODEL_ID`. Configure both for a loopback OpenAI-compatible
 embeddings endpoint. Core tests up to 24 recent active records after lexical
-search and retains direct matches first. Vectors are held only while scoring
-the current request. A timeout, unavailable endpoint, or invalid embedding
+search and retains direct matches first. Record vectors are encrypted in the
+same owner-scoped SQLite store and reused across restarts. Lookup queries'
+vectors remain in memory. A record update invalidates its vector, deletion
+removes it, and changing the embedding endpoint or model uses a different
+cache namespace. A timeout, unavailable endpoint, or invalid embedding
 response leaves the lexical results usable.
 
 The Core background worker processes at most 24 queued memory jobs from one

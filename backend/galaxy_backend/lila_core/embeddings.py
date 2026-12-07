@@ -59,6 +59,10 @@ class EmbeddingAdapter(Protocol):
     def model_id(self) -> str:
         ...
 
+    @property
+    def cache_namespace(self) -> str:
+        ...
+
     async def embed(
         self, inputs: Sequence[str]
     ) -> tuple[tuple[float, ...], ...]:
@@ -230,6 +234,10 @@ class OpenAICompatibleEmbeddingAdapter:
     @property
     def model_id(self) -> str:
         return self._config.model_id
+
+    @property
+    def cache_namespace(self) -> str:
+        return f"{self._endpoint}\0{self.model_id}"
 
     async def embed(
         self, inputs: Sequence[str]

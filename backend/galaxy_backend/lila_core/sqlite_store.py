@@ -32,6 +32,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import CoreTurnResponse, LilaCharacterProfile
+from .embeddings import validate_embedding_vectors
 from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
@@ -288,7 +289,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 13
+    _SCHEMA_VERSION = 14
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -534,6 +535,7 @@ class SqliteLilaStore:
                 "lila_memory_exclusions": 10,
                 "lila_memory_source_exclusions": 11,
                 "lila_memory_maintenance": 12,
+                "lila_memory_vectors": 14,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -558,6 +560,11 @@ class SqliteLilaStore:
                     "SELECT owner_key, memory_key, revision, nonce, ciphertext FROM lila_memory_revisions"
                 ):
                     self._decode_memory_revision(owner, memory, revision, nonce, ciphertext)
+            if "lila_memory_vectors" in tables:
+                for owner, memory, profile, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, memory_key, profile_key, nonce, ciphertext FROM lila_memory_vectors"
+                ):
+                    self._decode_memory_vector(owner, memory, profile, nonce, ciphertext)
             if "lila_memory_jobs" in tables:
                 for owner, conversation, sequence, nonce, ciphertext in snapshot.execute(
                     "SELECT owner_key, conversation_key, sequence, nonce, ciphertext FROM lila_memory_jobs"
@@ -802,6 +809,25 @@ class SqliteLilaStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_lila_memories_retention "
                     "ON lila_memories(updated_at_ms, owner_key, memory_key)"
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS lila_memory_vectors (
+                        owner_key TEXT NOT NULL,
+                        memory_key TEXT NOT NULL,
+                        profile_key TEXT NOT NULL,
+                        nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                        ciphertext BLOB NOT NULL,
+                        PRIMARY KEY(owner_key, memory_key),
+                        FOREIGN KEY(owner_key, memory_key)
+                            REFERENCES lila_memories(owner_key, memory_key) ON DELETE CASCADE
+                    ) WITHOUT ROWID"""
+                )
+                connection.execute(
+                    """CREATE TRIGGER IF NOT EXISTS lila_memory_vector_invalidate
+                    AFTER UPDATE OF ciphertext ON lila_memories
+                    BEGIN
+                        DELETE FROM lila_memory_vectors WHERE owner_key=old.owner_key AND memory_key=old.memory_key;
+                    END"""
                 )
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
@@ -2238,6 +2264,83 @@ class SqliteLilaStore:
             self._search_memories_sync, self._owner_key(principal_id), "", 24, "active",
             time.time_ns() // 1_000_000,
         )
+
+    async def load_cached_memory_vectors(
+        self, *, principal_id: str, cache_namespace: str, memories: tuple[MemorySnippet, ...]
+    ) -> dict[str, tuple[float, ...]]:
+        if not memories:
+            return {}
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._resource_key("embedding-profile", cache_namespace, 4096)
+        memory_ids = {self._resource_key("memory", record.memory_id, 128): record.memory_id for record in memories}
+        return await asyncio.to_thread(self._load_cached_memory_vectors_sync, owner_key, profile_key, memory_ids)
+
+    def _load_cached_memory_vectors_sync(
+        self, owner_key: str, profile_key: str, memory_ids: dict[str, str]
+    ) -> dict[str, tuple[float, ...]]:
+        placeholders = ",".join("?" for _ in memory_ids)
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT memory_key, nonce, ciphertext FROM lila_memory_vectors "
+                f"WHERE owner_key=? AND profile_key=? AND memory_key IN ({placeholders})",
+                (owner_key, profile_key, *memory_ids),
+            )
+            return {
+                memory_ids[key]: self._decode_memory_vector(owner_key, key, profile_key, nonce, ciphertext)
+                for key, nonce, ciphertext in rows
+            }
+
+    async def save_cached_memory_vectors(
+        self, *, principal_id: str, cache_namespace: str,
+        populated: tuple[tuple[MemorySnippet, tuple[float, ...]], ...],
+    ) -> None:
+        if not populated:
+            return
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        profile_key = self._resource_key("embedding-profile", cache_namespace, 4096)
+        vectors = validate_embedding_vectors(tuple(vector for _, vector in populated), expected_count=len(populated))
+        await asyncio.to_thread(
+            self._save_cached_memory_vectors_sync, owner_key, profile_key,
+            tuple((record, vector) for (record, _), vector in zip(populated, vectors, strict=True)),
+        )
+
+    def _save_cached_memory_vectors_sync(
+        self, owner_key: str, profile_key: str,
+        populated: tuple[tuple[MemorySnippet, tuple[float, ...]], ...],
+    ) -> None:
+        epoch_ms = time.time_ns() // 1_000_000
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                for record, vector in populated:
+                    key = self._resource_key("memory", record.memory_id, 128)
+                    row = connection.execute(
+                        "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                        (owner_key, key),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    current = self._decode_memory(owner_key, key, *row)
+                    if current != record or not current.is_searchable_at("active", epoch_ms):
+                        continue
+                    nonce, ciphertext = self._encrypt(
+                        json.dumps(vector, separators=(",", ":"), allow_nan=False).encode("ascii"),
+                        self._aad("memory_vector", owner_key, key, profile_key),
+                    )
+                    connection.execute(
+                        "INSERT INTO lila_memory_vectors VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(owner_key, memory_key) DO UPDATE SET "
+                        "profile_key=excluded.profile_key, nonce=excluded.nonce, ciphertext=excluded.ciphertext",
+                        (owner_key, key, profile_key, nonce, ciphertext),
+                    )
+
+    def _decode_memory_vector(
+        self, owner_key: str, memory_key: str, profile_key: str, nonce: bytes, ciphertext: bytes
+    ) -> tuple[float, ...]:
+        cleartext = self._decrypt(nonce, ciphertext, self._aad("memory_vector", owner_key, memory_key, profile_key))
+        return validate_embedding_vectors((json.loads(cleartext),), expected_count=1)[0]
 
     def _search_memories_sync(
         self, owner_key: str, query: str, limit: int, state: MemoryState, epoch_ms: int

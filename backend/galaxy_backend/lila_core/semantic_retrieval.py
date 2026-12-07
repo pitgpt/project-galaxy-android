@@ -2,9 +2,10 @@
 
 import asyncio
 import math
+import sqlite3
 import time
 
-from .embeddings import EmbeddingAdapter, EmbeddingError, validate_embedding_vectors
+from .embeddings import EmbeddingAdapter, validate_embedding_vectors
 from .memory import MemorySnippet
 from .sqlite_store import SqliteLilaStore
 
@@ -30,16 +31,32 @@ class HybridMemoryReader:
         if not candidates:
             return lexical
         try:
+            namespace = self._adapter.cache_namespace
+            cached = await self._store.load_cached_memory_vectors(
+                principal_id=principal_id, cache_namespace=namespace, memories=candidates,
+            )
+            missing = tuple(record for record in candidates if record.memory_id not in cached)
             async with asyncio.timeout(3):
                 vectors = validate_embedding_vectors(
-                    await self._adapter.embed((query, *(record.content for record in candidates))),
-                    expected_count=len(candidates) + 1,
+                    await self._adapter.embed((query, *(record.content for record in missing))),
+                    expected_count=len(missing) + 1,
                 )
-        except (EmbeddingError, TimeoutError):
+                if any(len(vector) != len(vectors[0]) for vector in cached.values()):
+                    cached.clear()
+                    missing = candidates
+                    vectors = validate_embedding_vectors(
+                        await self._adapter.embed((query, *(record.content for record in missing))),
+                        expected_count=len(missing) + 1,
+                    )
+            populated = tuple(zip(missing, vectors[1:], strict=True))
+            await self._store.save_cached_memory_vectors(
+                principal_id=principal_id, cache_namespace=namespace, populated=populated,
+            )
+            cached.update((record.memory_id, vector) for record, vector in populated)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
             return lexical
         scored = [
-            (_cosine_similarity(vectors[0], vector), record)
-            for record, vector in zip(candidates, vectors[1:], strict=True)
+            (_cosine_similarity(vectors[0], cached[record.memory_id]), record) for record in candidates
         ]
         scored.sort(key=lambda pair: (-pair[0], pair[1].memory_id))
         combined = []
