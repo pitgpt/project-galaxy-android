@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Protocol, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contracts import CoreTurnResponse
 
@@ -66,6 +66,21 @@ class MemoryMetadata(BaseModel):
     importance: float = Field(default=0.5, ge=0, le=1)
     evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=32)
     layer: MemoryLayer | None = None
+    valid_from_ms: int | None = Field(default=None, ge=0)
+    valid_until_ms: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_validity_window(self) -> MemoryMetadata:
+        if self.valid_from_ms is not None and self.valid_until_ms is not None:
+            if self.valid_from_ms >= self.valid_until_ms:
+                raise ValueError("valid_until_ms must follow valid_from_ms")
+        return self
+
+    def is_valid_at(self, epoch_ms: int) -> bool:
+        return (
+            (self.valid_from_ms is None or self.valid_from_ms <= epoch_ms)
+            and (self.valid_until_ms is None or epoch_ms < self.valid_until_ms)
+        )
 
 
 class MemorySnippet(BaseModel):

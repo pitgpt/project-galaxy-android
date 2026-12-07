@@ -1848,7 +1848,8 @@ class SqliteLilaStore:
             connection.close()
 
     async def search_relevant_memories(
-        self, *, principal_id: str, query: str, limit: int, state: MemoryState = "active"
+        self, *, principal_id: str, query: str, limit: int,
+        state: MemoryState = "active", valid_at_ms: int | None = None,
     ) -> Sequence[MemorySnippet]:
         if not 0 <= limit <= 20:
             raise ValueError("memory limit must be between 0 and 20")
@@ -1860,10 +1861,11 @@ class SqliteLilaStore:
             await asyncio.to_thread(self._process_memory_jobs, owner_key)
         except Exception:
             logger.warning("Lila memory integration deferred after processing failure")
-        return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit, state)
+        epoch_ms = int(time.time() * 1000) if valid_at_ms is None else valid_at_ms
+        return await asyncio.to_thread(self._search_memories_sync, owner_key, query, limit, state, epoch_ms)
 
     def _search_memories_sync(
-        self, owner_key: str, query: str, limit: int, state: MemoryState
+        self, owner_key: str, query: str, limit: int, state: MemoryState, epoch_ms: int
     ) -> tuple[MemorySnippet, ...]:
         query_term_keys = self._term_keys(
             owner_key, query, self._MAX_QUERY_TERMS
@@ -1934,6 +1936,8 @@ class SqliteLilaStore:
                 owner_key, memory_key, row["nonce"], row["ciphertext"]
             )
             if (memory.state or "active") != state:
+                continue
+            if memory.metadata is not None and not memory.metadata.is_valid_at(epoch_ms):
                 continue
             if query_term_keys:
                 # Recompute against authenticated plaintext so a stale or

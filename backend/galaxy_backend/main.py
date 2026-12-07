@@ -44,6 +44,7 @@ from .lila_core.memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
+    MemoryMetadata,
     MemorySnippet,
     MemoryState,
 )
@@ -109,6 +110,7 @@ class LilaMemoryContentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str = Field(min_length=1, max_length=4_000)
+    metadata: MemoryMetadata | None = None
 
     @field_validator("content")
     @classmethod
@@ -546,7 +548,7 @@ def create_app(
     ):
         writer = await require_lila_memory_component(request, user_id, writer=True)
         try:
-            memory = MemorySnippet(memory_id=memory_id, content=payload.content)
+            memory = MemorySnippet(memory_id=memory_id, content=payload.content, metadata=payload.metadata)
         except ValidationError:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -554,6 +556,10 @@ def create_app(
             ) from None
         try:
             await writer.save_memory(principal_id=user_id, memory=memory)
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail="Lila memory record or source reference is invalid",
+            ) from None
         except Exception:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -573,6 +579,7 @@ def create_app(
         query: str = Query(min_length=1, max_length=512),
         limit: int = Query(default=8, ge=1, le=20),
         state: MemoryState | None = None,
+        valid_at_ms: int | None = Query(default=None, ge=0),
     ):
         reader = await require_lila_memory_component(request, user_id, writer=False)
         if not query.strip():
@@ -586,6 +593,7 @@ def create_app(
                 query=query,
                 limit=limit,
                 **({"state": state} if state is not None else {}),
+                **({"valid_at_ms": valid_at_ms} if valid_at_ms is not None else {}),
             )
             memories = [MemorySnippet.model_validate(record) for record in records]
             return LilaMemorySearchResponse(memories=memories)

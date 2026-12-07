@@ -1807,6 +1807,45 @@ def test_authenticated_memory_api_upsert_search_and_delete_are_owner_scoped(tmp_
     assert after_delete.json()["memories"] == []
 
 
+def test_memory_search_applies_validity_window_and_keeps_old_records_inspectable(tmp_path):
+    client, _ = make_client(tmp_path)
+    memory_url = "/v1/lila/memories/seasonal-plan"
+    search_url = "/v1/lila/memories/search"
+    memory = {
+        "content": "The lantern inspection uses the winter checklist.",
+        "metadata": {
+            "kind": "fact", "subject": "lantern inspection", "observed_at_ms": 900, "confidence": 1,
+            "valid_from_ms": 1000, "valid_until_ms": 2000,
+        },
+    }
+    with client:
+        assert client.put(memory_url, headers=auth("a"), json=memory).status_code == 200
+        assert client.get(memory_url, headers=auth("a")).json()["metadata"]["valid_until_ms"] == 2000
+        for at, expected in ((None, 0), (999, 0), (1000, 1), (1999, 1), (2000, 0)):
+            filters = {"query": "lantern"}
+            if at is not None:
+                filters["valid_at_ms"] = at
+            result = client.get(search_url, headers=auth("a"), params=filters)
+            assert result.status_code == 200
+            assert len(result.json()["memories"]) == expected
+        assert client.get(search_url, headers=auth("b"), params={
+            "query": "lantern", "valid_at_ms": 1000,
+        }).json() == {"memories": []}
+        future = {
+            "content": "The floodlight inspection starts with a checklist.",
+            "metadata": {
+                **memory["metadata"], "valid_from_ms": 4102444800000, "valid_until_ms": None,
+            },
+        }
+        assert client.put("/v1/lila/memories/future-plan", headers=auth("a"), json=future).status_code == 200
+        assert client.get(search_url, headers=auth("a"), params={"query": "floodlight"}).json() == {"memories": []}
+        assert len(client.get(search_url, headers=auth("a"), params={
+            "query": "floodlight", "valid_at_ms": 4102444800000,
+        }).json()["memories"]) == 1
+        memory["metadata"]["valid_until_ms"] = 1000
+        assert client.put(memory_url, headers=auth("a"), json=memory).status_code == 422
+
+
 def test_memory_archive_preserves_history_and_removes_record_from_retrieval(tmp_path):
     client, _ = make_client(tmp_path)
     memory_url = "/v1/lila/memories/home"

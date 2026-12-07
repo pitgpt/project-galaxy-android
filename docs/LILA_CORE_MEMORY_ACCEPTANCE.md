@@ -6,6 +6,8 @@ Base: `a6164e1fcfd8e61fff7f865346aabb12ed8c26bf` (PR #154). Roadmap: issue #103.
 
 Use the existing Core bearer token. `GET /v1/lila/memories/search?query=...&state=disputed` inspects disputed matches. The same filter accepts `active`, `superseded`, and `archived`. Without it, search and inference use active records. Follow `related_memory_ids` with `GET /v1/lila/memories/{memory_id}`. Review corrections using `GET /v1/lila/memories/{memory_id}/revisions`. To resolve a disputed pair, set the rejected record to `superseded` and the accepted record to `active` using `PUT /v1/lila/memories/{memory_id}/state` with a `state` field.
 
+The upsert endpoint accepts optional `metadata`, including `valid_from_ms` and `valid_until_ms` in UTC epoch milliseconds. The start is inclusive and the end exclusive. Search defaults to the current time. Use `valid_at_ms` to apply the window to another time, or fetch a record by ID to inspect it regardless of validity. The time filter applies to the current record versions. Use the revision endpoint to inspect older record versions.
+
 ## Implementation order
 
 1. Extend `lila_core/memory.py` and `lila_core/sqlite_store.py` in place. Add encrypted metadata and revisions, owner-scoped evidence references and links, and explicit correction and exclusion states. Verify migration from a populated PR #154 database and a backup/restore round trip using the existing backup tools.
