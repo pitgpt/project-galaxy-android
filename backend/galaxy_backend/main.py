@@ -318,7 +318,10 @@ def create_app(
                 http_client_factory=app.state.lila_provider_http_client_factory,
             )
             app.state.lila_core_service = CoreTurnService(
-                ContextAssembler(store, store, profile_reader=store.get_character_profile),
+                ContextAssembler(
+                    store, store, profile_reader=store.get_character_profile,
+                    memory_context_bytes=app.state.settings.lila_memory_context_bytes,
+                ),
                 None,
                 store,
                 model_adapter_resolver=adapter_resolver,
@@ -378,7 +381,10 @@ def create_app(
         selected_config = replace(provider_config, model_id=payload.model_id)
         selected_adapter = OpenAICompatibleModelAdapter(operator_client, selected_config)
         return CoreTurnService(
-            ContextAssembler(store, store, profile_reader=store.get_character_profile),
+            ContextAssembler(
+                store, store, profile_reader=store.get_character_profile,
+                memory_context_bytes=request.app.state.settings.lila_memory_context_bytes,
+            ),
             selected_adapter,
             store,
         )

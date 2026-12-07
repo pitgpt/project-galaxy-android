@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 
+from .lila_core.context import DEFAULT_MEMORY_CONTEXT_BYTES, MAX_MEMORY_CONTEXT_BYTES
 from .lila_core.openai_compatible import DEFAULT_LILA_SYSTEM_PROMPT
 
 
@@ -79,6 +80,7 @@ class Settings:
     lila_system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
     lila_local_auth_database_path: str | None = None
     lila_local_reasoning_off_model_id: str | None = None
+    lila_memory_context_bytes: int = DEFAULT_MEMORY_CONTEXT_BYTES
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -115,6 +117,12 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        try:
+            memory_context_bytes = int(os.getenv("LILA_MEMORY_CONTEXT_BYTES", str(DEFAULT_MEMORY_CONTEXT_BYTES)))
+        except ValueError:
+            raise RuntimeError("LILA_MEMORY_CONTEXT_BYTES must be an integer") from None
+        if not 0 <= memory_context_bytes <= MAX_MEMORY_CONTEXT_BYTES:
+            raise RuntimeError(f"LILA_MEMORY_CONTEXT_BYTES must be between 0 and {MAX_MEMORY_CONTEXT_BYTES}")
         local_auth_path = os.getenv("LILA_LOCAL_AUTH_DATABASE_PATH") or None
         if local_auth_path and not Path(local_auth_path).is_absolute():
             raise RuntimeError("LILA_LOCAL_AUTH_DATABASE_PATH must be absolute")
@@ -261,4 +269,5 @@ class Settings:
             lila_database_path=lila_database_path,
             lila_storage_encryption_key=lila_storage_encryption_key,
             lila_system_prompt=lila_system_prompt,
+            lila_memory_context_bytes=memory_context_bytes,
         )

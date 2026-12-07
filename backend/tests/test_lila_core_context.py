@@ -72,6 +72,20 @@ async def test_context_assembly_scopes_reads_to_authenticated_principal():
 
 
 @pytest.mark.asyncio
+async def test_context_bounds_encoded_memory_payload_and_skips_oversized_excerpts():
+    memories = FakeMemoryReader([
+        MemorySnippet(memory_id="long", content="界" * 100),
+        MemorySnippet(memory_id="fits", content='Сохрани "фокус"'),
+        MemorySnippet(memory_id="extra", content="д" * 70),
+    ])
+    assembler = ContextAssembler(FakeHistoryReader(), memories, memory_context_bytes=200)
+    request = CoreTurnRequest(conversation_id="memory-budget", message="Focus?")
+    context = await assembler.assemble(request, principal_id="owner")
+    assert [memory.memory_id for memory in context.relevant_memories] == ["fits"]
+    assert len(context.render_memory_message().encode("utf-8")) <= 200
+
+
+@pytest.mark.asyncio
 async def test_context_keeps_memory_separate_and_appends_current_message():
     history = FakeHistoryReader(
         [

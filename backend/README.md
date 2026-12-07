@@ -126,6 +126,11 @@ copies. Choose an explicit retention window for the installation and retire
 older snapshots under the owner's storage policy. Restoring with exclusions
 does not itself erase the source snapshots.
 
+Set `LILA_MEMORY_CONTEXT_BYTES` to cap the UTF-8 bytes of the serialized memory
+message sent to a model, including its framing text. The default is 8192.
+This is a provider-independent size limit. Model token counts depend on the
+tokenizer. Set it to 0 for a history-only comparison.
+
 ## API
 
 - `GET /health`: liveness probe.
