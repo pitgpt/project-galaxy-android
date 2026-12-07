@@ -42,29 +42,41 @@ class LilaDesktopApp:
     def _build(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure("TFrame", background="#f3f5fa")
-        style.configure("TLabel", background="#f3f5fa", foreground="#243047")
-        style.configure("TButton", padding=(10, 7))
-        style.configure("Send.TButton", background="#394aba", foreground="white")
-        style.map("Send.TButton", background=[("active", "#2d3e9b"), ("disabled", "#dce1ed")],
-                  foreground=[("disabled", "#44506a")])
-        self.root.configure(background="#f3f5fa")
+        background, panel, text = "#151923", "#202634", "#edf1f8"
+        style.configure(".", background=background, foreground=text, bordercolor="#374153")
+        style.configure("TButton", background=panel, padding=(10, 7))
+        style.configure("TMenubutton", background=panel, padding=(10, 7))
+        style.configure("Send.TButton", background="#5060d0", foreground="white")
+        for button_style, hover in (("TButton", "#303a4d"), ("TMenubutton", "#303a4d"), ("Send.TButton", "#6071e4")):
+            style.map(button_style, background=[("disabled", "#222936"), ("active", hover)],
+                      foreground=[("disabled", "#a0a9ba")])
+        for field in ("TEntry", "TCombobox"):
+            style.configure(field, fieldbackground=panel, insertcolor=text, foreground=text,
+                            selectbackground="#5060d0", selectforeground="white")
+            style.map(field, fieldbackground=[("disabled", "#1a202b"), ("readonly", panel)],
+                      foreground=[("disabled", "#a0a9ba")])
+        self.root.option_add("*TCombobox*Listbox.background", panel)
+        self.root.option_add("*TCombobox*Listbox.foreground", text)
+        self.root.configure(background=background)
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(1, weight=1)
 
         header = ttk.Frame(self.root)
-        header.pack(fill="x", padx=20, pady=(16, 8))
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
         ttk.Label(header, text="Лила", font=("Segoe UI", 19, "bold")).pack(side="left")
         self.status = tk.StringVar(value="Не подключено")
         ttk.Label(header, textvariable=self.status).pack(side="left", padx=14)
         settings = ttk.Menubutton(header, text="Настройки")
         settings.pack(side="right")
-        menu = tk.Menu(settings, tearoff=False)
+        menu = tk.Menu(settings, tearoff=False, background=panel, foreground=text,
+                       activebackground="#374563", activeforeground="white")
         menu.add_command(label="Открыть настройки", command=self._open_settings)
         menu.add_separator()
         menu.add_command(label="Очистить экран", command=self._clear_screen)
         menu.add_command(label="Показать историю", command=self._show_history)
         settings.configure(menu=menu)
 
-        self.settings_window = tk.Toplevel(self.root)
+        self.settings_window = tk.Toplevel(self.root, background=background)
         self.settings_window.title("Настройки Лилы")
         self.settings_window.transient(self.root)
         self.settings_window.withdraw()
@@ -106,25 +118,25 @@ class LilaDesktopApp:
         self.memory_button.pack(side="left", padx=(8, 0))
         self.profile_button = ttk.Button(model_row, text="Профиль", command=self._load_profile, state="disabled")
         self.profile_button.pack(side="left", padx=(8, 0))
-        self.speech_button = ttk.Button(model_row, text="Озвучить ответ", command=self._speak_answer, state="disabled")
-        self.speech_button.pack(side="left", padx=(8, 0))
-
         self.transcript = ScrolledText(
             self.root, wrap="word", state="disabled", font=("Segoe UI", 11),
-            background="#ffffff", foreground="#243047", borderwidth=0, padx=18, pady=16,
+            background=panel, foreground=text, selectbackground="#5060d0",
+            selectforeground="white", borderwidth=0, padx=18, pady=16,
             spacing1=2, spacing3=2,
         )
-        self.transcript.tag_configure("speaker", foreground="#394aba", font=("Segoe UI", 10, "bold"))
-        self.transcript.pack(fill="both", expand=True, padx=20, pady=6)
+        self.transcript.tag_configure("speaker", foreground="#aab5ff", font=("Segoe UI", 10, "bold"))
+        self.transcript.grid(row=1, column=0, sticky="nsew", padx=20, pady=6)
         input_row = ttk.Frame(self.root)
-        input_row.pack(fill="x", padx=20, pady=(8, 18))
+        input_row.grid(row=2, column=0, sticky="ew", padx=20, pady=(8, 18))
+        action_row = ttk.Frame(input_row)
+        action_row.pack(side="bottom", fill="x", pady=(8, 0))
         self.message = tk.StringVar()
         self.message_entry = ttk.Entry(input_row, textvariable=self.message, state="disabled")
-        self.message_entry.pack(side="left", fill="x", expand=True)
+        self.message_entry.pack(fill="x")
         self.message_entry.bind("<Return>", lambda _event: self._send())
-        self.send_button = ttk.Button(input_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
-        self.send_button.pack(side="left", padx=(8, 0))
-        self.retry_button = ttk.Button(input_row, text="Повторить", command=self._retry, state="disabled")
+        self.send_button = ttk.Button(action_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
+        self.send_button.pack(side="right")
+        self.retry_button = ttk.Button(action_row, text="Повторить", command=self._retry, state="disabled")
         speech_row = ttk.Frame(self.settings_window)
         speech_row.pack(fill="x", padx=12, pady=(6, 14))
         ttk.Label(speech_row, text="Распознавание:").pack(side="left")
@@ -135,8 +147,12 @@ class LilaDesktopApp:
             state="readonly" if _HAS_STT_CHOICES else "disabled", width=18,
         )
         self.stt_picker.pack(side="left", padx=(4, 0))
-        self.dictation_button = ttk.Button(input_row, text="Микрофон", command=self._dictate)
-        self.dictation_button.pack(side="left", padx=(8, 0))
+        self.dictation_button = ttk.Button(action_row, text="Микрофон", command=self._dictate)
+        self.dictation_button.pack(side="right", padx=(0, 8))
+        self.speech_button = ttk.Button(
+            action_row, text="Озвучить ответ", command=self._speak_answer, state="disabled",
+        )
+        self.speech_button.pack(side="left")
 
     def _open_settings(self) -> None:
         self.settings_window.deiconify()
