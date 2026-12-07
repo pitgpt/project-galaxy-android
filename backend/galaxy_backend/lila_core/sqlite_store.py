@@ -37,6 +37,7 @@ from .memory import (
     IdempotencyKeyConflict,
     IdempotentTurnInProgress,
     MemoryEvidence,
+    MemoryKind,
     MemoryMetadata,
     MemorySnippet,
     MemoryState,
@@ -1526,7 +1527,7 @@ class SqliteLilaStore:
         normalized = normalize_memory_content(content)
         if not normalized:
             return
-        memory_id = self._captured_memory_id(owner_key, normalized)
+        memory_id = self._captured_memory_id(owner_key, normalized, kind)
         memory_key = self._resource_key("memory", memory_id, 128)
         if connection.execute(
             "SELECT 1 FROM lila_memory_exclusions WHERE owner_key=? AND memory_key=?",
@@ -1564,14 +1565,17 @@ class SqliteLilaStore:
             self._mark_preference_conflicts(connection, owner_key, memory_id, normalized)
             if kind == "preference" else ()
         )
+        claim_state, claim_links = self._resolve_matching_claim(
+            connection, owner_key, memory_id, normalized, kind
+        )
         memory = MemorySnippet(
             memory_id=memory_id,
             content=content,
-            state="disputed" if conflicts else None,
-            related_memory_ids=conflicts or None,
+            state="disputed" if conflicts else claim_state,
+            related_memory_ids=conflicts or claim_links or None,
             metadata=MemoryMetadata(
                 kind=kind, layer=layer, subject=content[:256], observed_at_ms=row["created_at_ms"],
-                confidence=1.0, evidence=(source,),
+                confidence=0.5 if kind == "hypothesis" else 1.0, evidence=(source,),
             ),
         )
         nonce, ciphertext = self._encrypt(
@@ -1590,10 +1594,44 @@ class SqliteLilaStore:
                 ((owner_key, memory_key, term) for term in (self._term_keys(owner_key, content) or ("",))),
             )
 
-    def _captured_memory_id(self, owner_key: str, normalized: str) -> str:
+    def _captured_memory_id(
+        self, owner_key: str, normalized: str, kind: MemoryKind = "preference"
+    ) -> str:
+        material = f"{kind}:{normalized}" if kind in ("fact", "hypothesis") else normalized
         return "recalled-" + hmac.digest(
-            self._index_key, f"{owner_key}:capture:{normalized}".encode("utf-8"), "sha256"
+            self._index_key, f"{owner_key}:capture:{material}".encode("utf-8"), "sha256"
         ).hex()
+
+    def _resolve_matching_claim(
+        self, connection: sqlite3.Connection, owner_key: str, memory_id: str,
+        normalized: str, kind: MemoryKind,
+    ) -> tuple[MemoryState | None, tuple[str, ...]]:
+        if kind not in ("fact", "hypothesis"):
+            return None, ()
+        counterpart_kind = "hypothesis" if kind == "fact" else "fact"
+        counterpart_id = self._captured_memory_id(owner_key, normalized, counterpart_kind)
+        key = self._resource_key("memory", counterpart_id, 128)
+        row = connection.execute(
+            "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+            (owner_key, key),
+        ).fetchone()
+        if row is None:
+            return None, ()
+        counterpart = self._decode_memory(owner_key, key, *row)
+        if (
+            counterpart.metadata is None or counterpart.metadata.kind != counterpart_kind
+            or counterpart.state not in (None, "active")
+            or normalize_memory_content(counterpart.content) != normalized
+        ):
+            return None, ()
+        if kind == "hypothesis":
+            return "superseded", (counterpart_id,)
+        self._archive_memory_revision(connection, owner_key, key, counterpart)
+        superseded = counterpart.model_copy(update={
+            "state": "superseded", "related_memory_ids": (memory_id,),
+        })
+        self._update_memory_payload(connection, owner_key, key, superseded)
+        return None, (counterpart_id,)
 
     def _mark_preference_conflicts(
         self, connection: sqlite3.Connection, owner_key: str, memory_id: str, normalized: str

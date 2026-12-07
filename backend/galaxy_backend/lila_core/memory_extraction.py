@@ -16,11 +16,15 @@ _PREFERENCE = re.compile(
     re.IGNORECASE,
 )
 _UNCERTAINTY = re.compile(
-    r"\b(?:maybe|perhaps|probably|if|возможно|наверное|вероятно|если)\b",
+    r"\b(?:maybe|perhaps|probably|might|if|возможно|наверное|вероятно|если)\b",
     re.IGNORECASE,
 )
 _LESSON = re.compile(
     r"(?:lesson learned|вывод на будущее|урок на будущее):[^\S\r\n]*([^\r\n]{1,1000})",
+    re.IGNORECASE,
+)
+_CLAIM = re.compile(
+    r"(confirmed fact|подтвержд[её]нный факт|hypothesis|гипотеза):[^\S\r\n]*([^\r\n]{1,1000})",
     re.IGNORECASE,
 )
 
@@ -38,6 +42,11 @@ def extract_user_memory(message: str) -> ExtractedMemory | None:
         content = request[1].strip()
         if not 1 <= len(content) <= 4000:
             return None
+    claim = _CLAIM.fullmatch(content)
+    if claim is not None and (claim_text := claim[2].strip()):
+        is_hypothesis = claim[1].casefold() in ("hypothesis", "гипотеза")
+        kind = "hypothesis" if is_hypothesis or _UNCERTAINTY.search(claim_text) else "fact"
+        return ExtractedMemory(claim_text, kind, "semantic")
     lesson = _LESSON.fullmatch(content)
     if lesson is not None and (lesson_text := lesson[1].strip()):
         return ExtractedMemory(lesson_text, "observation", "procedural")

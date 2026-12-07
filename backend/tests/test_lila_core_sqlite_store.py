@@ -113,6 +113,30 @@ def test_ordinary_stable_preferences_are_captured_without_inventing_facts(tmp_pa
         assert not run(store.search_relevant_memories(principal_id="owner", query=query, limit=8))
 
 
+def test_user_confirmation_supersedes_an_identical_hypothesis_without_erasing_source(tmp_path):
+    store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
+    for chat, text in (
+        ("lab-hypothesis", "Hypothesis: The observatory shutter uses a copper spindle."),
+        ("lab-confirmation", "Confirmed fact: The observatory shutter uses a copper spindle."),
+    ):
+        run(store.append_turn(
+            principal_id="owner", conversation_id=chat, user_message=text, assistant_message="Understood.",
+        ))
+        current, = run(store.search_relevant_memories(principal_id="owner", query="copper spindle", limit=5))
+        if chat == "lab-hypothesis":
+            assert current.metadata.kind == "hypothesis"
+            original = current
+    assert current.metadata.kind == "fact"
+    assert current.metadata.evidence[0].conversation_id == "lab-confirmation"
+    superseded, = run(store.search_relevant_memories(
+        principal_id="owner", query="copper spindle", limit=5, state="superseded"
+    ))
+    assert superseded.memory_id == original.memory_id
+    assert superseded.metadata.evidence[0].conversation_id == "lab-hypothesis"
+    assert superseded.related_memory_ids == (current.memory_id,)
+    assert run(store.load_memory_revisions(principal_id="owner", memory_id=original.memory_id)) == (original,)
+
+
 def test_user_procedural_lessons_retain_the_original_evidence(tmp_path):
     store = SqliteLilaStore(tmp_path / "lila.sqlite3", KEY)
     for chat, lesson in (
