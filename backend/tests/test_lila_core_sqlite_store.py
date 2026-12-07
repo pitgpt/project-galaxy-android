@@ -569,6 +569,9 @@ def test_restore_applies_newer_memory_exclusions_without_changing_sources(tmp_pa
     snapshot.stage_restore(restore_path, exclusions_from=database_path)
     assert backup_path.read_bytes() == snapshot_bytes
     recovered = SqliteLilaStore(restore_path, KEY)
+    assert not run(recovered.load_recent_messages(
+        principal_id="owner", conversation_id="queued-in-backup", limit=1
+    ))
     assert not run(recovered.search_relevant_memories(principal_id="owner", query="observatories", limit=8))
     assert len(run(recovered.search_relevant_memories(principal_id="other", query="observatories", limit=8))) == 1
     for chat in ("old-chat", "queued-in-backup"):

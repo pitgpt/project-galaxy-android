@@ -896,8 +896,8 @@ class SqliteLilaStore:
         return await asyncio.to_thread(self._load_recent_sync, owner_key, conversation_key, limit)
 
     def _load_recent_sync(self, owner_key: str, conversation_key: str, limit: int) -> tuple[ConversationMessage, ...]:
-        connection = self._connect()
-        try:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
             rows = connection.execute(
                 "SELECT m.sequence, m.role, m.nonce, m.ciphertext FROM lila_messages AS m "
                 "WHERE m.owner_key=? AND m.conversation_key=? AND NOT EXISTS ("
@@ -906,11 +906,12 @@ class SqliteLilaStore:
                 ") ORDER BY m.sequence DESC LIMIT ?",
                 (owner_key, conversation_key, limit),
             ).fetchall()
-        finally:
-            connection.close()
+            excluded = self._find_deleted_memory_replays(connection, owner_key, conversation_key, rows)
         messages = []
         for row in reversed(rows):
             sequence = int(row["sequence"])
+            if sequence in excluded:
+                continue
             role = str(row["role"])
             plaintext = self._decrypt(
                 row["nonce"],
@@ -923,6 +924,48 @@ class SqliteLilaStore:
             except Exception:
                 raise LilaStoreIntegrityError("Stored Lila data failed validation") from None
         return tuple(messages)
+
+    def _find_deleted_memory_replays(
+        self, connection: sqlite3.Connection, owner_key: str, conversation_key: str, rows: list[sqlite3.Row],
+    ) -> set[int]:
+        if not rows or connection.execute(
+            "SELECT 1 FROM lila_memory_exclusions WHERE owner_key=? LIMIT 1", (owner_key,)
+        ).fetchone() is None:
+            return set()
+        # Inspect the preceding user message even if its assistant reply is
+        # the oldest entry and the user message is outside the result window.
+        source_sequences = {
+            row["sequence"] if row["role"] == "user" else row["sequence"] - 1
+            for row in rows
+        }
+        placeholders = ",".join("?" for _ in source_sequences)
+        candidates: dict[str, set[int]] = {}
+        for sequence, nonce, ciphertext in connection.execute(
+            "SELECT sequence, nonce, ciphertext FROM lila_messages "
+            f"WHERE owner_key=? AND conversation_key=? AND role='user' AND sequence IN ({placeholders})",
+            (owner_key, conversation_key, *source_sequences),
+        ):
+            content = self._decrypt(
+                nonce, ciphertext, self._aad("message", owner_key, conversation_key, f"{sequence}:user")
+            ).decode("utf-8")
+            extracted = extract_user_memory(content)
+            if extracted is None:
+                continue
+            normalized = normalize_memory_content(extracted.content)
+            if normalized:
+                memory_id = self._captured_memory_id(owner_key, normalized, extracted.kind)
+                key = self._resource_key("memory", memory_id, 128)
+                candidates.setdefault(key, set()).update((sequence, sequence + 1))
+        if not candidates:
+            return set()
+        placeholders = ",".join("?" for _ in candidates)
+        return {
+            sequence for (key,) in connection.execute(
+                f"SELECT memory_key FROM lila_memory_exclusions WHERE owner_key=? AND memory_key IN ({placeholders})",
+                (owner_key, *candidates),
+            )
+            for sequence in candidates[key]
+        }
 
     async def load_conversation_page(
         self,

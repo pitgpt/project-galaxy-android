@@ -123,8 +123,9 @@ carries forward the exclusions for the associated conversation turns.
 
 Deleting a memory excludes its recorded source turns from future model context,
 including the paired replies and references preserved in revisions. Original
-messages remain visible in the owner's conversation history. The queue applies
-the same exclusion to recurrences it recognizes by the deleted memory ID.
+messages remain visible in the owner's conversation history. Both the inference
+history reader and the memory queue suppress exact recurrences recognized by
+the deleted memory ID, including turns whose queue jobs are still pending.
 Independent paraphrases in other messages are outside this source-based rule.
 
 Without a newer exclusion ledger, recovery reflects the chosen backup's point
