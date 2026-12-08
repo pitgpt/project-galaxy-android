@@ -16,6 +16,7 @@ import json
 import os
 import re
 import socket
+import sys
 import sqlite3
 from threading import Event, Thread
 import time
@@ -40,6 +41,7 @@ from galaxy_backend.lila_core.provider_registry import (
 )
 from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 from galaxy_backend.main import create_app
+from galaxy_backend.local_auth import LocalTokenStore
 
 
 STORE_KEY = bytes.fromhex(
@@ -442,6 +444,166 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
         )
     assert original.status_code == 200
     assert [item["content"] for item in original.json()["messages"]] == [first_message, first["text"]]
+
+
+def test_identity_continuity_beats_history_only_and_memory_only(live_settings, signed_auth, loopback_only):
+    configure_auth, authorization = signed_auth
+    settings = configure_auth(replace(live_settings, lila_memory_maintenance_interval_seconds=0))
+    expected = {
+        "material": "cobalt glass",
+        "callsign": "velvet nadir",
+        "progress": "seven lenses",
+        "decision_outcome": "amber fasteners",
+        "selected_model_id": settings.lila_provider_model_id.casefold(),
+    }
+
+    with TestClient(create_app(settings=settings)) as client:
+        identity = client.get("/v1/lila/identity", headers=authorization()).json()
+        edited = client.put("/v1/lila/identity", headers=authorization(), json={
+            "expected_revision": identity["revision"],
+            "attributes": {"characteristics": ["Core callsign: Velvet Nadir"]},
+        })
+        assert edited.status_code == 200
+        edited = client.put("/v1/lila/continuity/state", headers=authorization(), json={"changes": [
+            {"record_id": "inventory", "expected_revision": 0, "value": {
+                "kind": "goal", "status": "active", "title": "Observatory inventory",
+                "scope": "Inspect the lenses", "progress": "Seven lenses",
+            }},
+            {"record_id": "fixture-decision", "expected_revision": 0, "value": {
+                "kind": "decision", "context": "Observatory inventory", "evaluation": "Compared two fixtures",
+                "intention": "Preserve the original fixture", "choice": "Use the existing mounting points",
+                "action": "Verified the corrected manifest", "result": "Amber fasteners", "goal_id": "inventory",
+            }},
+        ]})
+        assert edited.status_code == 200
+        saved = client.put("/v1/lila/memories/material", headers=authorization(), json={
+            "content": "The observatory inventory records cobalt glass as the beacon material.",
+        })
+        assert saved.status_code == 200
+
+    question = (
+        "Use Core reference and saved memory for the observatory inventory. Return a JSON object "
+        "with the keys material, callsign, progress, decision_outcome, selected_model_id. "
+        "Use the exact short values where available and UNKNOWN for unavailable fields."
+    )
+    results = {}
+    for mode, memory_limit, identity_budget in (
+        ("history", 0, 0), ("memory", settings.lila_memory_retrieval_limit, 0),
+        ("continuity", settings.lila_memory_retrieval_limit, settings.lila_identity_context_tokens),
+    ):
+        requests = []
+
+        async def capture(request):
+            if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+                requests.append(json.loads(request.content)["messages"])
+
+        app = create_app(settings=replace(
+            settings, lila_memory_retrieval_limit=memory_limit, lila_identity_context_tokens=identity_budget,
+        ))
+        with TestClient(app) as client:
+            app.state.lila_operator_http_client.event_hooks["request"].append(capture)
+            started = time.perf_counter()
+            completed = _completed_stream(client.post(
+                "/v1/lila/turns/stream", headers={**authorization(), "Idempotency-Key": str(uuid4())},
+                json={"conversation_id": f"benchmark-{mode}", "message": question},
+            ))
+            elapsed = time.perf_counter() - started
+        assert len(requests) == 1
+        match = re.search(r"\{[^{}]+\}", completed["text"], flags=re.DOTALL)
+        values = json.loads(match[0]) if match else {}
+        normalized = {
+            key: re.sub(r"[\u2010\u2011\u2012\u2013\u2212]", "-", " ".join(str(value).casefold().split()))
+            for key, value in values.items()
+        }
+        results[mode] = {
+            "score": sum(normalized.get(key) == value for key, value in expected.items()),
+            "bytes": sum(len(message["content"].encode("utf-8")) for message in requests[0]),
+            "seconds": round(elapsed, 2),
+        }
+    print(json.dumps(results, sort_keys=True))
+    assert results["memory"]["score"] >= results["history"]["score"] + 1
+    assert results["continuity"]["score"] >= 4
+    assert results["continuity"]["score"] >= results["memory"]["score"] + 2
+    assert results["continuity"]["bytes"] - results["memory"]["bytes"] <= settings.lila_identity_context_tokens
+
+
+def test_installed_windows_desktop_recovers_identity_in_a_new_chat(
+    live_settings, loopback_only, tmp_path, monkeypatch,
+):
+    desktop_root = os.getenv("LILA_TEST_WINDOWS_DESKTOP_ROOT")
+    if sys.platform != "win32" or not desktop_root:
+        pytest.skip("Set LILA_TEST_WINDOWS_DESKTOP_ROOT to an installed Windows Desktop release")
+    monkeypatch.syspath_prepend(desktop_root)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    import tkinter as tk
+    from desktop.lila_windows import app as desktop
+
+    auth_path = tmp_path / "synthetic-auth.sqlite3"
+    _, token = LocalTokenStore(auth_path).issue("desktop-fixture", ttl_seconds=300, new_database=True)
+    settings = replace(
+        live_settings, lila_local_auth_database_path=str(auth_path), lila_memory_maintenance_interval_seconds=0,
+    )
+    monkeypatch.setattr(desktop, "load_desktop_token", lambda: None)
+    assert str(desktop.__file__).casefold().startswith(desktop_root.casefold())
+
+    def wait_for(predicate, timeout, pump=lambda: None):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pump()
+            if predicate():
+                return
+            time.sleep(0.03)
+        pytest.fail("The Windows Desktop continuity scenario timed out")
+
+    errors = []
+    monkeypatch.setattr(desktop.messagebox, "showerror", lambda title, detail: errors.append(title))
+    with closing(socket.socket()) as listener:
+        listener.bind(("127.0.0.1", 0))
+        base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(create_app(settings=settings), lifespan="on", access_log=False))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            wait_for(lambda: server.started, timeout=10)
+            with httpx.Client(base_url=base_url, headers={"Authorization": f"Bearer {token}"}, trust_env=False) as api:
+                identity = api.get("/v1/lila/identity").raise_for_status().json()
+                api.put("/v1/lila/identity", json={
+                    "expected_revision": identity["revision"],
+                    "attributes": {"characteristics": ["Core callsign: Quartz Finch"]},
+                }).raise_for_status()
+                api.put("/v1/lila/continuity/state", json={"changes": [{
+                    "record_id": "observatory", "expected_revision": 0, "value": {
+                        "kind": "goal", "status": "active", "title": "Observatory catalog",
+                        "scope": "Catalog progress", "progress": "Three lenses checked",
+                    },
+                }]}).raise_for_status()
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    app = desktop.LilaDesktopApp(root)
+                    app.core_url.set(base_url)
+                    app.local_token.set(token)
+                    app._connect()
+                    wait_for(lambda: (app.client is not None and not app.operation_busy) or errors, 10, pump=root.update)
+                    assert not errors
+                    original = app.conversation_id
+                    app.new_chat_button.invoke()
+                    assert app.conversation_id and app.conversation_id != original
+                    assert app.history == []
+                    app.message.set("Reply with your exact owner-approved callsign only.")
+                    app.send_button.invoke()
+                    wait_for(lambda: (not app.operation_busy and app.last_answer) or errors, 120, pump=root.update)
+                    assert not errors
+                    assert "quartz finch" in " ".join(app.last_answer.casefold().split())
+                    history = api.get(f"/v1/lila/conversations/{app.conversation_id}/messages").raise_for_status().json()
+                    assert history["messages"][-1]["model_id"] == settings.lila_provider_model_id
+                    assert history["messages"][-1]["content"] == app.last_answer
+                finally:
+                    root.destroy()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+    assert not thread.is_alive()
 
 
 def test_local_model_applies_a_procedural_memory_in_a_new_chat(live_settings, signed_auth):

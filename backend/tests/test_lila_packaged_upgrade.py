@@ -18,7 +18,7 @@ from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 
 data = Path(sys.argv[1])
 store = SqliteLilaStore(data / "original.sqlite3", bytes(range(32)))
-assert SqliteLilaStore._SCHEMA_VERSION == 7
+assert SqliteLilaStore._SCHEMA_VERSION == BASE_SCHEMA
 
 async def main():
     await store.append_turn(principal_id="owner", conversation_id="old-chat",
@@ -37,7 +37,7 @@ async def main():
     await store.backup_to(data / "before-upgrade.sqlite3")
 
 asyncio.run(main())
-assert SqliteLilaStore(data / "before-upgrade.sqlite3", bytes(range(32))).verify_backup() == 7
+assert SqliteLilaStore(data / "before-upgrade.sqlite3", bytes(range(32))).verify_backup() == BASE_SCHEMA
 """
 
 _CANDIDATE_REHEARSAL = """
@@ -53,7 +53,7 @@ from galaxy_backend.main import create_app
 data = Path(sys.argv[1])
 key = bytes(range(32))
 backup = SqliteLilaStore(data / "before-upgrade.sqlite3", key)
-assert backup.stage_restore(data / "candidate.sqlite3") == 7
+assert backup.stage_restore(data / "candidate.sqlite3") == BASE_SCHEMA
 auth_path = data / "candidate-auth.sqlite3"
 _, token = LocalTokenStore(auth_path).issue("owner", ttl_seconds=300, new_database=True)
 settings = Settings(
@@ -78,11 +78,22 @@ with TestClient(create_app(settings=settings)) as client:
     assert client.put("/v1/lila/memories/legacy", headers=headers, json={"content": "Updated record"}).status_code == 200
     revisions = client.get("/v1/lila/memories/legacy/revisions", headers=headers).json()["revisions"]
     assert revisions[0]["content"] == record["content"]
+    identity = client.get("/v1/lila/identity", headers=headers).raise_for_status().json()
+    goal = client.put("/v1/lila/continuity/state", headers=headers, json={"changes": [{
+        "record_id": "migration", "expected_revision": 0, "value": {
+            "kind": "goal", "status": "active", "title": "Verify migration", "scope": "Synthetic test data",
+        },
+    }]}).raise_for_status().json()[0]
     asyncio.run(store.backup_to(data / "after-upgrade.sqlite3"))
 
-assert backup.verify_backup() == 7
-assert SqliteLilaStore(data / "after-upgrade.sqlite3", key).verify_backup() == SqliteLilaStore._SCHEMA_VERSION
-print(f"Verified migration 7 -> {SqliteLilaStore._SCHEMA_VERSION}")
+assert backup.verify_backup() == BASE_SCHEMA
+candidate_backup = SqliteLilaStore(data / "after-upgrade.sqlite3", key)
+assert candidate_backup.stage_restore(data / "after-restore.sqlite3") == SqliteLilaStore._SCHEMA_VERSION
+restored = SqliteLilaStore(data / "after-restore.sqlite3", key)
+assert asyncio.run(restored.get_identity("owner")).model_dump(mode="json") == identity
+assert asyncio.run(restored.get_continuity_record("owner", "migration")).model_dump(mode="json") == goal
+assert asyncio.run(restored.get_memory(principal_id="owner", memory_id="legacy")).content == "Updated record"
+print(f"Verified migration {BASE_SCHEMA} -> {SqliteLilaStore._SCHEMA_VERSION} and restored identity, goal and memory")
 """
 
 _BASE_ROLLBACK = """
@@ -95,7 +106,7 @@ from galaxy_backend.local_auth import LocalTokenStore
 data = Path(sys.argv[1])
 key = bytes(range(32))
 original = SqliteLilaStore(data / "before-upgrade.sqlite3", key)
-assert original.stage_restore(data / "rollback.sqlite3") == 7
+assert original.stage_restore(data / "rollback.sqlite3") == BASE_SCHEMA
 rollback = SqliteLilaStore(data / "rollback.sqlite3", key)
 rows = asyncio.run(rollback.search_relevant_memories(principal_id="owner", query="copper", limit=1))
 assert rows[0].content == "The owner prefers copper records."
@@ -112,11 +123,12 @@ def test_exported_windows_packages_upgrade_and_rollback(tmp_path):
     candidate = os.environ.get("LILA_TEST_CANDIDATE_PACKAGE_ROOT")
     if not baseline or not candidate:
         pytest.skip("Set both package roots to their extracted backend directories")
+    schema = int(os.environ.get("LILA_TEST_BASELINE_SCHEMA", "7"))
     for package, script in ((baseline, _BASE_FIXTURE), (candidate, _CANDIDATE_REHEARSAL), (baseline, _BASE_ROLLBACK)):
         package_root = Path(package).resolve(strict=True)
         assert (package_root / "galaxy_backend" / "__init__.py").is_file()
         result = subprocess.run(
-            [sys.executable, "-B", "-c", script, str(tmp_path)],
+            [sys.executable, "-B", "-c", f"BASE_SCHEMA = {schema}\n" + script, str(tmp_path)],
             cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(package_root)},
             timeout=30, check=False, capture_output=True, text=True,
         )

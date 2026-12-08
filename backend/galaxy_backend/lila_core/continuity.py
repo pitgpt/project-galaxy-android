@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contracts import LilaCharacterProfile
-from .identity import IdentityRevision
+from .identity import IdentityAttributes, IdentityRevision
 from .memory import MemoryEvidence, MemoryId
 
 
@@ -63,7 +63,29 @@ class Checkpoint(ContinuityValue):
     uncertainty: Summary | None = None
 
 
-ContinuityData = Annotated[SelfModelFact | Goal | Decision | Checkpoint, Field(discriminator="kind")]
+class IdentityProposalRequest(ContinuityValue):
+    expected_identity_revision: int = Field(ge=1)
+    attributes: IdentityAttributes
+    origin: Literal["owner", "model_hypothesis"]
+    rationale: Summary
+    evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=8)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    significance: Literal["minor", "material"]
+    lifetime: Literal["temporary", "persistent"]
+
+
+class IdentityProposal(IdentityProposalRequest):
+    kind: Literal["identity_proposal"] = "identity_proposal"
+    status: Literal["pending", "accepted", "rejected"] = "pending"
+
+
+class IdentityProposalReview(ContinuityValue):
+    accept: bool = Field(strict=True)
+
+
+ContinuityData = Annotated[
+    SelfModelFact | Goal | Decision | Checkpoint | IdentityProposal, Field(discriminator="kind"),
+]
 RevisionNumber = Annotated[int, Field(ge=0, le=2**63 - 1)]
 
 

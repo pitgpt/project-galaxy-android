@@ -31,6 +31,7 @@ class IdentityRevision(BaseModel):
     source: Literal["core_initialization", "owner"]
     attributes: IdentityAttributes
     restored_from_revision: int | None = Field(default=None, ge=1)
+    applied_proposal_id: str | None = Field(default=None, max_length=80)
 
     @model_validator(mode="after")
     def check_rollback_reference(self):
@@ -38,6 +39,10 @@ class IdentityRevision(BaseModel):
             self.source != "owner" or self.restored_from_revision >= self.revision
         ):
             raise ValueError("Invalid identity rollback reference")
+        if self.applied_proposal_id is not None and (
+            self.source != "owner" or self.restored_from_revision is not None
+        ):
+            raise ValueError("Invalid identity proposal reference")
         return self
 
 

@@ -1835,6 +1835,31 @@ def test_identity_api_versions_owner_edits_and_rollback(tmp_path):
         assert client.get(path + "/revisions/2", headers=owner).json() == updated.json()
 
 
+def test_identity_proposal_api_protects_reviews_and_stable_identity(tmp_path):
+    client, _ = make_client(tmp_path)
+    owner = auth()
+    path = "/v1/lila/identity"
+    data = {
+        "expected_identity_revision": 1, "origin": "model_hypothesis", "rationale": "Repeated behavior",
+        "attributes": {"communication_style": ["Ask a concise clarification"]},
+        "confidence": 0.8, "significance": "minor", "lifetime": "persistent",
+    }
+    with client:
+        assert client.post(path + "/proposals", json=data).status_code == 401
+        proposed = client.post(path + "/proposals", headers=owner, json=data)
+        assert proposed.status_code == 200
+        proposal = proposed.json()
+        assert client.get(path, headers=owner).json()["revision"] == 1
+        faked_review = {**proposal["value"], "status": "accepted"}
+        assert client.put("/v1/lila/continuity/state", headers=owner, json={"changes": [{
+            "record_id": proposal["record_id"], "expected_revision": 1, "value": faked_review,
+        }]}).status_code == 409
+        review = path + f"/proposals/{proposal['record_id']}/review"
+        assert client.post(review, headers=auth("b"), json={"accept": True}).status_code == 404
+        assert client.post(review, headers=owner, json={"accept": True}).status_code == 200
+        assert client.get(path, headers=owner).json()["applied_proposal_id"] == proposal["record_id"]
+
+
 def test_continuity_state_api_checks_owner_and_returns_record_revisions(tmp_path):
     client, _ = make_client(tmp_path)
     path = "/v1/lila/continuity/state"

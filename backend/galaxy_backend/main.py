@@ -36,7 +36,7 @@ from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
 from .lila_core.continuity import (
     ContinuityConflict, ContinuityRevision, ContinuityTransition,
-    RuntimeSelfModel, SelfModelFact, SelfModelSnapshot,
+    IdentityProposalRequest, IdentityProposalReview, RuntimeSelfModel, SelfModelFact, SelfModelSnapshot,
 )
 from .lila_core.embeddings import OpenAICompatibleEmbeddingAdapter
 from .lila_core.identity import (
@@ -1691,6 +1691,35 @@ def create_app(
             raise HTTPException(404, "Lila identity revision not found") from None
         except IdentityVersionConflict:
             raise HTTPException(409, "Lila identity revision has changed") from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity is temporarily unavailable") from None
+
+    @app.post("/v1/lila/identity/proposals", response_model=ContinuityRevision)
+    async def propose_lila_identity(
+        proposal: IdentityProposalRequest, request: Request, user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.propose_identity(user_id, proposal)
+        except (ContinuityConflict, IdentityVersionConflict) as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity is temporarily unavailable") from None
+
+    @app.post("/v1/lila/identity/proposals/{record_id}/review", response_model=ContinuityRevision)
+    async def review_lila_identity_proposal(
+        record_id: Annotated[str, Path(pattern=r"^proposal-[a-f0-9]{32}$")],
+        review: IdentityProposalReview,
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.review_identity_proposal(user_id, record_id, accept=review.accept)
+        except LookupError:
+            raise HTTPException(404, "Lila identity proposal not found") from None
+        except (ContinuityConflict, IdentityVersionConflict) as exc:
+            raise HTTPException(409, str(exc)) from None
         except (OSError, sqlite3.Error, ValueError, RuntimeError):
             raise HTTPException(503, "Lila identity is temporarily unavailable") from None
 

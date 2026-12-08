@@ -36,7 +36,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .contracts import CoreTurnResponse, LilaCharacterProfile
 from .continuity import (
     Checkpoint, ContinuityChange, ContinuityConflict, ContinuityRevision, Decision, Goal,
-    RuntimeSelfModel, SelfModelSnapshot,
+    IdentityProposal, IdentityProposalRequest,
+    RuntimeSelfModel, SelfModelFact, SelfModelSnapshot,
 )
 from .embeddings import validate_embedding_vectors
 from .identity import IdentityAttributes, IdentityRevision, IdentityRevisionNotFound, IdentityVersionConflict
@@ -625,6 +626,15 @@ class SqliteLilaStore:
                             raise LilaStoreIntegrityError("Snapshot identity has no first revision")
                     elif revision != previous.revision + 1 or record.identity_id != previous.identity_id:
                         raise LilaStoreIntegrityError("Snapshot identity revision history is inconsistent")
+                    if record.applied_proposal_id is not None:
+                        approved = self._read_continuity_record(snapshot, owner, record.applied_proposal_id)
+                        if (
+                            approved is None or not isinstance(approved.value, IdentityProposal)
+                            or approved.value.status != "accepted" or approved.value.lifetime != "persistent"
+                            or approved.value.expected_identity_revision != revision - 1
+                            or approved.value.attributes != record.attributes
+                        ):
+                            raise LilaStoreIntegrityError("Snapshot identity proposal approval is inconsistent")
                     previous_owner, previous = owner, record
             if "lila_continuity_revisions" in tables:
                 previous_key = None
@@ -3070,7 +3080,9 @@ class SqliteLilaStore:
         return self._resource_key("continuity_context", f"{owner}:{kind}", 100)
 
     def _continuity_record_context_key(self, owner: str, record: ContinuityRevision) -> str | None:
-        if isinstance(record.value, Goal) and record.value.status != "active":
+        if isinstance(record.value, IdentityProposal) or (
+            isinstance(record.value, Goal) and record.value.status != "active"
+        ):
             return None
         return self._continuity_context_key(owner, record.value.kind)
 
@@ -3163,6 +3175,8 @@ class SqliteLilaStore:
         changes = tuple(changes)
         if not 1 <= len(changes) <= 16 or len({change.record_id for change in changes}) != len(changes):
             raise ValueError("Continuity transitions require 1 to 16 distinct record identifiers")
+        if any(isinstance(change.value, IdentityProposal) for change in changes):
+            raise ContinuityConflict("Identity proposals use the protected review workflow")
         await self.initialize()
         return await asyncio.to_thread(self._update_continuity_sync, self._owner_key(principal_id), changes)
 
@@ -3206,21 +3220,101 @@ class SqliteLilaStore:
                         record_id=change.record_id, revision=change.expected_revision + 1,
                         value=change.value, recorded_at_ms=recorded_at_ms,
                     )
-                    key = self._resource_key("continuity", record.record_id, 80)
-                    context_key = self._continuity_record_context_key(owner, record)
-                    nonce, ciphertext = self._encrypt(
-                        record.model_dump_json().encode("utf-8"),
-                        self._aad("continuity", owner, key, str(record.revision)),
-                    )
-                    connection.execute(
-                        "INSERT INTO lila_continuity_revisions "
-                        "(owner_key, record_key, revision, context_key, recorded_at_ms, nonce, ciphertext) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (owner, key, record.revision, context_key, record.recorded_at_ms, nonce, ciphertext),
-                    )
+                    self._write_continuity_revision(connection, owner, record)
                     records.append(record)
                 self._validate_continuity_links(connection, owner, records)
         return tuple(records)
+
+    def _write_continuity_revision(
+        self, connection: sqlite3.Connection, owner: str, record: ContinuityRevision,
+    ) -> None:
+        key = self._resource_key("continuity", record.record_id, 80)
+        nonce, ciphertext = self._encrypt(
+            record.model_dump_json().encode("utf-8"), self._aad("continuity", owner, key, str(record.revision)),
+        )
+        connection.execute(
+            "INSERT INTO lila_continuity_revisions "
+            "(owner_key, record_key, revision, context_key, recorded_at_ms, nonce, ciphertext) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (owner, key, record.revision, self._continuity_record_context_key(owner, record),
+             record.recorded_at_ms, nonce, ciphertext),
+        )
+
+    async def propose_identity(self, principal_id: str, proposal: IdentityProposalRequest) -> ContinuityRevision:
+        await self.get_identity(principal_id)
+        return await asyncio.to_thread(self._propose_identity_sync, self._owner_key(principal_id), proposal)
+
+    def _propose_identity_sync(self, owner: str, proposal: IdentityProposalRequest) -> ContinuityRevision:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                identity = self._read_identity(connection, owner)
+                if identity is None or identity.revision != proposal.expected_identity_revision:
+                    raise IdentityVersionConflict("Identity revision has changed")
+                if identity.attributes == proposal.attributes:
+                    raise ContinuityConflict("Proposal does not change the identity")
+                self._validate_continuity_evidence(connection, owner, proposal.evidence)
+                record = ContinuityRevision(
+                    record_id=f"proposal-{uuid4().hex}", revision=1,
+                    recorded_at_ms=time.time_ns() // 1_000_000,
+                    value=IdentityProposal(**proposal.model_dump()),
+                )
+                self._write_continuity_revision(connection, owner, record)
+                return record
+
+    async def review_identity_proposal(
+        self, principal_id: str, record_id: str, *, accept: bool,
+    ) -> ContinuityRevision:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._review_identity_proposal_sync, self._owner_key(principal_id), record_id, accept,
+        )
+
+    def _review_identity_proposal_sync(
+        self, owner: str, record_id: str, accept: bool,
+    ) -> ContinuityRevision:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                record = self._read_continuity_record(connection, owner, record_id)
+                if record is None or not isinstance(record.value, IdentityProposal):
+                    raise LookupError("Identity proposal not found")
+                proposal = record.value
+                reviewed_status = "accepted" if accept else "rejected"
+                if proposal.status == reviewed_status:
+                    return record
+                if proposal.status != "pending":
+                    raise ContinuityConflict("Identity proposal has already been reviewed")
+                now = time.time_ns() // 1_000_000
+                if accept:
+                    if proposal.lifetime != "persistent":
+                        raise ContinuityConflict("Temporary proposals cannot update stable identity")
+                    identity = self._read_identity(connection, owner)
+                    if identity is None or identity.revision != proposal.expected_identity_revision:
+                        raise IdentityVersionConflict("Identity revision has changed")
+                    self._validate_continuity_evidence(connection, owner, proposal.evidence)
+                    self._write_identity(connection, owner, IdentityRevision(
+                        identity_id=identity.identity_id, revision=identity.revision + 1,
+                        recorded_at_ms=now, source="owner", applied_proposal_id=record.record_id,
+                        attributes=proposal.attributes,
+                    ))
+                revision = ContinuityRevision(
+                    record_id=record_id, revision=record.revision + 1, recorded_at_ms=now,
+                    value=proposal.model_copy(update={"status": reviewed_status}),
+                )
+                self._write_continuity_revision(connection, owner, revision)
+                return revision
+
+    def _validate_continuity_evidence(
+        self, connection: sqlite3.Connection, owner: str, evidence: Sequence[MemoryEvidence],
+    ) -> None:
+        for reference in evidence:
+            key = self._resource_key("conversation", reference.conversation_id, 128)
+            if reference.sequence > 2**63 - 1 or connection.execute(
+                "SELECT 1 FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=?",
+                (owner, key, reference.sequence),
+            ).fetchone() is None:
+                raise ContinuityConflict("Continuity evidence must reference this owner's committed history")
 
     def _validate_continuity_links(
         self, connection: sqlite3.Connection, owner: str, records: Sequence[ContinuityRevision],
@@ -3232,6 +3326,8 @@ class SqliteLilaStore:
                 if goal is None or not isinstance(goal.value, Goal) or goal.value.status != "active":
                     raise ContinuityConflict("Checkpoint refers to a goal that is not active")
         for record in records:
+            if isinstance(record.value, (Decision, SelfModelFact)):
+                self._validate_continuity_evidence(connection, owner, record.value.evidence)
             if isinstance(record.value, Goal):
                 references = record.value.dependencies
             elif isinstance(record.value, Decision) and record.value.goal_id is not None:

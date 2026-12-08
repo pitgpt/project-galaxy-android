@@ -84,6 +84,42 @@ async def test_backup_verifies_identity_records_and_reopens(tmp_path):
         await store.backup_to(tmp_path / "corrupt.sqlite3")
 
 
+@pytest.mark.asyncio
+async def test_proposed_identity_requires_owner_review_and_compare_and_swap(tmp_path):
+    from galaxy_backend.lila_core.continuity import IdentityProposalRequest
+
+    path = tmp_path / "core.sqlite3"
+    store = SqliteLilaStore(path, KEY)
+    initial = await store.get_identity("owner")
+    proposal = IdentityProposalRequest(
+        expected_identity_revision=initial.revision,
+        attributes=IdentityAttributes(characteristics=("Proposed trait",)),
+        origin="model_hypothesis", rationale="A repeated interaction suggests this trait",
+        confidence=0.8, significance="material", lifetime="persistent",
+    )
+    one = await store.propose_identity("owner", proposal)
+    two = await store.propose_identity("owner", proposal)
+    reopened = SqliteLilaStore(path, KEY)
+    assert await reopened.get_identity("owner") == initial
+    with pytest.raises(LookupError):
+        await reopened.review_identity_proposal("another", one.record_id, accept=True)
+    reviewed = await reopened.review_identity_proposal("owner", one.record_id, accept=True)
+    assert reviewed.value.status == "accepted"
+    version = await reopened.get_identity("owner")
+    assert version.attributes == proposal.attributes
+    assert version.applied_proposal_id == one.record_id
+    assert version.revision == initial.revision + 1
+    assert await reopened.review_identity_proposal("owner", one.record_id, accept=True) == reviewed
+    with pytest.raises(IdentityVersionConflict):
+        await reopened.review_identity_proposal("owner", two.record_id, accept=True)
+    assert (await reopened.get_continuity_record("owner", two.record_id)).value.status == "pending"
+    await reopened.backup_to(tmp_path / "verified.sqlite3")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM lila_continuity_revisions")
+    with pytest.raises(LilaStoreIntegrityError):
+        await reopened.backup_to(tmp_path / "missing-approval.sqlite3")
+
+
 def test_identity_context_prioritizes_relevant_fields_within_budget():
     relevant = "Обсерватория Меридиан"
     traits = ("Unrelated detail " + "x" * 170, relevant)
