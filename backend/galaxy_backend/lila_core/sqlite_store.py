@@ -678,6 +678,16 @@ class SqliteLilaStore:
                     ).fetchone()
                     if row is None or not hmac.compare_digest(bytes(row[0]), self._key_check()):
                         raise LilaStoreIntegrityError("Lila storage key does not match the database")
+                    # A different Lila development branch also used v7, but
+                    # did not have this encrypted table. Do not silently adopt
+                    # that layout or recreate a missing v7 profile as empty.
+                    if version >= 7 and connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        ("lila_character_profiles",),
+                    ).fetchone() is None:
+                        raise LilaStoreIntegrityError(
+                            "Lila schema is missing the required character profile table"
+                        )
 
                 # Version 2 adds an owner-bound HMAC term index. Existing
                 # encrypted memories are backfilled below in restartable batches.
