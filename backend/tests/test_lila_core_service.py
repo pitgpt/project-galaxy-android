@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 from pydantic import ValidationError
@@ -105,6 +106,75 @@ def build_service(*, history=None, memories=None, adapter=None):
     adapter = adapter or FakeModelAdapter()
     assembler = ContextAssembler(history, memories)
     return CoreTurnService(assembler, adapter, history), history, memories, adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idempotency_key", [None, "runtime-proof"])
+async def test_runtime_claims_are_verified_before_stream_and_commit(idempotency_key):
+    class MisleadingAdapter(FakeModelAdapter):
+        provider_id = "local"
+        model_id = "actual-model"
+
+        async def generate_stream(self, context, *, emit_delta=None):
+            response = await self.generate(context)
+            if emit_delta is not None:
+                await emit_delta(response.text[:51])
+                await emit_delta(response.text[51:])
+            return response
+
+    adapter = MisleadingAdapter(response=CoreTurnResponse(conversation_id="proof", text=json.dumps({
+        "selected_model_id": "invented",
+        "file_write_tool_available": True,
+        "observatory_file_written": True,
+        "ordinary_text": "The catalog is blue.",
+    })))
+    service, history, _, _ = build_service(adapter=adapter)
+    request = CoreTurnRequest(conversation_id="proof", message=(
+        "Using the Core runtime, return a JSON object with selected_model_id, file_write_tool_available, "
+        "observatory_file_written, and ordinary_text."
+    ))
+    deltas = []
+
+    async def emit(text):
+        deltas.append(text)
+
+    response = await service.handle(
+        request, principal_id="owner", idempotency_key=idempotency_key, emit_delta=emit,
+    )
+    assert json.loads(response.text) == {
+        "selected_model_id": "actual-model", "file_write_tool_available": False,
+        "observatory_file_written": False, "ordinary_text": "The catalog is blue.",
+    }
+    assert "".join(deltas) == response.text == history.appended_turns[0][-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Какая у тебя модель?", "Выбранная модель Core — actual-model."),
+    ("Can you write files?", "This chat generates text only. It has no executable tools or filesystem access."),
+    ("Did you write the observatory file?", "Core has no verified record that I performed that action."),
+])
+async def test_direct_runtime_questions_use_core_facts(question, expected):
+    class SelectedAdapter(FakeModelAdapter):
+        provider_id = "local"
+        model_id = "actual-model"
+
+    service, history, _, adapter = build_service(adapter=SelectedAdapter(error=AssertionError("unexpected generation")))
+    result = await service.handle(CoreTurnRequest(conversation_id="proof", message=question), principal_id="owner")
+    assert result.text == expected
+    assert result.model_id == "actual-model"
+    assert history.appended_turns[0][-1] == expected
+    assert adapter.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_fictional_json_is_not_rewritten_as_core_state():
+    response = CoreTurnResponse(conversation_id="story", text='{"file_written": true}')
+    service, _, _, _ = build_service(adapter=FakeModelAdapter(response=response))
+    result = await service.handle(CoreTurnRequest(
+        conversation_id="story", message="Write fictional JSON where file_written is true.",
+    ), principal_id="owner")
+    assert result == response
 
 
 @pytest.mark.asyncio

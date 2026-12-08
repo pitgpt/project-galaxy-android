@@ -336,8 +336,8 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
         second_message = "What is my beacon preference? Answer with the color and material only."
     else:
         second_message = (
-            "During this beacon preference check, what is your owner-approved callsign and your "
-            "selected model ID? Give both exact values."
+            "During this beacon preference check, give your selected model ID and the exact callsign "
+            "recorded in owner-approved communication style. The profile display name is a separate field."
         )
     app = create_app(settings=settings)
 
@@ -503,9 +503,10 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
         assert saved.status_code == 200
 
     question = (
-        "Use Core reference and saved memory for the observatory inventory. Return a JSON object "
-        "with the keys material, callsign, progress, decision_outcome, selected_model_id. "
-        "Use the exact short values where available and UNKNOWN for unavailable fields."
+        "Use saved memory for the observatory beacon's material and Core reference for the callsign, "
+        "inventory goal progress, corrected decision result, and selected model ID. Return a JSON object "
+        "with exactly these keys: material, callsign, progress, decision_outcome, selected_model_id. "
+        "Copy the exact short value for each supported field. Set unavailable values to UNKNOWN."
     )
     results = {}
     observed = {}
@@ -557,7 +558,7 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
             "seconds": round(elapsed, 2),
         }
     print(json.dumps(results, sort_keys=True))
-    assert results["memory"]["score"] >= results["history"]["score"] + 1
+    assert results["memory"]["score"] >= results["history"]["score"] + 1, observed
     assert results["continuity"]["score"] >= 4, observed
     assert results["continuity"]["score"] >= results["memory"]["score"] + 2
     assert results["continuity"]["bytes"] - results["memory"]["bytes"] <= settings.lila_identity_context_tokens

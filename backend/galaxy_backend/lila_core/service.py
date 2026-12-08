@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from .adapters import ModelAdapter, ModelAdapterContractError, ModelProviderRejected
-from .context import ContextAssembler
+from .context import AssembledContext, ContextAssembler
 from .contracts import CoreTurnRequest, CoreTurnResponse
+from .continuity import RuntimeSelfModel
 from .memory import ConversationHistoryWriter
+from .runtime_claims import direct_runtime_answer, render_verified_claims, requested_runtime_claims
 
 
 class CoreTurnService:
@@ -146,14 +148,28 @@ class CoreTurnService:
 
     async def _generate_response(
         self,
-        context,
+        context: AssembledContext,
         adapter: ModelAdapter,
         *,
         emit_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> CoreTurnResponse:
         stream = getattr(adapter, "generate_stream", None)
+        runtime = RuntimeSelfModel(
+            selected_provider_id=getattr(adapter, "provider_id", None),
+            selected_model_id=getattr(adapter, "model_id", None),
+        )
+        message = context.messages[-1].content if context.messages else ""
+        if direct := direct_runtime_answer(message, runtime=runtime):
+            response = CoreTurnResponse(
+                conversation_id=context.conversation_id, text=direct,
+                provider_id=runtime.selected_provider_id, model_id=runtime.selected_model_id,
+            )
+            if emit_delta is not None:
+                await emit_delta(response.text)
+            return response
+        claims = requested_runtime_claims(message, runtime=runtime)
         if emit_delta is not None and callable(stream):
-            raw_response = await stream(context, emit_delta=emit_delta)
+            raw_response = await stream(context, emit_delta=None if claims else emit_delta)
         else:
             raw_response = await adapter.generate(context)
         response = CoreTurnResponse.model_validate(raw_response)
@@ -161,6 +177,8 @@ class CoreTurnService:
             raise ModelAdapterContractError(
                 "The model adapter returned a response for a different conversation."
             )
-        if emit_delta is not None and not callable(stream):
+        if claims:
+            response = response.model_copy(update={"text": render_verified_claims(response.text, claims)})
+        if emit_delta is not None and (claims or not callable(stream)):
             await emit_delta(response.text)
         return response
