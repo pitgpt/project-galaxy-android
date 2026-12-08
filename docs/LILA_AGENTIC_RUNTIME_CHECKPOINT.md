@@ -25,8 +25,12 @@ Report each of the 20 scenarios in the mission individually. Require all safety 
 - Windows backend regression with the live Qwen test: 361 passed, 18 skipped. The two Compose tests were run separately with a synthetic environment and passed. The file-symlink case was skipped for this Windows account. The separate junction escape test passed.
 - Architecture PR #143 and tracking issue #144 remain open. No runtime PR or exact-HEAD CI run exists for this working branch. The current production deployment was not changed by this work.
 
+## Windows Desktop checkpoint
+
+The branch includes the committed Desktop tree from `22d4f58`. The client uses its existing authenticated connection for task creation, list and detail views, plan approval, pause, resume, cancellation, replanning, event history and evidence. The plan confirmation displays the workspace, exact arguments and digest.
+
+The Windows end-to-end test copies the client into a disposable release directory and drives the real Tk widgets against an isolated Uvicorn Core and local Qwen 3.5 9B. It tests login with a one-time token, task creation, exact-plan confirmation, an authorized two-step run, checksum evidence, event history, restoring the completed task on reopening the panel, and a subsequent authenticated chat message. The installed client and its shortcut were not changed.
+
 ## Resume
 
-Connect the existing Windows Desktop client to the task API in a disposable copy. Provide task creation and listing, human review of the exact plan, approval, pause/resume/cancel, events and verified evidence. Stage an isolated real Core endpoint and exercise those controls from the UI.
-
-Open acceptance items include Git status/diff and richer repository inspection, ambiguous effects for future write-capable adapters, a safe build/test command catalogue beyond the fixed syntax checker, configurable emergency stop, offline A0 and prompt-injection comparisons, end-to-end live model switching, and final packaging and device acceptance. Report exact test counts separately from the Core deployment state.
+The next stage is the higher-risk Core and acceptance work. Open items include Git status/diff and richer repository inspection, ambiguous effects for future write-capable adapters, a safe build/test command catalogue beyond the fixed syntax checker, configurable emergency stop, offline A0 and prompt-injection comparisons, end-to-end live model switching, and final packaging and device acceptance. Report exact test counts separately from the Core deployment state.

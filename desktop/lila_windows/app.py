@@ -17,6 +17,7 @@ from .voice import dictate
 from .playback import SpeechPlayback
 from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
+from .task_window import TaskWindow
 
 
 _HAS_STT_CHOICES = 'engine' in signature(dictate).parameters
@@ -32,6 +33,7 @@ class LilaDesktopApp:
         self.history_hidden = False
         self.events: queue.Queue = queue.Queue()
         self.client: LilaClient | None = None
+        self.tasks_window: TaskWindow | None = None
         self.conversation_id: str | None = None
         self.providers: list[dict] = []
         self.last_answer = ''
@@ -92,6 +94,8 @@ class LilaDesktopApp:
         ttk.Label(header, textvariable=self.status).pack(side="left", padx=14)
         settings = ttk.Menubutton(header, text="Настройки")
         settings.pack(side="right")
+        self.tasks_button = ttk.Button(header, text="Задачи", command=self._open_tasks, state="disabled")
+        self.tasks_button.pack(side="right", padx=(0, 8))
         menu = tk.Menu(settings, tearoff=False, background=panel, foreground=text,
                        activebackground="#374563", activeforeground="white")
         menu.add_command(label="Открыть настройки", command=self._open_settings)
@@ -187,6 +191,15 @@ class LilaDesktopApp:
         self.settings_window.deiconify()
         self.settings_window.lift()
         self.settings_window.after_idle(self._apply_dark_frame, self.settings_window)
+
+    def _open_tasks(self) -> None:
+        if self.client is None:
+            return
+        if self.tasks_window is not None and self.tasks_window.winfo_exists():
+            self.tasks_window.lift()
+            return
+        self.tasks_window = TaskWindow(self.root, self.client, self.conversation_id)
+        self.tasks_window.after_idle(self._apply_dark_frame, self.tasks_window)
 
     def _clear_screen(self) -> None:
         if self.operation_busy:
@@ -599,6 +612,8 @@ class LilaDesktopApp:
                 name = event[0]
                 if name == "connected":
                     _, client, conversation_id, providers, selection, history = event
+                    if self.tasks_window is not None and self.tasks_window.winfo_exists():
+                        self.tasks_window.destroy()
                     if (
                         not self.client or client.session != self.client.session
                         or client.settings.core_url != self.client.settings.core_url
@@ -619,6 +634,7 @@ class LilaDesktopApp:
                         self.model_choice.set("По умолчанию Core")
                     self.refresh_button.configure(state="normal")
                     self.memory_button.configure(state="normal")
+                    self.tasks_button.configure(state="normal")
                     self.model_picker.configure(state="normal" if providers else "disabled")
                     self.message_entry.configure(state="normal")
                     self.send_button.configure(state="normal")

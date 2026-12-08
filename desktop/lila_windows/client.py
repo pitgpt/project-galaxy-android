@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 MAX_JSON_BYTES = 1_048_576
 MAX_SSE_LINE_BYTES = 262_144
 CHARACTER_ID = "galaxy.default"
+TASKS_ROUTE = "/v1/lila/tasks"
+TASK_PAGE_SIZE = 20
 
 
 @dataclass(frozen=True)
@@ -224,7 +226,7 @@ class LilaClient:
             headers["Content-Type"] = "application/json"
         return urllib.request.Request(self.settings.core_url + path, data=body, headers=headers, method=method)
 
-    def _read_json(self, request, *, auth_error: bool = False) -> dict:
+    def _read_json(self, request, *, auth_error: bool = False, expected_type=dict):
         try:
             with self._opener(request, timeout=30) as response:
                 raw = response.read(MAX_JSON_BYTES + 1)
@@ -240,9 +242,54 @@ class LilaClient:
             value = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise LilaApiError(None, "Сервис вернул некорректный ответ.") from None
-        if not isinstance(value, dict):
+        if not isinstance(value, expected_type):
             raise LilaApiError(None, "Сервис вернул некорректный ответ.")
         return value
+
+    def list_task_workspaces(self) -> list[str]:
+        values = self._read_json(self._api_request("GET", f"{TASKS_ROUTE}/workspaces"), expected_type=list)
+        if len(values) > 8 or any(not isinstance(item, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", item)
+                                  for item in values):
+            raise LilaApiError(None, "Core вернул некорректный список рабочих областей.")
+        return values
+
+    def create_task(self, goal: dict, idempotency_key: str) -> dict:
+        request = self._api_request("POST", TASKS_ROUTE, goal)
+        request.add_header("Idempotency-Key", str(uuid.UUID(idempotency_key)))
+        return _task_snapshot(self._read_json(request))
+
+    def list_tasks(self, *, cursor: str | None = None) -> list[dict]:
+        query = {"limit": TASK_PAGE_SIZE}
+        if cursor is not None:
+            query["cursor"] = str(uuid.UUID(cursor))
+        return self._task_page(f"{TASKS_ROUTE}?{urllib.parse.urlencode(query)}")
+
+    def get_task(self, task_id: str) -> dict:
+        path = _task_path(task_id)
+        return _task_snapshot(self._read_json(self._api_request("GET", path)), task_id)
+
+    def list_task_events(self, task_id: str, *, after: int = 0) -> list[dict]:
+        return self._task_page(f"{_task_path(task_id)}/events?after={int(after)}&limit={TASK_PAGE_SIZE}", task_id)
+
+    def _task_page(self, path: str, task_id: str | None = None) -> list[dict]:
+        values = self._read_json(self._api_request("GET", path), expected_type=list)
+        if len(values) > TASK_PAGE_SIZE:
+            raise LilaApiError(None, "Core вернул слишком много записей.")
+        return [_task_snapshot(value, task_id) for value in values]
+
+    def review_task(self, task_id: str, revision: int, digest: str, decision: str, *, ttl_seconds: int = 120) -> dict:
+        if decision not in {"approve", "reject", "revoke"} or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Разрешение должно соответствовать показанному плану Core.")
+        request = self._api_request("POST", f"{_task_path(task_id)}/approvals", {
+            "revision": revision, "digest": digest, "decision": decision, "ttl_seconds": ttl_seconds,
+        })
+        return _task_snapshot(self._read_json(request), task_id)
+
+    def control_task(self, task_id: str, revision: int, action: str) -> dict:
+        if action not in {"pause", "resume", "cancel", "replan"}:
+            raise ValueError("Неизвестное действие с задачей.")
+        request = self._api_request("POST", f"{_task_path(task_id)}/{action}", {"revision": revision})
+        return _task_snapshot(self._read_json(request), task_id)
 
     def list_providers(self) -> list[dict]:
         value = self._read_json(self._api_request("GET", "/v1/lila/providers"))
@@ -417,6 +464,24 @@ class LilaClient:
                         raise LilaApiError(None, "Core вернул некорректный результат диалога.")
                     return result
         raise LilaApiError(None, "Поток завершился до подтверждения сохранённого ответа. Повтори отправку тем же ключом.")
+
+
+def _task_path(task_id: str) -> str:
+    return f"{TASKS_ROUTE}/{uuid.UUID(task_id)}"
+
+
+def _task_snapshot(value, task_id: str | None = None) -> dict:
+    if isinstance(value, dict):
+        identifier = value.get("task_id")
+        revision = value.get("revision")
+        try:
+            canonical = str(uuid.UUID(identifier)) if isinstance(identifier, str) else None
+        except ValueError:
+            canonical = None
+        if (canonical is not None and canonical == identifier and (task_id is None or canonical == task_id)
+                and type(revision) is int and revision > 0 and isinstance(value.get("state"), str)):
+            return value
+    raise LilaApiError(None, "Core вернул некорректную запись задачи.")
 
 
 def _error_detail(error: urllib.error.HTTPError) -> str:
