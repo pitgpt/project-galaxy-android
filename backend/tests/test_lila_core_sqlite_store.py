@@ -337,6 +337,10 @@ def test_forgotten_memory_sources_remain_in_history_but_leave_inference(tmp_path
     assert len(visible_history) == 4
     assert "cobalt glass" in visible_history[0].content
     assert len(run(reopened.load_recent_messages(principal_id="other", conversation_id="shared", limit=20))) == 4
+    for query in ("cobalt glass", "lantern"):
+        assert not run(reopened.search_relevant_memories(principal_id="owner", query=query, limit=8))
+        other_memory, = run(reopened.search_relevant_memories(principal_id="other", query=query, limit=8))
+        assert "cobalt glass" in other_memory.content
 
 
 def test_lexical_ties_prefer_exact_phrase_then_importance_and_confidence(tmp_path):

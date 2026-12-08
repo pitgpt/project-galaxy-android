@@ -64,7 +64,14 @@ class AssembledContext(BaseModel):
     def render_memory_message(self) -> str:
         return _render_memory_message(self.relevant_memories)
 
-    def apply_character_tone(self, system_prompt: str) -> str:
+    def render_system_message(self, system_prompt: str, *, includes_memory: bool) -> str:
+        if not includes_memory:
+            system_prompt += (
+                "\n\nNo saved memory excerpts are available for this turn. If the user "
+                "requests an answer based only on saved memory, report that saved memory "
+                "does not establish the answer. Use any unknown-answer format the user "
+                "requests. Do not substitute a plausible fact."
+            )
         guidance = {
             "warm": "Use a warm, conversational tone.",
             "concise": "Keep replies concise and direct.",

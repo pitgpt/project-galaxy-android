@@ -340,13 +340,14 @@ class OpenAICompatibleModelAdapter:
             response_body[:] = b"\0" * len(response_body)
 
     def _messages(self, context: AssembledContext) -> list[dict[str, str]]:
+        includes_memory = bool(context.relevant_memories and self._config.permits_retrieved_memory)
         messages: list[dict[str, str]] = [
             {
                 "role": "system",
-                "content": context.apply_character_tone(self._config.system_prompt),
+                "content": context.render_system_message(self._config.system_prompt, includes_memory=includes_memory),
             }
         ]
-        if context.relevant_memories and self._config.permits_retrieved_memory:
+        if includes_memory:
             messages.append({"role": "user", "content": context.render_memory_message()})
         messages.extend(
             {"role": item.role, "content": item.content}

@@ -33,6 +33,23 @@ An upsert can set `related_memory_ids` to existing record IDs from the same owne
 
 ## Windows two-model acceptance
 
+The table maps the 12 mission scenarios to their current evidence. Store and prompt tests verify those boundaries directly. The live-model and Desktop cases cover the inference and client boundaries.
+
+| Scenario | Evidence and scope |
+|---|---|
+| 1. Recall across conversations | Two-model restoration test and the installed Desktop's two-chat Send run on the working Core. |
+| 2. Recover older evidence | `test_real_local_semantic_model_recalls_older_paraphrased_memory` retrieves evidence outside the recent-memory window without a lexical match. |
+| 3. Correct an old fact | `test_memory_corrections_preserve_owner_scoped_revisions` checks provenance and revision history at the store boundary. |
+| 4. Separate confirmed facts from hypotheses | `test_user_confirmation_supersedes_an_identical_hypothesis_without_erasing_source` checks promotion and source preservation. `test_model_input_distinguishes_hypotheses_from_user_confirmed_facts` checks the resulting prompt representation. |
+| 5. Reuse a procedural lesson | The live Qwen checklist case compares a new task with and without the original lesson. |
+| 6. Restart and preserve memory | The cross-session restoration case reopens the store in a fresh Core instance with a queued memory job. |
+| 7. Switch models and retain profile | The cross-session restoration case checks GPT-OSS and Qwen request model IDs, the preserved profile and the tone applied to both requests. |
+| 8. Work with Internet disabled | The Core test process passes with non-loopback connections and DNS blocked. The Windows Desktop run with Internet disconnected is pending. |
+| 9. Isolate owners | Owner-scoped store and API checks plus the live test's request inspection for a second owner's decoy. |
+| 10. Back up, restore and migrate | The packaged Windows schema 7 to 15 rehearsal verifies migration and rollback. The working service created and verified its pre-upgrade backup. |
+| 11. Forget deleted sources | The two-model test inspects same-chat and cross-chat provider requests and verifies that the owner can still read original history. One live batch failed before an isolated rerun passed. |
+| 12. Improve on conversation history | The fixed-corpus retrieval benchmark and paired real-model comparison cover evidence recall, provenance, answer recall, tokens and latency. |
+
 The `cross-session-memory` case in `backend/tests/test_lila_core_configured_local_provider_e2e.py` uses real local models with an isolated Core store and loopback authentication. It captures a memory through a streamed GPT-OSS turn, backs up the store with the memory job pending, restores it, and asks Qwen to recall the value in a new conversation. It checks the answer, source sequence, owner isolation, model IDs, and persisted conversation history.
 
 Run from the backend directory with `LILA_LIVE_LOCAL_BASE_URL=http://127.0.0.1:1234/v1`, `LILA_LIVE_LOCAL_MODEL_ID=gpt-oss-20b`, `LILA_LIVE_LOCAL_SECOND_MODEL_ID=qwen3.5-9b`, and `LILA_LOCAL_REASONING_OFF_MODEL_ID=qwen3.5-9b`. The Windows run passed in 31.77 seconds with these settings. The preceding run with Qwen reasoning enabled reached the second model and ended with provider HTTP 503. The test only uses loopback endpoints. It does not change Windows network state or exercise the Desktop UI.
@@ -69,6 +86,20 @@ The Windows rehearsal used the original package from PR #154 (`a6164e1fcfd8e61ff
 The candidate ZIP has SHA-256 `94f77e799f0a6f66c4dc46f1489da4fbed392f2a07f0f5fb01884a2029c5ed43`. This rehearsal used the workstation test interpreter with SQLite 3.50.4. The installed service runtime and production data were outside the rehearsal. Access to the protected service directory was denied under the available account. The installed service remained running and returned HTTP 200 on health and readiness.
 
 The repeat package rehearsal for Core `60b957ddf94ca83044a564e0d121c482c0294c87` passed migration from schema 7 to 15 and the original-package rollback with fresh authentication. The newer package ZIP has SHA-256 `7743ff0aec36a2d061c3ed276b2a12f15c761ece08d3b60c5b2df48fa7acde50`.
+
+Release candidate `986367c2e4abe45ebc251ec5ceec63eb96aeec78` repeated the schema 7 to 15 upgrade and rollback on synthetic data. Its four packaged upgrade checks include the PR #154 character profile schema validation. The release ZIP was checked against its SHA-256 sidecar (`af9997121394a5657d75182b3d8bafaa4492f4244626f3ed2e00c1b4743040fa`). The production upgrade reported creating and verifying the schema-7 backup before switching application packages. After the upgrade, `LilaCore` reported running and `/ready` returned `{"status":"ready"}`.
+
+On the updated production Core, the Windows client's local credentials could still read the existing conversation. Run `2140d4ee` used Qwen 3.5 9B to capture a synthetic fact in one conversation and recall it in a second conversation. The fact was searchable and both conversation histories were saved. The installed Windows release `b15e98e83cc4` was also exercised with a temporary local dialog registry against the same authenticated Core. The New Chat button opened a separate empty conversation, and the Dialogs menu reloaded the original history. This UI check sent no messages to Core.
+
+A second acceptance run on the installed Windows release invoked New Chat and Send in the actual Tkinter application twice, using the existing local authorization and a temporary dialog registry. Qwen 3.5 9B remembered a synthetic material from the first conversation and returned it in the second. Both histories were saved in the working Core. This run used the local provider with the Windows network configuration unchanged.
+
+The focused provider-registry suite (memory and continuity cases) passed 12 tests on Windows. The cases cover authenticated evidence and revisions, ownership, filters and validity, archive behavior, and the restriction on sending memory to non-loopback providers.
+
+The follow-up Core change adds an explicit system-message signal when the provider request contains no retrieved memory. It applies to OpenAI-compatible and native Ollama requests, and it asks the model to abstain when the user requests an answer based only on saved memory. It does not remove the strict live check for unsupported replies. The backend regression passed 330 tests with 14 skipped, and two Docker Compose configuration checks passed separately with a synthetic key and a temporary empty environment file. This follow-up has not been installed on the working Core.
+
+The final live batch for the follow-up passed all three cases in 82.34 seconds: restoration with GPT-OSS and Qwen, older semantic recall through Nomic, and strict forgetting on both chat models. The positive assertions accept Unicode spaces and hyphens between the expected words. The negative assertions still require `UNKNOWN` and independently inspect the provider request for excluded content.
+
+The subsequent loopback-only Core regression on the release revision passed the two-model restoration case in both batches. In the repeated semantic case, GPT-OSS returned the right material with a narrow nonbreaking space. The assertion now normalizes Unicode whitespace. The strict live two-model forgetting test passed in isolation and failed in the repeated batch. GPT-OSS guessed “steel” in a fresh conversation, despite passing the captured-request assertions that excluded the forgotten value and both decoys. This reproduces an unsupported answer and does not demonstrate a return of the deleted record. The installed Desktop's offline acceptance harness checks the Windows network profile before sending and after receiving its synthetic GPT-OSS and Qwen turns. Its online negative control rejected the run before sending any messages. A successful Desktop run with Windows offline remains pending.
 
 The real `test_real_local_semantic_model_recalls_older_paraphrased_memory` case uses `LILA_LIVE_LOCAL_EMBEDDING_MODEL_ID=text-embedding-nomic-embed-text-v1.5` and Qwen 3.5 9B on the same local LM Studio endpoint. It stores a source that is outside the 24 recent memory records, checks that the paraphrased query has no lexical matches, indexes it, and verifies that the streamed answer in a separate chat correctly recalls “cobalt glass.” Core external TCP connections and DNS were blocked in the test process. The Windows run passed in 8.86 seconds.
 
