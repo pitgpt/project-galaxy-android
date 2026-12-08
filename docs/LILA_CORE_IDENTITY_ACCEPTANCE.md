@@ -1,6 +1,6 @@
 # Lila Core identity and continuity acceptance
 
-The Windows service runs application package `1803d59b70dd92fea3e490ecc82ab72fdc480f41` and SQLite schema 17. The installed Desktop release used for acceptance was `b15e98e83cc4`. Identity and continuity share Core's existing owner authentication, encrypted SQLite storage, and inference pipeline.
+The Windows service runs application package `96f9e3fbdbab51f6cd553b97f71f3702610d5934` and SQLite schema 17. The installed Desktop release used for acceptance was `b15e98e83cc4`. Identity and continuity share Core's existing owner authentication, encrypted SQLite storage, and inference pipeline.
 
 ## Evidence
 
@@ -39,4 +39,6 @@ The deployed application revision passed 335 backend tests with 16 opt-in or pla
 
 The additional opt-in `ground_capabilities` test found a remaining gap in chat output. Qwen reported an available file-write tool based on an old note even though Core supplied an empty runtime tool list. Explicit system guidance also failed in a disposable retest. The protected state remained governed by the authenticated write API. The failed guidance change was excluded from the working deployment. User-facing capability and action claims still need independent validation before maximum-mission acceptance.
 
-The follow-up candidate verified structured runtime replies before streaming and persistence. In its five-case live run, both models passed the capability and action check. The three-mode comparison scored 1/5, 2/5, and 5/5, and the installed Desktop case and cross-conversation restore passed. The manual-memory restore supplied the approved callsign to GPT-OSS, which returned the profile display name instead. The regression reported 342 passed and 17 skipped. The candidate remains local pending resolution of the live discrepancy.
+The follow-up verifies structured runtime replies before streaming and persistence. Both models passed the capability and action check. The three-mode comparison scored 1/5, 2/5, and 5/5. The installed Desktop case and cross-conversation restore passed. In the first manual-memory restore run, GPT-OSS returned the profile display name. The targeted repeat asked for the callsign in approved communication style and recovered the exact value. The regression reported 342 passed and 17 skipped.
+
+The package was promoted after verifying a backup and rehearsal copy at schema 17, including the identity and continuity revision tables. The deployed service reached readiness, denied anonymous identity access, and accepted the existing Desktop credential. The current profile and all 12 messages in the control conversation matched the pre-upgrade digests.
