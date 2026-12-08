@@ -639,11 +639,15 @@ class SqliteLilaStore:
             if "lila_continuity_revisions" in tables:
                 previous_key = None
                 previous = None
+                validated_owner = None
                 for owner, key, revision, context_key, recorded_at_ms, nonce, ciphertext in snapshot.execute(
                     "SELECT owner_key, record_key, revision, context_key, recorded_at_ms, nonce, ciphertext "
                     "FROM lila_continuity_revisions "
                     "ORDER BY owner_key, record_key, revision"
                 ):
+                    if owner != validated_owner:
+                        self._verify_checkpoint(snapshot, owner)
+                        validated_owner = owner
                     record = self._decode_continuity_revision(owner, key, revision, nonce, ciphertext)
                     if context_key != self._continuity_record_context_key(owner, record) or (
                         recorded_at_ms != record.recorded_at_ms
@@ -3102,7 +3106,13 @@ class SqliteLilaStore:
                    ORDER BY r.recorded_at_ms DESC, r.record_key LIMIT ?""",
                 (owner, self._continuity_context_key(owner, kind), limit),
             )
-            records.extend(self._decode_continuity_revision(owner, *row) for row in rows)
+            for row in rows:
+                record = self._decode_continuity_revision(owner, *row)
+                fact = record.value
+                if isinstance(fact, SelfModelFact) and fact.status == "evidence_backed":
+                    if not self._has_procedural_support(connection, owner, fact):
+                        record = record.model_copy(update={"value": fact.model_copy(update={"status": "unknown"})})
+                records.append(record)
         return tuple(records)
 
     async def load_self_model(self, principal_id: str, runtime: RuntimeSelfModel | None = None) -> SelfModelSnapshot:
@@ -3118,6 +3128,7 @@ class SqliteLilaStore:
             identity = self._read_identity(connection, owner)
             if identity is None:
                 raise LilaStoreIntegrityError("Initialized identity is missing")
+            self._verify_checkpoint(connection, owner)
             row = connection.execute(
                 "SELECT nonce, ciphertext FROM lila_character_profiles WHERE owner_key=?", (owner,),
             ).fetchone()
@@ -3211,6 +3222,9 @@ class SqliteLilaStore:
                         raise ContinuityConflict(f"Stale continuity record: {change.record_id}")
                     if current is not None and current.value.kind != change.value.kind:
                         raise ContinuityConflict("Continuity record kind cannot change")
+                    if isinstance(change.value, Goal) and isinstance(current.value if current else None, Goal):
+                        if current.value.origin != change.value.origin:
+                            raise ContinuityConflict("Goal origin cannot change")
                     if isinstance(change.value, Checkpoint) != (change.record_id == "current"):
                         raise ContinuityConflict("The current checkpoint requires the reserved 'current' identifier")
                     if current is not None and current.value == change.value:
@@ -3316,18 +3330,43 @@ class SqliteLilaStore:
             ).fetchone() is None:
                 raise ContinuityConflict("Continuity evidence must reference this owner's committed history")
 
+    def _has_procedural_support(
+        self, connection: sqlite3.Connection, owner: str, fact: SelfModelFact,
+    ) -> bool:
+        # A low-risk promotion corroborates a procedural statement already present
+        # in active long-term memory. It grants no permissions or runtime abilities.
+        if fact.domain not in ("procedure", "skill") or not fact.evidence:
+            return False
+        now = time.time_ns() // 1_000_000
+        for memory_id in fact.memory_ids:
+            key = self._resource_key("memory", memory_id, 128)
+            row = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                (owner, key),
+            ).fetchone()
+            if row is None:
+                continue
+            memory = self._decode_memory(owner, key, *row)
+            if (
+                memory.is_searchable_at("active", now) and memory.content == fact.statement
+                and memory.metadata is not None and memory.metadata.kind == "fact"
+                and memory.metadata.layer == "procedural"
+                and all(reference in memory.metadata.evidence for reference in fact.evidence)
+            ):
+                return True
+        return False
+
     def _validate_continuity_links(
         self, connection: sqlite3.Connection, owner: str, records: Sequence[ContinuityRevision],
     ) -> None:
-        checkpoint = self._read_continuity_record(connection, owner, "current")
-        if checkpoint is not None and isinstance(checkpoint.value, Checkpoint):
-            for record_id in checkpoint.value.active_goal_ids:
-                goal = self._read_continuity_record(connection, owner, record_id)
-                if goal is None or not isinstance(goal.value, Goal) or goal.value.status != "active":
-                    raise ContinuityConflict("Checkpoint refers to a goal that is not active")
+        if not self._checkpoint_links_are_active(connection, owner):
+            raise ContinuityConflict("Checkpoint refers to a goal that is not active")
         for record in records:
             if isinstance(record.value, (Decision, SelfModelFact)):
                 self._validate_continuity_evidence(connection, owner, record.value.evidence)
+            if isinstance(record.value, SelfModelFact) and record.value.status == "evidence_backed":
+                if not self._has_procedural_support(connection, owner, record.value):
+                    raise ContinuityConflict("Self-model procedure requires matching active evidence")
             if isinstance(record.value, Goal):
                 references = record.value.dependencies
             elif isinstance(record.value, Decision) and record.value.goal_id is not None:
@@ -3338,6 +3377,19 @@ class SqliteLilaStore:
                 target = self._read_continuity_record(connection, owner, record_id)
                 if record_id == record.record_id or target is None or not isinstance(target.value, Goal):
                     raise ContinuityConflict("Continuity reference requires an existing linked goal")
+
+    def _checkpoint_links_are_active(self, connection: sqlite3.Connection, owner: str) -> bool:
+        checkpoint = self._read_continuity_record(connection, owner, "current")
+        if checkpoint is not None and isinstance(checkpoint.value, Checkpoint):
+            for record_id in checkpoint.value.active_goal_ids:
+                goal = self._read_continuity_record(connection, owner, record_id)
+                if goal is None or not isinstance(goal.value, Goal) or goal.value.status != "active":
+                    return False
+        return True
+
+    def _verify_checkpoint(self, connection: sqlite3.Connection, owner: str) -> None:
+        if not self._checkpoint_links_are_active(connection, owner):
+            raise LilaStoreIntegrityError("Checkpoint refers to a goal that is not active")
 
     async def get_character_profile(self, principal_id: str) -> LilaCharacterProfile:
         await self.initialize()

@@ -10,7 +10,7 @@ from typing import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contracts import CoreTurnRequest, LilaCharacterProfile
-from .continuity import Checkpoint, ContinuityRevision, Goal, RuntimeSelfModel, SelfModelSnapshot
+from .continuity import Checkpoint, ContinuityRevision, Goal, RuntimeSelfModel, SelfModelFact, SelfModelSnapshot
 from .identity import IdentityRevision
 from .memory import (
     ConversationHistoryReader,
@@ -142,7 +142,8 @@ class AssembledContext(BaseModel):
                         del owner_attributes[name]
             state = []
             ranked = sorted(
-                self.continuity,
+                (record for record in self.continuity
+                 if not isinstance(record.value, SelfModelFact) or record.value.status != "unknown"),
                 key=lambda record: (
                     not isinstance(record.value, Checkpoint), not isinstance(record.value, Goal),
                     -len(query_terms.intersection(re.findall(r"\w+", record.value.model_dump_json().casefold()))),
@@ -151,7 +152,11 @@ class AssembledContext(BaseModel):
                 ),
             )
             for record in ranked:
-                state.append(record.value.model_dump(exclude_none=True, exclude={"evidence", "memory_ids"}))
+                state.append({
+                    "record_id": record.record_id,
+                    "revision": record.revision,
+                    **record.value.model_dump(exclude_none=True, exclude={"evidence", "memory_ids"}),
+                })
                 facts["continuity_state"] = state
                 candidate = render()
                 if len(candidate.encode("utf-8")) <= budget:

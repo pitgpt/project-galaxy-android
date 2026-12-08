@@ -36,7 +36,7 @@ from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
 from .lila_core.continuity import (
     ContinuityConflict, ContinuityRevision, ContinuityTransition,
-    IdentityProposalRequest, IdentityProposalReview, RuntimeSelfModel, SelfModelFact, SelfModelSnapshot,
+    IdentityProposalRequest, IdentityProposalReview, RuntimeSelfModel, SelfModelSnapshot,
 )
 from .lila_core.embeddings import OpenAICompatibleEmbeddingAdapter
 from .lila_core.identity import (
@@ -1629,9 +1629,6 @@ def create_app(
         transition: ContinuityTransition, request: Request, user_id: Annotated[str, Depends(current_user)],
     ):
         store = await require_lila_profile_store(request, user_id)
-        if any(isinstance(change.value, SelfModelFact) and change.value.status == "evidence_backed"
-               for change in transition.changes):
-            raise HTTPException(422, "Evidence-backed status requires a Core verification policy")
         if len({change.record_id for change in transition.changes}) != len(transition.changes):
             raise HTTPException(422, "Continuity records cannot repeat in a transition")
         try:

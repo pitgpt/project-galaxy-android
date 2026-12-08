@@ -28,6 +28,7 @@ class SelfModelFact(ContinuityValue):
 
 class Goal(ContinuityValue):
     kind: Literal["goal"] = "goal"
+    origin: Literal["owner", "system_proposal"] = "owner"
     title: Summary
     scope: Summary
     status: Literal["proposed", "active", "paused", "blocked", "completed", "cancelled"]
