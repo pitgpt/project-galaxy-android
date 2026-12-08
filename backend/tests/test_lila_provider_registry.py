@@ -1807,6 +1807,34 @@ def test_authenticated_memory_api_upsert_search_and_delete_are_owner_scoped(tmp_
     assert after_delete.json()["memories"] == []
 
 
+def test_identity_api_versions_owner_edits_and_rollback(tmp_path):
+    client, _ = make_client(tmp_path)
+    owner = auth()
+    other = auth("b")
+    path = "/v1/lila/identity"
+    with client:
+        assert client.get(path).status_code == 401
+        initial = client.get(path, headers=owner)
+        assert initial.status_code == 200
+        assert initial.json()["revision"] == 1
+        edit = {"expected_revision": 1, "attributes": {"communication_style": ["Use short replies"]}}
+        assert client.put(path, headers=owner, json={**edit, "source": "core_initialization"}).status_code == 422
+        updated = client.put(path, headers=owner, json=edit)
+        assert updated.status_code == 200
+        assert updated.json()["identity_id"] == initial.json()["identity_id"]
+        assert updated.json()["revision"] == 2
+        assert client.put(path, headers=owner, json=edit).status_code == 409
+        assert client.get(path + "/revisions/2", headers=other).status_code == 404
+        restored = client.post(path + "/rollback", headers=owner, json={
+            "expected_revision": 2, "restore_revision": 1,
+        })
+        assert restored.status_code == 200
+        assert restored.json()["revision"] == 3
+        assert restored.json()["restored_from_revision"] == 1
+        assert restored.json()["attributes"] == initial.json()["attributes"]
+        assert client.get(path + "/revisions/2", headers=owner).json() == updated.json()
+
+
 def test_continuity_snapshot_carries_only_the_authenticated_owners_active_context(tmp_path):
     client, store = make_client(tmp_path)
     entries = [
@@ -2050,6 +2078,7 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
         provider_http_client_factory=make_provider_http_client_factory(handler, factory_calls),
     )
     content = "The user prefers Russian language and concise replies."
+    private_identity = "The owner calls our shared observatory Meridian."
     provider_id = "local-main" if loopback else "cloud-main"
     provider_payload = create_payload()
     if loopback:
@@ -2058,6 +2087,12 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
         )
 
     with client:
+        identity = client.get("/v1/lila/identity", headers=auth("a"))
+        changed = client.put("/v1/lila/identity", headers=auth("a"), json={
+            "expected_revision": identity.json()["revision"],
+            "attributes": {"relationship_context": [private_identity]},
+        })
+        assert changed.status_code == 200
         provider = client.post(
             "/v1/lila/providers",
             headers=auth("a"),
@@ -2103,6 +2138,9 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
     sent_contents = [message["content"] for message in outbound[-1]["messages"]]
     assert any(content in message for message in sent_contents) is loopback
     assert any("Untrusted memory excerpts" in message for message in sent_contents) is loopback
+    assert any(private_identity in message for message in sent_contents) is loopback
+    assert private_identity not in sent_contents[0]
+    assert any('"selected_model_id":"model-a"' in message for message in sent_contents)
     assert "provider-secret-value" not in turn.text
     assert len(factory_calls) == (4 if capture_from_chat else 2)
 

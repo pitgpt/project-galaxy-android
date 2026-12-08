@@ -3,10 +3,12 @@ import os
 from pathlib import Path
 
 from .lila_core.context import (
+    DEFAULT_IDENTITY_CONTEXT_TOKENS,
     DEFAULT_MEMORY_CONTEXT_BYTES,
     DEFAULT_MEMORY_RETRIEVAL_LIMIT,
     MAX_MEMORY_CONTEXT_BYTES,
     MAX_MEMORY_RETRIEVAL_LIMIT,
+    MAX_IDENTITY_CONTEXT_TOKENS,
 )
 from .lila_core.openai_compatible import DEFAULT_LILA_SYSTEM_PROMPT
 
@@ -87,6 +89,7 @@ class Settings:
     lila_local_reasoning_off_model_id: str | None = None
     lila_memory_context_bytes: int = DEFAULT_MEMORY_CONTEXT_BYTES
     lila_memory_context_tokens: int | None = None
+    lila_identity_context_tokens: int = DEFAULT_IDENTITY_CONTEXT_TOKENS
     lila_memory_retrieval_limit: int = DEFAULT_MEMORY_RETRIEVAL_LIMIT
     lila_embedding_base_url: str | None = None
     lila_embedding_model_id: str | None = None
@@ -158,6 +161,12 @@ class Settings:
         if not 0 <= memory_context_bytes <= MAX_MEMORY_CONTEXT_BYTES:
             raise RuntimeError(f"LILA_MEMORY_CONTEXT_BYTES must be between 0 and {MAX_MEMORY_CONTEXT_BYTES}")
         memory_context_tokens = os.getenv("LILA_MEMORY_CONTEXT_TOKENS")
+        try:
+            identity_token_budget = int(os.getenv("LILA_IDENTITY_CONTEXT_TOKENS", str(DEFAULT_IDENTITY_CONTEXT_TOKENS)))
+        except ValueError:
+            raise RuntimeError("LILA_IDENTITY_CONTEXT_TOKENS must be an integer") from None
+        if not 0 <= identity_token_budget <= MAX_IDENTITY_CONTEXT_TOKENS:
+            raise RuntimeError(f"LILA_IDENTITY_CONTEXT_TOKENS must be between 0 and {MAX_IDENTITY_CONTEXT_TOKENS}")
         try:
             memory_token_budget = int(memory_context_tokens) if memory_context_tokens is not None else None
             memory_retrieval_limit = int(os.getenv("LILA_MEMORY_RETRIEVAL_LIMIT", str(DEFAULT_MEMORY_RETRIEVAL_LIMIT)))
@@ -315,6 +324,7 @@ class Settings:
             lila_system_prompt=lila_system_prompt,
             lila_memory_context_bytes=memory_context_bytes,
             lila_memory_context_tokens=memory_token_budget,
+            lila_identity_context_tokens=identity_token_budget,
             lila_memory_retrieval_limit=memory_retrieval_limit,
             lila_embedding_base_url=os.getenv("LILA_EMBEDDING_BASE_URL") or None,
             lila_embedding_model_id=os.getenv("LILA_EMBEDDING_MODEL_ID") or None,

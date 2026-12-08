@@ -340,20 +340,10 @@ class OpenAICompatibleModelAdapter:
             response_body[:] = b"\0" * len(response_body)
 
     def _messages(self, context: AssembledContext) -> list[dict[str, str]]:
-        includes_memory = bool(context.relevant_memories and self._config.permits_retrieved_memory)
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": context.render_system_message(self._config.system_prompt, includes_memory=includes_memory),
-            }
-        ]
-        if includes_memory:
-            messages.append({"role": "user", "content": context.render_memory_message()})
-        messages.extend(
-            {"role": item.role, "content": item.content}
-            for item in context.messages
+        return context.render_provider_messages(
+            self._config.system_prompt, permits_private_context=self._config.permits_retrieved_memory,
+            provider_id=self.provider_id, model_id=self.model_id,
         )
-        return messages
 
     async def generate(self, context: AssembledContext) -> CoreTurnResponse:
         return await self.generate_stream(context)

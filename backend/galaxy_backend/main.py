@@ -11,7 +11,7 @@ from typing import Annotated, Any
 
 import anyio
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -35,6 +35,9 @@ from .lila_core.contracts import (
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
 from .lila_core.embeddings import OpenAICompatibleEmbeddingAdapter
+from .lila_core.identity import (
+    IdentityEdit, IdentityRevision, IdentityRevisionNotFound, IdentityRollback, IdentityVersionConflict,
+)
 from .lila_core.openai_compatible import (
     ModelProviderConfigurationError,
     ModelProviderUnavailable,
@@ -383,6 +386,8 @@ def create_app(
             app.state.lila_core_service = CoreTurnService(
                 ContextAssembler(
                     store, app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
+                    identity_reader=store.get_identity,
+                    identity_context_tokens=app.state.settings.lila_identity_context_tokens,
                     memory_context_bytes=app.state.settings.lila_memory_context_bytes,
                     memory_context_tokens=app.state.settings.lila_memory_context_tokens,
                     memory_limit=app.state.settings.lila_memory_retrieval_limit,
@@ -467,6 +472,8 @@ def create_app(
         return CoreTurnService(
             ContextAssembler(
                 store, request.app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
+                identity_reader=store.get_identity,
+                identity_context_tokens=request.app.state.settings.lila_identity_context_tokens,
                 memory_context_bytes=request.app.state.settings.lila_memory_context_bytes,
                 memory_context_tokens=request.app.state.settings.lila_memory_context_tokens,
                 memory_limit=request.app.state.settings.lila_memory_retrieval_limit,
@@ -1559,6 +1566,59 @@ def create_app(
             return await store.load_continuity_snapshot(principal_id=user_id)
         except (OSError, sqlite3.Error, ValueError, RuntimeError):
             raise HTTPException(503, "Lila continuity is temporarily unavailable") from None
+
+    @app.get("/v1/lila/identity", response_model=IdentityRevision)
+    async def get_lila_identity(request: Request, user_id: Annotated[str, Depends(current_user)]):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.get_identity(user_id)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity is temporarily unavailable") from None
+
+    @app.get("/v1/lila/identity/revisions/{revision}", response_model=IdentityRevision)
+    async def get_lila_identity_revision(
+        revision: Annotated[int, Path(ge=1, le=2**63 - 1)],
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.get_identity(user_id, revision=revision)
+        except IdentityRevisionNotFound:
+            raise HTTPException(404, "Lila identity revision not found") from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity is temporarily unavailable") from None
+
+    @app.put("/v1/lila/identity", response_model=IdentityRevision)
+    async def put_lila_identity(
+        edit: IdentityEdit, request: Request, user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.update_identity(
+                principal_id=user_id, expected_revision=edit.expected_revision, attributes=edit.attributes,
+            )
+        except IdentityVersionConflict:
+            raise HTTPException(409, "Lila identity revision has changed") from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity is temporarily unavailable") from None
+
+    @app.post("/v1/lila/identity/rollback", response_model=IdentityRevision)
+    async def rollback_lila_identity(
+        rollback: IdentityRollback, request: Request, user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.rollback_identity(
+                principal_id=user_id, expected_revision=rollback.expected_revision,
+                restore_revision=rollback.restore_revision,
+            )
+        except IdentityRevisionNotFound:
+            raise HTTPException(404, "Lila identity revision not found") from None
+        except IdentityVersionConflict:
+            raise HTTPException(409, "Lila identity revision has changed") from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity is temporarily unavailable") from None
 
     @app.get("/v1/lila/character-profile", response_model=LilaCharacterProfile)
     async def get_lila_character_profile(

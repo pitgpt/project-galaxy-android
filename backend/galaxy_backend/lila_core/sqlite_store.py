@@ -28,12 +28,14 @@ from contextlib import closing
 from pathlib import Path
 from threading import Lock
 from typing import Callable, NamedTuple, Sequence
+from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import CoreTurnResponse, LilaCharacterProfile
 from .embeddings import validate_embedding_vectors
+from .identity import IdentityAttributes, IdentityRevision, IdentityRevisionNotFound, IdentityVersionConflict
 from .memory import (
     ConversationMessage,
     IdempotencyKeyConflict,
@@ -298,7 +300,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 15
+    _SCHEMA_VERSION = 16
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -546,6 +548,7 @@ class SqliteLilaStore:
                 "lila_memory_maintenance": 12,
                 "lila_memory_vectors": 14,
                 "lila_memory_vector_checkpoint": 15,
+                "lila_identity_revisions": 16,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -605,6 +608,19 @@ class SqliteLilaStore:
                     "SELECT owner_key, nonce, ciphertext FROM lila_character_profiles"
                 ):
                     self._decode_character_profile(owner, nonce, ciphertext)
+            if "lila_identity_revisions" in tables:
+                previous_owner = previous = None
+                for owner, revision, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, revision, nonce, ciphertext FROM lila_identity_revisions "
+                    "ORDER BY owner_key, revision"
+                ):
+                    record = self._decode_identity(owner, revision, nonce, ciphertext)
+                    if owner != previous_owner:
+                        if revision != 1:
+                            raise LilaStoreIntegrityError("Snapshot identity has no first revision")
+                    elif revision != previous.revision + 1 or record.identity_id != previous.identity_id:
+                        raise LilaStoreIntegrityError("Snapshot identity revision history is inconsistent")
+                    previous_owner, previous = owner, record
             return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
@@ -857,6 +873,20 @@ class SqliteLilaStore:
                         memory_key TEXT NOT NULL
                     )"""
                 )
+                if version < 16:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_identity_revisions (
+                            owner_key TEXT NOT NULL,
+                            revision INTEGER NOT NULL CHECK(revision > 0),
+                            nonce BLOB NOT NULL,
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, revision)
+                        ) WITHOUT ROWID"""
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_identity_revisions'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing identity revisions")
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -2860,6 +2890,109 @@ class SqliteLilaStore:
             return LilaCharacterProfile.model_validate_json(plaintext)
         except ValueError:
             raise LilaStoreIntegrityError("Stored character profile is invalid") from None
+
+    def _decode_identity(
+        self, owner_key: str, revision: int, nonce: bytes, ciphertext: bytes,
+    ) -> IdentityRevision:
+        plaintext = self._decrypt(nonce, ciphertext, self._aad("identity", owner_key, str(revision)))
+        try:
+            record = IdentityRevision.model_validate_json(plaintext)
+            if record.revision != revision or (revision == 1) != (record.source == "core_initialization"):
+                raise ValueError("Invalid identity revision")
+            return record
+        except ValueError:
+            raise LilaStoreIntegrityError("Stored identity revision is invalid") from None
+
+    def _read_identity(
+        self, connection: sqlite3.Connection, owner_key: str, revision: int | None = None,
+    ) -> IdentityRevision | None:
+        if revision is None:
+            row = connection.execute(
+                "SELECT revision, nonce, ciphertext FROM lila_identity_revisions WHERE owner_key=? "
+                "ORDER BY revision DESC LIMIT 1", (owner_key,),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT revision, nonce, ciphertext FROM lila_identity_revisions WHERE owner_key=? AND revision=?",
+                (owner_key, revision),
+            ).fetchone()
+        return self._decode_identity(owner_key, *row) if row is not None else None
+
+    def _write_identity(
+        self, connection: sqlite3.Connection, owner_key: str, record: IdentityRevision,
+    ) -> None:
+        nonce, ciphertext = self._encrypt(
+            record.model_dump_json().encode("utf-8"), self._aad("identity", owner_key, str(record.revision)),
+        )
+        connection.execute(
+            "INSERT INTO lila_identity_revisions (owner_key, revision, nonce, ciphertext) VALUES (?, ?, ?, ?)",
+            (owner_key, record.revision, nonce, ciphertext),
+        )
+
+    async def get_identity(self, principal_id: str, *, revision: int | None = None) -> IdentityRevision:
+        await self.initialize()
+        return await asyncio.to_thread(self._get_identity_sync, self._owner_key(principal_id), revision)
+
+    def _get_identity_sync(self, owner_key: str, revision: int | None) -> IdentityRevision:
+        with closing(self._connect()) as connection:
+            record = self._read_identity(connection, owner_key, revision)
+            if record is not None:
+                return record
+            if revision is not None:
+                raise IdentityRevisionNotFound("Identity revision not found")
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                record = self._read_identity(connection, owner_key)
+                if record is None:
+                    record = IdentityRevision(
+                        identity_id=uuid4(), revision=1, recorded_at_ms=time.time_ns() // 1_000_000,
+                        source="core_initialization", attributes=IdentityAttributes(),
+                    )
+                    self._write_identity(connection, owner_key, record)
+                return record
+
+    async def update_identity(
+        self, *, principal_id: str, expected_revision: int, attributes: IdentityAttributes,
+    ) -> IdentityRevision:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._update_identity_sync, self._owner_key(principal_id), expected_revision, attributes,
+        )
+
+    def _update_identity_sync(
+        self, owner_key: str, expected_revision: int, attributes: IdentityAttributes | None,
+        restore_revision: int | None = None,
+    ) -> IdentityRevision:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                current = self._read_identity(connection, owner_key)
+                if current is None or current.revision != expected_revision:
+                    raise IdentityVersionConflict("Identity revision has changed")
+                if restore_revision is not None:
+                    prior = self._read_identity(connection, owner_key, restore_revision)
+                    if prior is None:
+                        raise IdentityRevisionNotFound("Identity revision not found")
+                    if prior.identity_id != current.identity_id:
+                        raise LilaStoreIntegrityError("Identity rollback crosses identity records")
+                    attributes = prior.attributes
+                if current.attributes == attributes:
+                    return current
+                record = IdentityRevision(
+                    identity_id=current.identity_id, revision=current.revision + 1,
+                    recorded_at_ms=time.time_ns() // 1_000_000, source="owner", attributes=attributes,
+                    restored_from_revision=restore_revision,
+                )
+                self._write_identity(connection, owner_key, record)
+                return record
+
+    async def rollback_identity(
+        self, *, principal_id: str, expected_revision: int, restore_revision: int,
+    ) -> IdentityRevision:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._update_identity_sync, self._owner_key(principal_id), expected_revision, None, restore_revision,
+        )
 
     async def get_character_profile(self, principal_id: str) -> LilaCharacterProfile:
         await self.initialize()
