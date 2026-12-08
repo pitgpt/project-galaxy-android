@@ -1835,6 +1835,31 @@ def test_identity_api_versions_owner_edits_and_rollback(tmp_path):
         assert client.get(path + "/revisions/2", headers=owner).json() == updated.json()
 
 
+def test_continuity_state_api_checks_owner_and_returns_record_revisions(tmp_path):
+    client, _ = make_client(tmp_path)
+    path = "/v1/lila/continuity/state"
+    goal = {"kind": "goal", "title": "Inventory", "scope": "Observatory", "status": "active"}
+    with client:
+        assert client.get(path).status_code == 401
+        initial = client.put(path, headers=auth(), json={"changes": [
+            {"record_id": "inventory", "expected_revision": 0, "value": goal},
+            {"record_id": "current", "expected_revision": 0, "value": {
+                "kind": "checkpoint", "active_goal_ids": ["inventory"],
+            }},
+        ]})
+        assert initial.status_code == 200
+        progress = client.put(path, headers=auth(), json={"changes": [{
+            "record_id": "inventory", "expected_revision": 1, "value": {**goal, "progress": "One page"},
+        }]})
+        assert progress.status_code == 200
+        assert client.get(path + "/inventory", headers=auth(), params={"revision": 1}).json() == initial.json()[0]
+        assert client.get(path + "/inventory", headers=auth("b")).status_code == 404
+        assert client.get(path, headers=auth("b")).json() == []
+        assert client.put(path, headers=auth(), json={"changes": [{
+            "record_id": "inventory", "expected_revision": 1, "value": goal,
+        }]}).status_code == 409
+
+
 def test_continuity_snapshot_carries_only_the_authenticated_owners_active_context(tmp_path):
     client, store = make_client(tmp_path)
     entries = [
@@ -2079,6 +2104,7 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
     )
     content = "The user prefers Russian language and concise replies."
     private_identity = "The owner calls our shared observatory Meridian."
+    private_goal = "Catalog the telescopes in the Meridian inventory"
     provider_id = "local-main" if loopback else "cloud-main"
     provider_payload = create_payload()
     if loopback:
@@ -2093,6 +2119,12 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
             "attributes": {"relationship_context": [private_identity]},
         })
         assert changed.status_code == 200
+        goal = client.put("/v1/lila/continuity/state", headers=auth("a"), json={"changes": [{
+            "record_id": "telescope-inventory", "expected_revision": 0, "value": {
+                "kind": "goal", "status": "active", "title": private_goal, "scope": "Observatory instruments",
+            },
+        }]})
+        assert goal.status_code == 200
         provider = client.post(
             "/v1/lila/providers",
             headers=auth("a"),
@@ -2120,6 +2152,14 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
             headers=auth("a"),
             json={"provider_id": provider_id, "model_id": "model-a"},
         )
+        self_model = client.get(
+            "/v1/lila/self-model", headers=auth("a"), params={"conversation_id": "memory-chat"},
+        )
+        assert self_model.status_code == 200
+        assert self_model.json()["runtime"]["selected_model_id"] == "model-a"
+        assert self_model.json()["runtime"]["selected_provider_id"] == provider_id
+        assert self_model.json()["identity"]["identity_id"] == identity.json()["identity_id"]
+        assert self_model.json()["records"][0]["value"]["title"] == private_goal
         turn = client.post(
             "/v1/lila/turns",
             headers=auth("a"),
@@ -2139,6 +2179,7 @@ def test_core_only_sends_retrieved_memory_to_loopback_models(tmp_path, capture_f
     assert any(content in message for message in sent_contents) is loopback
     assert any("Untrusted memory excerpts" in message for message in sent_contents) is loopback
     assert any(private_identity in message for message in sent_contents) is loopback
+    assert any(private_goal in message for message in sent_contents) is loopback
     assert private_identity not in sent_contents[0]
     assert any('"selected_model_id":"model-a"' in message for message in sent_contents)
     assert "provider-secret-value" not in turn.text

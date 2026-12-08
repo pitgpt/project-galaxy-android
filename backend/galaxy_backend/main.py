@@ -34,6 +34,10 @@ from .lila_core.contracts import (
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.context import AssembledContext, ContextAssembler
+from .lila_core.continuity import (
+    ContinuityConflict, ContinuityRevision, ContinuityTransition,
+    RuntimeSelfModel, SelfModelFact, SelfModelSnapshot,
+)
 from .lila_core.embeddings import OpenAICompatibleEmbeddingAdapter
 from .lila_core.identity import (
     IdentityEdit, IdentityRevision, IdentityRevisionNotFound, IdentityRollback, IdentityVersionConflict,
@@ -275,6 +279,7 @@ def create_app(
 
         app.state.lila_store = lila_store
         app.state.lila_provider_config = None
+        app.state.lila_adapter_resolver = None
         app.state.lila_history_reader = lila_history_reader
         app.state.lila_memory_reader = lila_memory_reader or lila_store
         app.state.lila_memory_writer = lila_memory_writer or lila_store
@@ -358,6 +363,7 @@ def create_app(
                 system_prompt=app.state.settings.lila_system_prompt,
                 http_client_factory=app.state.lila_provider_http_client_factory,
             )
+            app.state.lila_adapter_resolver = adapter_resolver
             embedding_base = app.state.settings.lila_embedding_base_url
             embedding_model = app.state.settings.lila_embedding_model_id
             app.state.lila_context_memory_reader = store
@@ -385,8 +391,7 @@ def create_app(
                 )
             app.state.lila_core_service = CoreTurnService(
                 ContextAssembler(
-                    store, app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
-                    identity_reader=store.get_identity,
+                    store, app.state.lila_context_memory_reader, self_model_reader=store.load_self_model,
                     identity_context_tokens=app.state.settings.lila_identity_context_tokens,
                     memory_context_bytes=app.state.settings.lila_memory_context_bytes,
                     memory_context_tokens=app.state.settings.lila_memory_context_tokens,
@@ -471,8 +476,7 @@ def create_app(
         selected_adapter = OpenAICompatibleModelAdapter(operator_client, selected_config)
         return CoreTurnService(
             ContextAssembler(
-                store, request.app.state.lila_context_memory_reader, profile_reader=store.get_character_profile,
-                identity_reader=store.get_identity,
+                store, request.app.state.lila_context_memory_reader, self_model_reader=store.load_self_model,
                 identity_context_tokens=request.app.state.settings.lila_identity_context_tokens,
                 memory_context_bytes=request.app.state.settings.lila_memory_context_bytes,
                 memory_context_tokens=request.app.state.settings.lila_memory_context_tokens,
@@ -1566,6 +1570,76 @@ def create_app(
             return await store.load_continuity_snapshot(principal_id=user_id)
         except (OSError, sqlite3.Error, ValueError, RuntimeError):
             raise HTTPException(503, "Lila continuity is temporarily unavailable") from None
+
+    @app.get("/v1/lila/self-model", response_model=SelfModelSnapshot)
+    async def get_lila_self_model(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        conversation_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        runtime = RuntimeSelfModel()
+        try:
+            resolver = request.app.state.lila_adapter_resolver
+            if conversation_id is not None and resolver is not None:
+                try:
+                    adapter = await resolver(user_id, conversation_id)
+                except (ProviderSelectionRequired, SelectedProviderUnavailable):
+                    pass
+                else:
+                    runtime = RuntimeSelfModel(
+                        selected_provider_id=getattr(adapter, "provider_id", None),
+                        selected_model_id=getattr(adapter, "model_id", None),
+                    )
+            return await store.load_self_model(user_id, runtime)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila self-model is temporarily unavailable") from None
+
+    @app.get("/v1/lila/continuity/state", response_model=tuple[ContinuityRevision, ...])
+    async def list_lila_continuity_state(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        after: Annotated[str | None, Query(min_length=1, max_length=80)] = None,
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            return await store.load_continuity_records(user_id, limit=limit, after=after)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila continuity state is temporarily unavailable") from None
+
+    @app.get("/v1/lila/continuity/state/{record_id}", response_model=ContinuityRevision)
+    async def get_lila_continuity_record(
+        record_id: Annotated[str, Path(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9._-]+$")],
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        revision: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            record = await store.get_continuity_record(user_id, record_id, revision=revision)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila continuity state is temporarily unavailable") from None
+        if record is None:
+            raise HTTPException(404, "Lila continuity record not found")
+        return record
+
+    @app.put("/v1/lila/continuity/state", response_model=tuple[ContinuityRevision, ...])
+    async def put_lila_continuity_state(
+        transition: ContinuityTransition, request: Request, user_id: Annotated[str, Depends(current_user)],
+    ):
+        store = await require_lila_profile_store(request, user_id)
+        if any(isinstance(change.value, SelfModelFact) and change.value.status == "evidence_backed"
+               for change in transition.changes):
+            raise HTTPException(422, "Evidence-backed status requires a Core verification policy")
+        if len({change.record_id for change in transition.changes}) != len(transition.changes):
+            raise HTTPException(422, "Continuity records cannot repeat in a transition")
+        try:
+            return await store.update_continuity(user_id, transition.changes)
+        except ContinuityConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila continuity state is temporarily unavailable") from None
 
     @app.get("/v1/lila/identity", response_model=IdentityRevision)
     async def get_lila_identity(request: Request, user_id: Annotated[str, Depends(current_user)]):

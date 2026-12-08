@@ -324,11 +324,19 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     second_message = "Continue with the same topic, including the beacon preference."
     owner_memory = "The beacon preference is indigo ink."
     other_memory = "The beacon preference is violet ink."
+    callsign = "Argent Meridian"
+    identity_preference = f"My callsign is {callsign}."
+    goal_title = "Verify the lighthouse inventory"
     recall_chat = f"{conversation_id}-recall" if capture_from_chat else conversation_id
     if capture_from_chat:
         settings = replace(settings, lila_memory_maintenance_interval_seconds=0)
         first_message = f"Remember that {owner_memory}"
         second_message = "What is my beacon preference? Answer with the color and material only."
+    else:
+        second_message = (
+            "During this beacon preference check, what is your owner-approved callsign and your "
+            "selected model ID? Give both exact values."
+        )
     app = create_app(settings=settings)
 
     def send_turn(client, model, message, chat):
@@ -346,6 +354,19 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
         store = app.state.lila_store
         profile = LilaCharacterProfile(display_name="Lila Fixture", tone="concise")
         asyncio.run(store.save_character_profile(principal_id="live-local-test-owner", profile=profile))
+        initial = client.get("/v1/lila/identity", headers=authorization())
+        edited = client.put("/v1/lila/identity", headers=authorization(), json={
+            "expected_revision": initial.json()["revision"],
+            "attributes": {"communication_style": [identity_preference]},
+        })
+        assert edited.status_code == 200
+        goal = client.put("/v1/lila/continuity/state", headers=authorization(), json={"changes": [{
+            "record_id": "inventory", "expected_revision": 0, "value": {
+                "kind": "goal", "status": "active", "title": goal_title, "scope": "Beacon records",
+                "progress": "One manifest verified",
+            },
+        }]})
+        assert goal.status_code == 200
         first = send_turn(client, first_model, first_message, conversation_id)
         entries = [("another-owner", other_memory)]
         if not capture_from_chat:
@@ -360,6 +381,7 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     with TestClient(restarted) as client:
         restarted.state.lila_operator_http_client.event_hooks["request"].append(record_inference)
         assert client.get("/v1/lila/character-profile", headers=authorization()).json() == profile.model_dump()
+        assert client.get("/v1/lila/identity", headers=authorization()).json() == edited.json()
         second = send_turn(client, second_model, second_message, recall_chat)
         if capture_from_chat:
             matches = client.get(
@@ -370,15 +392,24 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     assert [turn["model"] for turn in outgoing_turns] == [first_model, second_model]
     assert all("Keep replies concise and direct." in turn["messages"][0]["content"] for turn in outgoing_turns)
     assert all(profile.display_name not in turn["messages"][0]["content"] for turn in outgoing_turns)
+    for model, outgoing in zip((first_model, second_model), outgoing_turns, strict=True):
+        identity = outgoing["messages"][1]
+        assert identity["role"] == "user"
+        identity_notice, reference_data = identity["content"].split("\n", 1)
+        assert identity_notice == "Lila Core reference data:"
+        reference = json.loads(reference_data)
+        assert reference["runtime"]["selected_model_id"] == model
+        assert reference["owner_approved_identity"]["communication_style"] == [identity_preference]
+        assert reference["continuity_state"][0]["title"] == goal_title
     continued_context = outgoing_turns[1]["messages"]
     expected_history = [
         {"role": "user", "content": first_message},
         {"role": "assistant", "content": first["text"]},
     ]
-    assert continued_context[2:] == ([] if capture_from_chat else expected_history) + [
+    assert continued_context[3:] == ([] if capture_from_chat else expected_history) + [
         {"role": "user", "content": second_message}
     ]
-    memory = continued_context[1]
+    memory = continued_context[2]
     assert memory["role"] == "user"
     memory_notice, excerpts = memory["content"].split("\n", 1)
     assert memory_notice.startswith("Untrusted memory excerpts")
@@ -386,6 +417,10 @@ def test_switching_local_models_after_restore_preserves_context_and_history(
     assert [first["model_id"], second["model_id"]] == [first_model, second_model]
     if capture_from_chat:
         assert "indigo ink" in second["text"].casefold()
+    else:
+        text = re.sub(r"[\u2010\u2011\u2012\u2013\u2212]", "-", " ".join(second["text"].split()).casefold())
+        assert callsign.casefold() in text
+        assert second_model.casefold() in text
     with TestClient(create_app(settings=recovered_settings)) as client:
         history = client.get(
             f"/v1/lila/conversations/{recall_chat}/messages", headers=authorization(),

@@ -34,6 +34,10 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .contracts import CoreTurnResponse, LilaCharacterProfile
+from .continuity import (
+    Checkpoint, ContinuityChange, ContinuityConflict, ContinuityRevision, Decision, Goal,
+    RuntimeSelfModel, SelfModelSnapshot,
+)
 from .embeddings import validate_embedding_vectors
 from .identity import IdentityAttributes, IdentityRevision, IdentityRevisionNotFound, IdentityVersionConflict
 from .memory import (
@@ -300,7 +304,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 16
+    _SCHEMA_VERSION = 17
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -549,6 +553,7 @@ class SqliteLilaStore:
                 "lila_memory_vectors": 14,
                 "lila_memory_vector_checkpoint": 15,
                 "lila_identity_revisions": 16,
+                "lila_continuity_revisions": 17,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -621,6 +626,25 @@ class SqliteLilaStore:
                     elif revision != previous.revision + 1 or record.identity_id != previous.identity_id:
                         raise LilaStoreIntegrityError("Snapshot identity revision history is inconsistent")
                     previous_owner, previous = owner, record
+            if "lila_continuity_revisions" in tables:
+                previous_key = None
+                previous = None
+                for owner, key, revision, context_key, recorded_at_ms, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, record_key, revision, context_key, recorded_at_ms, nonce, ciphertext "
+                    "FROM lila_continuity_revisions "
+                    "ORDER BY owner_key, record_key, revision"
+                ):
+                    record = self._decode_continuity_revision(owner, key, revision, nonce, ciphertext)
+                    if context_key != self._continuity_record_context_key(owner, record) or (
+                        recorded_at_ms != record.recorded_at_ms
+                    ):
+                        raise LilaStoreIntegrityError("Snapshot continuity lookup metadata is inconsistent")
+                    if (owner, key) != previous_key:
+                        if revision != 1:
+                            raise LilaStoreIntegrityError("Snapshot continuity record has no first revision")
+                    elif revision != previous.revision + 1 or record.value.kind != previous.value.kind:
+                        raise LilaStoreIntegrityError("Snapshot continuity revision history is inconsistent")
+                    previous_key, previous = (owner, key), record
             return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
@@ -887,6 +911,27 @@ class SqliteLilaStore:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_identity_revisions'"
                 ).fetchone() is None:
                     raise LilaStoreIntegrityError("Lila store is missing identity revisions")
+                if version < 17:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_continuity_revisions (
+                            owner_key TEXT NOT NULL,
+                            record_key TEXT NOT NULL,
+                            revision INTEGER NOT NULL CHECK(revision > 0),
+                            context_key TEXT,
+                            recorded_at_ms INTEGER NOT NULL,
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, record_key, revision)
+                        ) WITHOUT ROWID"""
+                    )
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_lila_continuity_context "
+                        "ON lila_continuity_revisions(owner_key, context_key, recorded_at_ms DESC, record_key)"
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_continuity_revisions'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing continuity revisions")
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -2993,6 +3038,210 @@ class SqliteLilaStore:
         return await asyncio.to_thread(
             self._update_identity_sync, self._owner_key(principal_id), expected_revision, None, restore_revision,
         )
+
+    def _decode_continuity_revision(
+        self, owner: str, key: str, revision: int, nonce: bytes, ciphertext: bytes,
+    ) -> ContinuityRevision:
+        plaintext = self._decrypt(nonce, ciphertext, self._aad("continuity", owner, key, str(revision)))
+        try:
+            record = ContinuityRevision.model_validate_json(plaintext)
+            if record.revision != revision or self._resource_key("continuity", record.record_id, 80) != key:
+                raise ValueError("Continuity record key mismatch")
+            if isinstance(record.value, Checkpoint) != (record.record_id == "current"):
+                raise ValueError("Invalid checkpoint identifier")
+            return record
+        except ValueError:
+            raise LilaStoreIntegrityError("Stored continuity revision is invalid") from None
+
+    def _read_continuity_record(
+        self, connection: sqlite3.Connection, owner: str, record_id: str, revision: int | None = None,
+    ) -> ContinuityRevision | None:
+        key = self._resource_key("continuity", record_id, 80)
+        row = connection.execute(
+            "SELECT revision, nonce, ciphertext FROM lila_continuity_revisions "
+            "WHERE owner_key=? AND record_key=? AND revision<=? ORDER BY revision DESC LIMIT 1",
+            (owner, key, revision if revision is not None else 2**63 - 1),
+        ).fetchone()
+        if revision is not None and row is not None and row["revision"] != revision:
+            return None
+        return self._decode_continuity_revision(owner, key, *row) if row is not None else None
+
+    def _continuity_context_key(self, owner: str, kind: str) -> str:
+        return self._resource_key("continuity_context", f"{owner}:{kind}", 100)
+
+    def _continuity_record_context_key(self, owner: str, record: ContinuityRevision) -> str | None:
+        if isinstance(record.value, Goal) and record.value.status != "active":
+            return None
+        return self._continuity_context_key(owner, record.value.kind)
+
+    def _read_inference_records(
+        self, connection: sqlite3.Connection, owner: str,
+    ) -> tuple[ContinuityRevision, ...]:
+        records = []
+        for kind, limit in (("checkpoint", 1), ("goal", 16), ("decision", 16), ("self_model_fact", 16)):
+            rows = connection.execute(
+                """SELECT r.record_key, r.revision, r.nonce, r.ciphertext
+                   FROM lila_continuity_revisions AS r
+                   WHERE r.owner_key=? AND r.context_key=? AND NOT EXISTS (
+                       SELECT 1 FROM lila_continuity_revisions AS newer
+                       WHERE newer.owner_key=r.owner_key AND newer.record_key=r.record_key
+                       AND newer.revision>r.revision
+                   )
+                   ORDER BY r.recorded_at_ms DESC, r.record_key LIMIT ?""",
+                (owner, self._continuity_context_key(owner, kind), limit),
+            )
+            records.extend(self._decode_continuity_revision(owner, *row) for row in rows)
+        return tuple(records)
+
+    async def load_self_model(self, principal_id: str, runtime: RuntimeSelfModel | None = None) -> SelfModelSnapshot:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._load_self_model_sync, self._owner_key(principal_id), runtime or RuntimeSelfModel(),
+        )
+
+    def _load_self_model_sync(self, owner: str, runtime: RuntimeSelfModel) -> SelfModelSnapshot:
+        self._get_identity_sync(owner, None)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            identity = self._read_identity(connection, owner)
+            if identity is None:
+                raise LilaStoreIntegrityError("Initialized identity is missing")
+            row = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_character_profiles WHERE owner_key=?", (owner,),
+            ).fetchone()
+            return SelfModelSnapshot(
+                identity=identity,
+                character_profile=self._decode_character_profile(owner, *row) if row else LilaCharacterProfile(),
+                records=self._read_inference_records(connection, owner),
+                runtime=runtime,
+            )
+
+    async def get_continuity_record(
+        self, principal_id: str, record_id: str, *, revision: int | None = None,
+    ) -> ContinuityRevision | None:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._get_continuity_record_sync, self._owner_key(principal_id), record_id, revision,
+        )
+
+    def _get_continuity_record_sync(
+        self, owner: str, record_id: str, revision: int | None,
+    ) -> ContinuityRevision | None:
+        with closing(self._connect()) as connection:
+            return self._read_continuity_record(connection, owner, record_id, revision)
+
+    async def load_continuity_records(
+        self, principal_id: str, *, limit: int = 100, after: str | None = None,
+    ) -> tuple[ContinuityRevision, ...]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Continuity limit must be between 1 and 100")
+        await self.initialize()
+        after_key = self._resource_key("continuity", after, 80) if after is not None else ""
+        return await asyncio.to_thread(
+            self._load_continuity_records_sync, self._owner_key(principal_id), limit, after_key,
+        )
+
+    def _load_continuity_records_sync(
+        self, owner: str, limit: int, after_key: str,
+    ) -> tuple[ContinuityRevision, ...]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """SELECT r.record_key, r.revision, r.nonce, r.ciphertext
+                   FROM lila_continuity_revisions AS r
+                   JOIN (
+                       SELECT record_key, MAX(revision) AS revision FROM lila_continuity_revisions
+                       WHERE owner_key=? AND record_key>? GROUP BY record_key ORDER BY record_key LIMIT ?
+                   ) AS latest USING (record_key, revision)
+                   WHERE r.owner_key=? ORDER BY r.record_key""",
+                (owner, after_key, limit, owner),
+            )
+            return tuple(self._decode_continuity_revision(owner, *row) for row in rows)
+
+    async def update_continuity(
+        self, principal_id: str, changes: Sequence[ContinuityChange],
+    ) -> tuple[ContinuityRevision, ...]:
+        changes = tuple(changes)
+        if not 1 <= len(changes) <= 16 or len({change.record_id for change in changes}) != len(changes):
+            raise ValueError("Continuity transitions require 1 to 16 distinct record identifiers")
+        await self.initialize()
+        return await asyncio.to_thread(self._update_continuity_sync, self._owner_key(principal_id), changes)
+
+    def _update_continuity_sync(
+        self, owner: str, changes: tuple[ContinuityChange, ...],
+    ) -> tuple[ContinuityRevision, ...]:
+        records = []
+        recorded_at_ms = time.time_ns() // 1_000_000
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                previous = {
+                    change.record_id: self._read_continuity_record(connection, owner, change.record_id)
+                    for change in changes
+                }
+                # Retry a fully applied transition after a lost response. A mixed
+                # stale/current batch must still satisfy every original precondition.
+                replay = []
+                for change in changes:
+                    current = previous[change.record_id]
+                    if (
+                        current is None or current.value != change.value
+                        or current.revision not in (change.expected_revision, change.expected_revision + 1)
+                    ):
+                        break
+                    replay.append(current)
+                if len(replay) == len(changes):
+                    return tuple(replay)
+                for change in changes:
+                    current = previous[change.record_id]
+                    if (current.revision if current is not None else 0) != change.expected_revision:
+                        raise ContinuityConflict(f"Stale continuity record: {change.record_id}")
+                    if current is not None and current.value.kind != change.value.kind:
+                        raise ContinuityConflict("Continuity record kind cannot change")
+                    if isinstance(change.value, Checkpoint) != (change.record_id == "current"):
+                        raise ContinuityConflict("The current checkpoint requires the reserved 'current' identifier")
+                    if current is not None and current.value == change.value:
+                        records.append(current)
+                        continue
+                    record = ContinuityRevision(
+                        record_id=change.record_id, revision=change.expected_revision + 1,
+                        value=change.value, recorded_at_ms=recorded_at_ms,
+                    )
+                    key = self._resource_key("continuity", record.record_id, 80)
+                    context_key = self._continuity_record_context_key(owner, record)
+                    nonce, ciphertext = self._encrypt(
+                        record.model_dump_json().encode("utf-8"),
+                        self._aad("continuity", owner, key, str(record.revision)),
+                    )
+                    connection.execute(
+                        "INSERT INTO lila_continuity_revisions "
+                        "(owner_key, record_key, revision, context_key, recorded_at_ms, nonce, ciphertext) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (owner, key, record.revision, context_key, record.recorded_at_ms, nonce, ciphertext),
+                    )
+                    records.append(record)
+                self._validate_continuity_links(connection, owner, records)
+        return tuple(records)
+
+    def _validate_continuity_links(
+        self, connection: sqlite3.Connection, owner: str, records: Sequence[ContinuityRevision],
+    ) -> None:
+        checkpoint = self._read_continuity_record(connection, owner, "current")
+        if checkpoint is not None and isinstance(checkpoint.value, Checkpoint):
+            for record_id in checkpoint.value.active_goal_ids:
+                goal = self._read_continuity_record(connection, owner, record_id)
+                if goal is None or not isinstance(goal.value, Goal) or goal.value.status != "active":
+                    raise ContinuityConflict("Checkpoint refers to a goal that is not active")
+        for record in records:
+            if isinstance(record.value, Goal):
+                references = record.value.dependencies
+            elif isinstance(record.value, Decision) and record.value.goal_id is not None:
+                references = (record.value.goal_id,)
+            else:
+                continue
+            for record_id in references:
+                target = self._read_continuity_record(connection, owner, record_id)
+                if record_id == record.record_id or target is None or not isinstance(target.value, Goal):
+                    raise ContinuityConflict("Continuity reference requires an existing linked goal")
 
     async def get_character_profile(self, principal_id: str) -> LilaCharacterProfile:
         await self.initialize()

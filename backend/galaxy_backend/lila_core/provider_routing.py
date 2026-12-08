@@ -74,6 +74,14 @@ class ManagedProviderModelAdapter:
         self._config = config
         self._http_client_factory = http_client_factory
 
+    @property
+    def provider_id(self) -> str:
+        return self._config.provider_id
+
+    @property
+    def model_id(self) -> str:
+        return self._config.model_id
+
     async def generate(self, context: AssembledContext):
         return await self.generate_stream(context)
 

@@ -257,3 +257,15 @@ Production uses a shared Redis-backed atomic minute and daily credential-issuanc
 Request logs include only request ID, method, path, status and duration. Authorization headers, request/response bodies, user IDs and provider secrets are deliberately excluded.
 
 Run tests with `pytest`.
+
+## Lila Core continuity
+
+The authenticated `GET /v1/lila/identity` endpoint returns the owner's stable identity ID and current revision. Use `PUT /v1/lila/identity` with `expected_revision` and `attributes` to replace the approved attributes. Read historical versions at `/v1/lila/identity/revisions/{revision}`. Post `expected_revision` and `restore_revision` to `/v1/lila/identity/rollback` to restore attributes from an earlier version. The character profile remains the source for display name and reply tone.
+
+Use `GET /v1/lila/self-model?conversation_id=...` for a consistent read of durable identity, profile, and relevant continuity records. Core resolves the model and provider selection for the supplied conversation. This read does not probe model availability. Inference uses the adapter pinned to the current turn.
+
+Use `GET /v1/lila/continuity/state` to list records and pass the final `record_id` as `after` to read the next page. Use `GET /v1/lila/continuity/state/{record_id}?revision=...` to inspect a previous version. Use `PUT /v1/lila/continuity/state` to submit up to 16 distinct `changes`. Each change supplies `record_id`, `expected_revision`, and a typed `value` with a `kind` of `goal`, `decision`, `self_model_fact`, or `checkpoint`. Start a new record at expected revision zero. The active checkpoint uses the record ID `current`. Related updates commit together, with HTTP 409 for conflicting revisions or invalid state links.
+
+The default identity and continuity prompt budget is 2048 tokens. Set `LILA_IDENTITY_CONTEXT_TOKENS` from 0 to 8192. Core conservatively bounds rendered UTF-8 bytes when a tokenizer is unavailable. Personalized identity and continuity data follow the existing loopback restriction for retrieved memory. Continuity content enters model requests as quoted reference data.
+
+SQLite schema 17 stores encrypted revision records in the existing Core database. Current Core backups verify both identity and continuity records. For deployment rehearsal, verify a pre-upgrade backup and migrate a copy before opening working data.

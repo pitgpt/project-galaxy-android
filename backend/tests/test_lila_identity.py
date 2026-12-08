@@ -87,7 +87,7 @@ async def test_backup_verifies_identity_records_and_reopens(tmp_path):
 def test_identity_context_prioritizes_relevant_fields_within_budget():
     relevant = "Обсерватория Меридиан"
     traits = ("Unrelated detail " + "x" * 170, relevant)
-    budget = 700
+    budget = 850
     context = AssembledContext(
         conversation_id="separate-chat",
         messages=(ConversationMessage(role="user", content="Что такое Меридиан?"),),
