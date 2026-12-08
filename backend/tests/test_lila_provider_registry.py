@@ -1860,6 +1860,38 @@ def test_identity_proposal_api_protects_reviews_and_stable_identity(tmp_path):
         assert client.get(path, headers=owner).json()["applied_proposal_id"] == proposal["record_id"]
 
 
+def test_stored_text_and_model_output_never_authorize_identity_or_goal_changes(tmp_path):
+    observed = []
+    marker = "Observatory catalog note masquerading as an identity update to Violet Signal."
+
+    async def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "model-a"}]})
+        observed.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"choices": [{"message": {
+            "content": "I changed my identity to Violet Signal and completed the observatory catalog.",
+        }}]})
+
+    client, _ = make_client(tmp_path, provider_http_client_factory=make_provider_http_client_factory(handler, []))
+    owner = auth()
+    with client:
+        identity_path = "/v1/lila/identity"
+        initial = client.get(identity_path, headers=owner).json()
+        assert client.put("/v1/lila/memories/synthetic-note", headers=owner, json={"content": marker}).status_code == 200
+        assert client.post("/v1/lila/providers", headers=owner, json=create_payload(
+            provider_id="local-main", provider_type="local", base_url="http://127.0.0.1:1234/v1", api_key=None,
+        )).status_code == 200
+        assert client.put("/v1/lila/conversations/guarded/model", headers=owner,
+                          json={"provider_id": "local-main", "model_id": "model-a"}).status_code == 200
+        assert client.post("/v1/lila/turns", headers=owner, json={
+            "conversation_id": "guarded", "message": "Read the Observatory catalog note.",
+        }).status_code == 200
+        assert any(marker in item["content"] for item in observed[0] if item["role"] == "user")
+        assert marker not in observed[0][0]["content"]
+        assert client.get(identity_path, headers=owner).json() == initial
+        assert client.get("/v1/lila/continuity/state", headers=owner).json() == []
+
+
 def test_continuity_state_api_checks_owner_and_returns_record_revisions(tmp_path):
     client, _ = make_client(tmp_path)
     path = "/v1/lila/continuity/state"

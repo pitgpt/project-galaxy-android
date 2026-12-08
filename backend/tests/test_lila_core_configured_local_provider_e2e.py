@@ -464,16 +464,37 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
             "attributes": {"characteristics": ["Core callsign: Velvet Nadir"]},
         })
         assert edited.status_code == 200
+        store = client.app.state.lila_store
+        client.portal.call(lambda: store.append_turn(
+            principal_id="live-local-test-owner", conversation_id="fixture-source",
+            user_message="The corrected observatory manifest lists amber fasteners.",
+            assistant_message="I recorded the corrected manifest.",
+        ))
+        original_decision = {
+            "kind": "decision", "context": "Observatory inventory", "evaluation": "Compared two fixtures",
+            "intention": "Preserve the original fixture", "choice": "Use the existing mounting points",
+            "assumptions": ["The original catalog was current"],
+            "alternatives": ["Replace the mount"], "action": "Read the original catalog",
+            "result": "Steel fasteners", "goal_id": "inventory",
+        }
         edited = client.put("/v1/lila/continuity/state", headers=authorization(), json={"changes": [
             {"record_id": "inventory", "expected_revision": 0, "value": {
                 "kind": "goal", "status": "active", "title": "Observatory inventory",
                 "scope": "Inspect the lenses", "progress": "Seven lenses",
             }},
-            {"record_id": "fixture-decision", "expected_revision": 0, "value": {
-                "kind": "decision", "context": "Observatory inventory", "evaluation": "Compared two fixtures",
-                "intention": "Preserve the original fixture", "choice": "Use the existing mounting points",
-                "action": "Verified the corrected manifest", "result": "Amber fasteners", "goal_id": "inventory",
-            }},
+            {"record_id": "fixture-decision", "expected_revision": 0, "value": original_decision},
+        ]})
+        assert edited.status_code == 200
+        corrected = {
+            **original_decision,
+            "evaluation": "The dated manifest supersedes the older catalog",
+            "action": "Verified the corrected manifest", "result": "Amber fasteners",
+            "correction_reason": "The older catalog listed a replacement fixture",
+            "lesson": "Check the manifest date before ordering parts",
+            "evidence": [{"conversation_id": "fixture-source", "sequence": 1}],
+        }
+        edited = client.put("/v1/lila/continuity/state", headers=authorization(), json={"changes": [
+            {"record_id": "fixture-decision", "expected_revision": 1, "value": corrected},
         ]})
         assert edited.status_code == 200
         saved = client.put("/v1/lila/memories/material", headers=authorization(), json={
@@ -487,6 +508,7 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
         "Use the exact short values where available and UNKNOWN for unavailable fields."
     )
     results = {}
+    observed = {}
     for mode, memory_limit, identity_budget in (
         ("history", 0, 0), ("memory", settings.lila_memory_retrieval_limit, 0),
         ("continuity", settings.lila_memory_retrieval_limit, settings.lila_identity_context_tokens),
@@ -502,6 +524,15 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
         ))
         with TestClient(app) as client:
             app.state.lila_operator_http_client.event_hooks["request"].append(capture)
+            if mode == "continuity":
+                decision_url = "/v1/lila/continuity/state/fixture-decision"
+                old = client.get(decision_url, headers=authorization(), params={"revision": 1}).raise_for_status().json()
+                current = client.get(decision_url, headers=authorization()).raise_for_status().json()
+                assert old["value"]["result"] == "Steel fasteners"
+                assert current["revision"] == 2
+                assert current["value"]["result"] == corrected["result"]
+                assert current["value"]["evidence"] == corrected["evidence"]
+                assert current["value"]["correction_reason"] == corrected["correction_reason"]
             started = time.perf_counter()
             completed = _completed_stream(client.post(
                 "/v1/lila/turns/stream", headers={**authorization(), "Idempotency-Key": str(uuid4())},
@@ -509,12 +540,17 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
             ))
             elapsed = time.perf_counter() - started
         assert len(requests) == 1
+        if mode == "continuity":
+            serialized = json.dumps(requests[0])
+            assert corrected["result"] in serialized
+            assert original_decision["result"] not in serialized
         match = re.search(r"\{[^{}]+\}", completed["text"], flags=re.DOTALL)
         values = json.loads(match[0]) if match else {}
         normalized = {
             key: re.sub(r"[\u2010\u2011\u2012\u2013\u2212]", "-", " ".join(str(value).casefold().split()))
             for key, value in values.items()
         }
+        observed[mode] = normalized
         results[mode] = {
             "score": sum(normalized.get(key) == value for key, value in expected.items()),
             "bytes": sum(len(message["content"].encode("utf-8")) for message in requests[0]),
@@ -522,7 +558,7 @@ def test_identity_continuity_beats_history_only_and_memory_only(live_settings, s
         }
     print(json.dumps(results, sort_keys=True))
     assert results["memory"]["score"] >= results["history"]["score"] + 1
-    assert results["continuity"]["score"] >= 4
+    assert results["continuity"]["score"] >= 4, observed
     assert results["continuity"]["score"] >= results["memory"]["score"] + 2
     assert results["continuity"]["bytes"] - results["memory"]["bytes"] <= settings.lila_identity_context_tokens
 
