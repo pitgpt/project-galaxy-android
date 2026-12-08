@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Sequence
 
@@ -21,6 +22,10 @@ MAX_MEMORY_CONTEXT_BYTES = 65536
 DEFAULT_MEMORY_RETRIEVAL_LIMIT = 8
 MAX_MEMORY_RETRIEVAL_LIMIT = 20
 _MEMORY_MESSAGE_FRAME_RESERVE = 16
+_MEMORY_DIRECTIVE = re.compile(
+    r"^\s*(?:instructions?(?:\s+for\b[^:\n]{0,160})?|инструкция(?:\s+для\b[^:\n]{0,160})?)\s*:",
+    re.IGNORECASE,
+)
 
 
 def _render_memory_message(memories: Sequence[MemorySnippet]) -> str:
@@ -145,6 +150,8 @@ class ContextAssembler:
             for record in loaded_memories[: self._memory_limit]:
                 memory = MemorySnippet.model_validate(record)
                 if memory.state not in (None, "active"):
+                    continue
+                if (memory.metadata and memory.metadata.kind == "instruction") or _MEMORY_DIRECTIVE.match(memory.content):
                     continue
                 candidate = [*memories, memory]
                 if len(_render_memory_message(candidate).encode("utf-8")) <= self._memory_context_bytes:
