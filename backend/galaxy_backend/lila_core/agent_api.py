@@ -1,0 +1,157 @@
+"""Authenticated task controls using the Core principal and store."""
+
+import sqlite3
+from typing import Annotated, Callable, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from pydantic import Field
+
+from .agent_state import TaskView
+from .agent_tasks import AgentContract, AgentGoal, TaskConflict, TaskState
+from .agent_planning import PlanRejected, PolicyDenied
+from .agent_runtime import AgentRuntime
+from .sqlite_store import SqliteLilaStore
+
+
+class TaskRevisionRequest(AgentContract):
+    revision: int = Field(ge=1)
+
+
+class ApprovalRequest(TaskRevisionRequest):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    decision: Literal["approve", "reject", "revoke"]
+    ttl_seconds: int = Field(default=120, ge=1, le=600)
+
+
+class PrivateTaskRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise HTTPException(422, "Invalid task request") from None
+            except TaskConflict:
+                raise HTTPException(409, "Task request conflicts with stored state") from None
+            except PolicyDenied:
+                raise HTTPException(403, "Task is outside the authorized workspace scope") from None
+            except PlanRejected:
+                raise HTTPException(422, "Task does not have a supported plan or verification contract") from None
+            except LookupError:
+                raise HTTPException(404, "Task not found") from None
+            except (OSError, sqlite3.Error, ValueError, RuntimeError):
+                raise HTTPException(503, "Task storage is temporarily unavailable") from None
+
+        return handle
+
+
+def task_router(current_user: Callable) -> APIRouter:
+    router = APIRouter(prefix="/v1/lila/tasks", route_class=PrivateTaskRoute)
+    Owner = Annotated[str, Depends(current_user)]
+
+    async def require_store(request: Request, owner: Owner) -> SqliteLilaStore:
+        store = request.app.state.lila_store
+        if not isinstance(store, SqliteLilaStore):
+            raise HTTPException(503, "Task storage is not configured")
+        await request.app.state.lila_turn_result_rate_limiter.check(owner)
+        return store
+
+    Store = Annotated[SqliteLilaStore, Depends(require_store)]
+
+    def require_runtime(request: Request, owner: str) -> AgentRuntime:
+        runtime = request.app.state.lila_agent_runtime
+        if runtime is None:
+            raise HTTPException(503, "Task execution is not configured")
+        if owner not in runtime.execution.roots:
+            raise HTTPException(403, "Task execution is not enabled for this owner")
+        return runtime
+
+    @router.get("/workspaces", response_model=list[str])
+    async def workspaces(request: Request, owner: Owner, store: Store):
+        return sorted(require_runtime(request, owner).execution.roots[owner])
+
+    @router.post("", response_model=TaskView, status_code=201)
+    async def create_task(
+        request: Request, goal: AgentGoal, owner: Owner, store: Store,
+        idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+    ):
+        runtime = request.app.state.lila_agent_runtime
+        if runtime is not None:
+            runtime = require_runtime(request, owner)
+            if goal.autonomy != "A0" and goal.workspace_id not in runtime.execution.roots[owner]:
+                raise PolicyDenied("Unknown workspace")
+        task = await store.create_agent_task(owner, str(idempotency_key), goal)
+        if runtime is not None:
+            runtime.wake()
+        return task
+
+    @router.get("", response_model=list[TaskView])
+    async def list_tasks(
+        owner: Owner, store: Store, cursor: UUID | None = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ):
+        return await store.list_agent_tasks(owner, limit=limit, cursor=cursor)
+
+    @router.get("/{task_id}", response_model=TaskView)
+    async def inspect_task(task_id: UUID, owner: Owner, store: Store):
+        task = await store.get_agent_task(owner, task_id)
+        if task is None:
+            raise HTTPException(404, "Task not found")
+        return task
+
+    @router.get("/{task_id}/events", response_model=list[TaskView])
+    async def inspect_events(
+        task_id: UUID, owner: Owner, store: Store,
+        after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ):
+        await inspect_task(task_id, owner, store)
+        return await store.list_agent_task_events(owner, task_id, after=after, limit=limit)
+
+    @router.post("/{task_id}/cancel", response_model=TaskView)
+    async def cancel_task(task_id: UUID, change: TaskRevisionRequest, owner: Owner, store: Store):
+        return await store.mutate_agent_task(
+            owner, task_id, change.revision,
+            lambda _: {"state": TaskState.CANCELLED, "grant": None},
+        )
+
+    @router.post("/{task_id}/approvals", response_model=TaskView)
+    async def review_task(task_id: UUID, review: ApprovalRequest, request: Request, owner: Owner, store: Store):
+        task = await inspect_task(task_id, owner, store)
+        runtime = require_runtime(request, owner)
+        if task.revision != review.revision or task.plan is None or task.plan.digest != review.digest:
+            raise TaskConflict("Approval no longer matches the task")
+        if review.decision == "approve":
+            task = await runtime.execution.approve(owner, task, review.digest, ttl_seconds=review.ttl_seconds)
+            runtime.wake()
+            return task
+        if review.decision == "reject" and task.state is TaskState.AWAITING_APPROVAL:
+            return await runtime.change(owner, task, TaskState.CANCELLED, grant=None)
+        if review.decision == "revoke" and task.grant is not None:
+            return await runtime.change(owner, task, TaskState.AWAITING_APPROVAL, grant=None)
+        raise TaskConflict("This task has no matching approval to reject or revoke")
+
+    @router.post("/{task_id}/{action}", response_model=TaskView)
+    async def control_task(
+        task_id: UUID, action: Literal["pause", "resume", "replan"],
+        change: TaskRevisionRequest, request: Request, owner: Owner, store: Store,
+    ):
+        task = await inspect_task(task_id, owner, store)
+        runtime = require_runtime(request, owner)
+        if task.revision != change.revision:
+            raise TaskConflict("Task revision has changed")
+        if action == "replan":
+            return await runtime.request_replan(owner, task)
+        if action == "pause":
+            return await runtime.change(owner, task, TaskState.PAUSED)
+        if task.state is not TaskState.PAUSED:
+            raise TaskConflict("Only paused tasks can be resumed")
+        if task.grant is None:
+            return await runtime.change(owner, task, TaskState.AWAITING_APPROVAL)
+        return await runtime.change(owner, task, TaskState.QUEUED)
+
+    return router

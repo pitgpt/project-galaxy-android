@@ -1,0 +1,88 @@
+"""Versioned contracts for owner-scoped Core tasks."""
+
+from enum import StrEnum
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+
+TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+TaskKey = Annotated[str, StringConstraints(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9._-]+$")]
+
+
+class AgentContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+
+
+class TaskBudget(AgentContract):
+    seconds: int = Field(default=120, ge=1, le=900)
+    tokens: int = Field(default=2048, ge=64, le=8192)
+    steps: int = Field(default=8, ge=1, le=16)
+    output_bytes: int = Field(default=32768, ge=1, le=262144)
+
+
+class TaskEvidenceRequirement(AgentContract):
+    path: Annotated[str, StringConstraints(min_length=1, max_length=240)]
+    check: Literal["directory", "regular_file", "sha256", "exit_zero"]
+    expected_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class AgentGoal(AgentContract):
+    protocol_version: Literal[1] = 1
+    objective: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
+    deliverables: list[TaskText] = Field(min_length=1, max_length=8)
+    acceptance: list[TaskText] = Field(min_length=1, max_length=8)
+    constraints: list[TaskText] = Field(default_factory=list, max_length=8)
+    dependencies: list[Annotated[UUID, Field(strict=False)]] = Field(default_factory=list, max_length=8)
+    evidence: list[TaskEvidenceRequirement] = Field(default_factory=list, max_length=8)
+    workspace_id: TaskKey | None = None
+    conversation_id: TaskText | None = Field(default=None, max_length=128)
+    autonomy: Literal["A0", "A1", "A2"] = "A0"
+    remember_verified_outcome: bool = False
+    priority: int = Field(default=0, ge=0, le=9)
+    budget: TaskBudget = Field(default_factory=TaskBudget)
+
+
+class TaskState(StrEnum):
+    CREATED = "created"
+    PLANNING = "planning"
+    PLANNED = "planned"
+    AWAITING_APPROVAL = "awaiting_approval"
+    QUEUED = "queued"
+    RUNNING = "running"
+    PAUSED = "paused"
+    VERIFYING = "verifying"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+TASK_TRANSITIONS = {
+    TaskState.CREATED: {TaskState.PLANNING, TaskState.CANCELLED},
+    TaskState.PLANNING: {
+        TaskState.PLANNED, TaskState.AWAITING_APPROVAL, TaskState.FAILED, TaskState.INTERRUPTED, TaskState.CANCELLED,
+    },
+    TaskState.PLANNED: {TaskState.AWAITING_APPROVAL, TaskState.PLANNING, TaskState.CANCELLED},
+    TaskState.AWAITING_APPROVAL: {TaskState.QUEUED, TaskState.PLANNING, TaskState.CANCELLED},
+    TaskState.QUEUED: {
+        TaskState.RUNNING, TaskState.VERIFYING, TaskState.AWAITING_APPROVAL,
+        TaskState.PAUSED, TaskState.CANCELLED, TaskState.FAILED,
+    },
+    TaskState.RUNNING: {
+        TaskState.VERIFYING, TaskState.AWAITING_APPROVAL, TaskState.PAUSED, TaskState.FAILED, TaskState.CANCELLED,
+        TaskState.INTERRUPTED, TaskState.OUTCOME_UNKNOWN,
+    },
+    TaskState.PAUSED: {TaskState.QUEUED, TaskState.AWAITING_APPROVAL, TaskState.CANCELLED},
+    TaskState.VERIFYING: {
+        TaskState.COMPLETED, TaskState.FAILED, TaskState.INTERRUPTED, TaskState.CANCELLED,
+    },
+    TaskState.INTERRUPTED: {TaskState.PLANNING, TaskState.QUEUED, TaskState.CANCELLED, TaskState.FAILED},
+    TaskState.FAILED: {TaskState.PLANNING},
+}
+
+
+class TaskConflict(RuntimeError):
+    """The supplied task revision, idempotency key or transition conflicts."""

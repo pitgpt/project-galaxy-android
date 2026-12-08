@@ -82,6 +82,10 @@ class ManagedProviderModelAdapter:
     def model_id(self) -> str:
         return self._config.model_id
 
+    @property
+    def permits_local_task_planning(self) -> bool:
+        return self._config.permits_retrieved_memory
+
     async def generate(self, context: AssembledContext):
         return await self.generate_stream(context)
 

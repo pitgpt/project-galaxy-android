@@ -1,0 +1,98 @@
+import asyncio
+import sqlite3
+from contextlib import closing
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from galaxy_backend.lila_core.agent_tasks import AgentGoal, TaskConflict, TaskState
+from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
+from galaxy_backend.main import create_app
+from test_lila_core_api import FakeAuthenticator, FakeHttpClient, make_settings
+
+KEY = b"\x31" * 32
+
+
+def test_goal_forbids_client_owned_identity_and_permissions():
+    for field in ("principal_id", "identity_revision", "grants", "workspace_root"):
+        with pytest.raises(ValidationError):
+            AgentGoal.model_validate({
+                "objective": "Inventory fixtures", "deliverables": ["Inventory"],
+                "acceptance": ["All names accounted for"], field: "claimed",
+            })
+
+
+@pytest.mark.asyncio
+async def test_task_revisions_survive_backup_and_are_owner_scoped(tmp_path):
+    database = tmp_path / "core.sqlite3"
+    backup = tmp_path / "backup.sqlite3"
+    store = SqliteLilaStore(database, KEY)
+    goal = AgentGoal(
+        objective="Inventory synthetic fixture directory", deliverables=["Inventory"],
+        acceptance=["All fixture names accounted for"],
+    )
+    a, b = await asyncio.gather(*(
+        store.create_agent_task("owner", "create-1", goal) for _ in range(2)
+    ))
+    assert a == b
+    identity = await store.get_identity("owner")
+    assert (a.identity_id, a.identity_revision) == (identity.identity_id, identity.revision)
+    with pytest.raises(TaskConflict):
+        await store.create_agent_task(
+            "owner", "create-1", goal.model_copy(update={"objective": "Different"})
+        )
+    assert await store.get_agent_task("other", a.task_id) is None
+    assert not await store.list_agent_tasks("other")
+    assert not await store.list_agent_task_events("other", a.task_id)
+    with pytest.raises(TaskConflict):
+        await store.advance_agent_task("owner", a.task_id, a.revision, TaskState.COMPLETED)
+
+    planned, rival = await asyncio.gather(
+        store.advance_agent_task("owner", a.task_id, a.revision, TaskState.PLANNING),
+        store.advance_agent_task("owner", a.task_id, a.revision, TaskState.CANCELLED),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(item, TaskConflict) for item in (planned, rival)) == 1
+    current = await store.get_agent_task("owner", a.task_id)
+    assert current.revision == 2
+    assert current.goal == goal
+    assert await store.list_agent_tasks("owner") == (current,)
+    assert await store.list_agent_task_events("owner", a.task_id, after=1) == (current,)
+    assert await asyncio.to_thread(store.backup_existing_to, backup) == 18
+    assert await SqliteLilaStore(backup, KEY).get_agent_task("owner", a.task_id) == current
+    with closing(sqlite3.connect(backup)) as connection:
+        rows = connection.execute("SELECT ciphertext FROM lila_agent_task_revisions").fetchall()
+    assert len(rows) == 2
+    assert goal.objective.encode() not in backup.read_bytes()
+
+
+def test_task_api_requires_authenticated_owner_and_revisions(tmp_path):
+    app = create_app(
+        settings=make_settings(),
+        authenticator=FakeAuthenticator(), http_client=FakeHttpClient(),
+        lila_store=SqliteLilaStore(tmp_path / "core.sqlite3", KEY),
+    )
+    a = {"Authorization": "Bearer user-a-token", "Idempotency-Key": str(uuid4())}
+    b = {"Authorization": "Bearer user-b-token"}
+    goal = {
+        "objective": "Inventory synthetic fixtures", "deliverables": ["Inventory"],
+        "acceptance": ["All names accounted for"],
+    }
+    base = "/v1/lila/tasks"
+    with TestClient(app) as client:
+        assert client.get(base).status_code == 401
+        response = client.post(base, headers=a, json=goal)
+        assert response.status_code == 201
+        snapshot = response.json()
+        task = f"{base}/{snapshot['task_id']}"
+        assert client.post(base, headers=a, json=goal).json() == snapshot
+        assert client.get(base, headers=b).json() == []
+        assert client.get(task, headers=b).status_code == 404
+        assert client.get(f"{task}/events", headers=b).status_code == 404
+        assert client.post(f"{task}/cancel", headers=b, json={"revision": 1}).status_code == 404
+        cancelled = client.post(f"{task}/cancel", headers=a, json={"revision": 1})
+        assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+        assert client.post(f"{task}/cancel", headers=a, json={"revision": 1}).status_code == 409
+        assert [x["state"] for x in client.get(f"{task}/events", headers=a).json()] == ["created", "cancelled"]

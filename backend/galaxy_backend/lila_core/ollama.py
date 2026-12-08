@@ -65,6 +65,10 @@ class OllamaModelAdapter:
             provider_id=self.provider_id, model_id=self.model_id,
         )
 
+    @property
+    def permits_local_task_planning(self) -> bool:
+        return self._config.permits_retrieved_memory
+
     @staticmethod
     def _raise_status(status_code: int) -> None:
         if status_code in {408, 425, 429} or 500 <= status_code <= 599:
@@ -157,6 +161,10 @@ class OllamaModelAdapter:
             "messages": self._messages(context),
             "stream": stream,
         }
+        if context.max_output_tokens is not None:
+            body["options"] = {"num_predict": context.max_output_tokens}
+        if context.task_response_schema is not None:
+            body["format"] = context.task_response_schema
         timeout = float(self._config.timeout_seconds)
         try:
             async with (

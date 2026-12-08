@@ -82,6 +82,7 @@ class Settings:
     lila_provider_model_id: str | None = None
     lila_provider_api_key: str | None = field(default=None, repr=False)
     lila_provider_timeout_seconds: float = 30.0
+    lila_agent_workspaces_json: str | None = field(default=None, repr=False)
     lila_database_path: str | None = None
     lila_storage_encryption_key: bytes | None = field(default=None, repr=False)
     lila_system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
@@ -319,6 +320,7 @@ class Settings:
             lila_provider_api_key=lila_provider_api_key,
             lila_provider_timeout_seconds=lila_provider_timeout_seconds,
             lila_local_reasoning_off_model_id=os.getenv("LILA_LOCAL_REASONING_OFF_MODEL_ID") or None,
+            lila_agent_workspaces_json=os.getenv("LILA_AGENT_WORKSPACES_JSON") or None,
             lila_database_path=lila_database_path,
             lila_storage_encryption_key=lila_storage_encryption_key,
             lila_system_prompt=lila_system_prompt,

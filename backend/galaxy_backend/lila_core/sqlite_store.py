@@ -28,11 +28,13 @@ from contextlib import closing
 from pathlib import Path
 from threading import Lock
 from typing import Callable, NamedTuple, Sequence
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .agent_state import TaskSnapshot, check_successor
+from .agent_tasks import AgentGoal, TaskConflict, TaskState
 from .contracts import CoreTurnResponse, LilaCharacterProfile
 from .continuity import (
     Checkpoint, ContinuityChange, ContinuityConflict, ContinuityRevision, Decision, Goal,
@@ -55,6 +57,7 @@ from .memory import (
     ResolvedMemoryEvidence,
     StoredConversationMessage,
     StoredMemoryRecord,
+    TaskMemoryEvidence,
 )
 from .memory_extraction import ExtractedMemory, extract_user_memory, normalize_memory_content, opposite_preferences
 from .memory_model_extraction import LocalModelMemoryExtractor
@@ -305,7 +308,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 17
+    _SCHEMA_VERSION = 18
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -555,6 +558,7 @@ class SqliteLilaStore:
                 "lila_memory_vector_checkpoint": 15,
                 "lila_identity_revisions": 16,
                 "lila_continuity_revisions": 17,
+                "lila_agent_task_revisions": 18,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -659,6 +663,27 @@ class SqliteLilaStore:
                     elif revision != previous.revision + 1 or record.value.kind != previous.value.kind:
                         raise LilaStoreIntegrityError("Snapshot continuity revision history is inconsistent")
                     previous_key, previous = (owner, key), record
+            if version >= 18:
+                previous_task = None
+                previous_record = None
+                for owner, key, revision, request_key, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, task_key, revision, request_key, nonce, ciphertext "
+                    "FROM lila_agent_task_revisions ORDER BY owner_key, task_key, revision"
+                ):
+                    record = self._decode_agent_task(owner, key, revision, request_key, nonce, ciphertext)
+                    if (owner, key) != previous_task:
+                        identity = self._read_identity(snapshot, owner, record.identity_revision)
+                        if (
+                            revision != 1 or record.state is not TaskState.CREATED
+                            or identity is None or identity.identity_id != record.identity_id
+                        ):
+                            raise LilaStoreIntegrityError("Snapshot task creation is inconsistent")
+                    else:
+                        try:
+                            check_successor(previous_record, record)
+                        except TaskConflict:
+                            raise LilaStoreIntegrityError("Snapshot task history is inconsistent") from None
+                    previous_task, previous_record = (owner, key), record
             return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
@@ -946,6 +971,24 @@ class SqliteLilaStore:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_continuity_revisions'"
                 ).fetchone() is None:
                     raise LilaStoreIntegrityError("Lila store is missing continuity revisions")
+                if version < 18:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_agent_task_revisions (
+                            owner_key TEXT NOT NULL,
+                            task_key TEXT NOT NULL,
+                            revision INTEGER NOT NULL CHECK(revision > 0),
+                            request_key TEXT,
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            CHECK((revision = 1) = (request_key IS NOT NULL)),
+                            PRIMARY KEY(owner_key, task_key, revision),
+                            UNIQUE(owner_key, request_key)
+                        ) WITHOUT ROWID"""
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_agent_task_revisions'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing agent task revisions")
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -2082,6 +2125,10 @@ class SqliteLilaStore:
 
     async def save_memory(self, *, principal_id: str, memory: MemorySnippet) -> None:
         validated = MemorySnippet.model_validate(memory)
+        if validated.memory_id.startswith("agent-outcome-") or (
+            validated.metadata is not None and validated.metadata.origin == "core_verified_task"
+        ):
+            raise ValueError("Verified task memories are written by the task store")
         await self.initialize()
         owner_key = self._owner_key(principal_id)
         memory_key = self._resource_key("memory", validated.memory_id, 128)
@@ -2141,32 +2188,33 @@ class SqliteLilaStore:
                         connection.execute("COMMIT")
                         return
                     self._archive_memory_revision(connection, owner_key, memory_key, old_memory)
-                nonce, ciphertext = self._encrypt(
-                    memory.model_dump_json(exclude_none=True).encode("utf-8"),
-                    self._aad("memory", owner_key, memory_key),
-                )
-                connection.execute(
-                    """INSERT INTO lila_memories(owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms)
-                    VALUES(?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(owner_key, memory_key) DO UPDATE SET
-                      nonce=excluded.nonce, ciphertext=excluded.ciphertext, updated_at_ms=excluded.updated_at_ms""",
-                    (owner_key, memory_key, nonce, ciphertext, now, now),
-                )
-                connection.execute(
-                    "DELETE FROM lila_memory_terms WHERE owner_key=? AND memory_key=?",
-                    (owner_key, memory_key),
-                )
-                indexed_terms = term_keys or ("",)
-                connection.executemany(
-                    "INSERT INTO lila_memory_terms(owner_key, memory_key, term_key) VALUES(?, ?, ?)",
-                    ((owner_key, memory_key, term_key) for term_key in indexed_terms),
-                )
+                self._put_indexed_memory(connection, owner_key, memory_key, memory, term_keys, now)
                 connection.execute("COMMIT")
             except BaseException:
                 connection.execute("ROLLBACK")
                 raise
         finally:
             connection.close()
+
+    def _put_indexed_memory(
+        self, connection: sqlite3.Connection, owner: str, key: str, memory: MemorySnippet,
+        terms: tuple[str, ...], now: int,
+    ) -> None:
+        nonce, ciphertext = self._encrypt(
+            memory.model_dump_json(exclude_none=True).encode("utf-8"), self._aad("memory", owner, key),
+        )
+        connection.execute(
+            """INSERT INTO lila_memories(owner_key, memory_key, nonce, ciphertext, created_at_ms, updated_at_ms)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(owner_key, memory_key) DO UPDATE SET
+              nonce=excluded.nonce, ciphertext=excluded.ciphertext, updated_at_ms=excluded.updated_at_ms""",
+            (owner, key, nonce, ciphertext, now, now),
+        )
+        connection.execute("DELETE FROM lila_memory_terms WHERE owner_key=? AND memory_key=?", (owner, key))
+        connection.executemany(
+            "INSERT INTO lila_memory_terms(owner_key, memory_key, term_key) VALUES(?, ?, ?)",
+            ((owner, key, term) for term in (terms or ("",))),
+        )
 
     def _update_memory_payload(
         self, connection: sqlite3.Connection, owner_key: str, memory_key: str, memory: MemorySnippet
@@ -2988,6 +3036,218 @@ class SqliteLilaStore:
             (owner_key, record.revision, nonce, ciphertext),
         )
 
+    def _decode_agent_task(
+        self, owner: str, key: str, revision: int, request_key: str | None,
+        nonce: bytes, ciphertext: bytes,
+    ) -> TaskSnapshot:
+        plaintext = self._decrypt(
+            nonce, ciphertext, self._aad("agent_task", owner, key, f"{revision}:{request_key or ''}"),
+        )
+        try:
+            record = TaskSnapshot.model_validate_json(plaintext)
+            if record.revision != revision or self._resource_key("agent_task", str(record.task_id), 36) != key:
+                raise ValueError
+            return record
+        except ValueError:
+            raise LilaStoreIntegrityError("Lila task record failed validation") from None
+
+    def _agent_task_rows(
+        self, connection: sqlite3.Connection, owner: str, selector: str, params: tuple,
+    ) -> tuple[TaskSnapshot, ...]:
+        rows = connection.execute(
+            "SELECT task_key, revision, request_key, nonce, ciphertext FROM lila_agent_task_revisions "
+            "WHERE owner_key=? " + selector, (owner, *params),
+        )
+        return tuple(self._decode_agent_task(owner, *row) for row in rows)
+
+    def _append_agent_task(
+        self, connection: sqlite3.Connection, owner: str, record: TaskSnapshot,
+        request_key: str | None = None,
+    ) -> None:
+        key = self._resource_key("agent_task", str(record.task_id), 36)
+        nonce, ciphertext = self._encrypt(
+            record.model_dump_json().encode("utf-8"),
+            self._aad("agent_task", owner, key, f"{record.revision}:{request_key or ''}"),
+        )
+        connection.execute(
+            "INSERT INTO lila_agent_task_revisions VALUES (?, ?, ?, ?, ?, ?)",
+            (owner, key, record.revision, request_key, nonce, ciphertext),
+        )
+
+    def _create_agent_task_sync(
+        self, owner: str, request_key: str, goal: AgentGoal,
+    ) -> TaskSnapshot:
+        baseline = self._get_identity_sync(owner, None)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                existing = self._agent_task_rows(connection, owner, "AND request_key=?", (request_key,))
+                if existing:
+                    if existing[0].goal != goal:
+                        raise TaskConflict("Idempotency key already belongs to a different goal")
+                    return existing[0]
+                identity = self._read_identity(connection, owner) or baseline
+                record = TaskSnapshot(
+                    task_id=uuid4(), identity_id=identity.identity_id, identity_revision=identity.revision,
+                    goal=goal, state=TaskState.CREATED, revision=1, recorded_at_ms=time.time_ns() // 1_000_000,
+                )
+                self._append_agent_task(connection, owner, record, request_key)
+                self._record_agent_continuity(connection, owner, record)
+                return record
+
+    async def create_agent_task(self, principal_id: str, idempotency_key: str, goal: AgentGoal) -> TaskSnapshot:
+        owner = self._owner_key(principal_id)
+        request_key = self._resource_key("agent_task_request", idempotency_key, 128)
+        await self.initialize()
+        return await asyncio.to_thread(self._create_agent_task_sync, owner, request_key, goal)
+
+    def _read_agent_task(
+        self, connection: sqlite3.Connection, owner: str, key: str,
+    ) -> TaskSnapshot | None:
+        rows = self._agent_task_rows(
+            connection, owner, "AND task_key=? ORDER BY revision DESC LIMIT 1", (key,),
+        )
+        return rows[0] if rows else None
+
+    async def get_agent_task(self, principal_id: str, task_id: UUID) -> TaskSnapshot | None:
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("agent_task", str(task_id), 36)
+        await self.initialize()
+
+        def read() -> TaskSnapshot | None:
+            with closing(self._connect()) as connection:
+                return self._read_agent_task(connection, owner, key)
+
+        return await asyncio.to_thread(read)
+
+    async def list_agent_tasks(
+        self, principal_id: str, *, limit: int = 50, cursor: UUID | None = None,
+    ) -> tuple[TaskSnapshot, ...]:
+        owner = self._owner_key(principal_id)
+        start = self._resource_key("agent_task", str(cursor), 36) if cursor is not None else ""
+        if not 1 <= limit <= 100:
+            raise ValueError("Invalid task page size")
+        await self.initialize()
+
+        def read() -> tuple[TaskSnapshot, ...]:
+            with closing(self._connect()) as connection:
+                return self._agent_task_rows(
+                    connection, owner, "AND task_key>? GROUP BY task_key HAVING revision=MAX(revision) "
+                    "ORDER BY task_key LIMIT ?", (start, limit),
+                )
+
+        return await asyncio.to_thread(read)
+
+    async def list_agent_task_events(
+        self, principal_id: str, task_id: UUID, *, after: int = 0, limit: int = 50,
+    ) -> tuple[TaskSnapshot, ...]:
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("agent_task", str(task_id), 36)
+        if after < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid task event page")
+        await self.initialize()
+
+        def read() -> tuple[TaskSnapshot, ...]:
+            with closing(self._connect()) as connection:
+                return self._agent_task_rows(
+                    connection, owner, "AND task_key=? AND revision>? ORDER BY revision LIMIT ?",
+                    (key, after, limit),
+                )
+
+        return await asyncio.to_thread(read)
+
+    def _mutate_agent_task_sync(
+        self, owner: str, key: str, expected_revision: int,
+        change: Callable[[TaskSnapshot], dict[str, object]],
+    ) -> TaskSnapshot:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                record = self._read_agent_task(connection, owner, key)
+                if record is None:
+                    raise LookupError("Task not found")
+                if expected_revision != record.revision:
+                    raise TaskConflict("Task revision has changed")
+                updated = TaskSnapshot.model_validate({
+                    **{name: getattr(record, name) for name in TaskSnapshot.model_fields},
+                    **change(record), "revision": record.revision + 1,
+                    "recorded_at_ms": time.time_ns() // 1_000_000,
+                })
+                check_successor(record, updated)
+                self._append_agent_task(connection, owner, updated)
+                if updated.state != record.state:
+                    self._record_agent_continuity(connection, owner, updated)
+                return updated
+
+    def _record_agent_continuity(
+        self, connection: sqlite3.Connection, owner: str, task: TaskSnapshot,
+    ) -> None:
+        goal_id = f"agent-task-{task.task_id}"
+        previous = self._read_continuity_record(connection, owner, goal_id)
+        statuses = {
+            TaskState.COMPLETED: "completed",
+            TaskState.CANCELLED: "cancelled",
+            TaskState.PAUSED: "paused",
+            TaskState.FAILED: "blocked",
+            TaskState.OUTCOME_UNKNOWN: "blocked",
+        }
+        goal = Goal(
+            title=f"Owner task {task.task_id}", scope="Core agent task",
+            status=statuses.get(task.state, "active"), priority=task.goal.priority,
+            progress=f"Task state: {task.state.value}. Verified steps: {len(task.checkpoints)}.",
+        )
+        self._write_continuity_revision(connection, owner, ContinuityRevision(
+            record_id=goal_id, revision=1 if previous is None else previous.revision + 1,
+            value=goal, recorded_at_ms=task.recorded_at_ms, source="core_task",
+        ))
+        if task.state not in {TaskState.COMPLETED, TaskState.FAILED, TaskState.OUTCOME_UNKNOWN}:
+            return
+        decision_id = f"agent-decision-{task.task_id}"
+        previous_decision = self._read_continuity_record(connection, owner, decision_id)
+        self._write_continuity_revision(connection, owner, ContinuityRevision(
+            record_id=decision_id, revision=1 if previous_decision is None else previous_decision.revision + 1,
+            value=Decision(
+                goal_id=goal_id, context=f"Agent task {task.task_id} revision {task.revision}",
+                evaluation="Core recorded deterministic tool evidence in the task store.",
+                intention="Evaluate the owner's evidence requirements.",
+                choice=task.state.value,
+                result=f"Verified steps: {len(task.checkpoints)}. Error code: {task.error_code or 'none'}.",
+            ),
+            recorded_at_ms=task.recorded_at_ms, source="core_task",
+        ))
+        if task.state is TaskState.COMPLETED and task.goal.remember_verified_outcome:
+            assert task.plan is not None
+            tools = ", ".join(sorted({step.tool_id for step in task.plan.steps}))
+            outcome = MemorySnippet(
+                memory_id=f"agent-outcome-{task.task_id}",
+                content=f"Core verified {len(task.checkpoints)} steps of an owner task. Tools used: {tools}.",
+                metadata=MemoryMetadata(
+                    kind="observation", subject="verified agent task outcome", confidence=1.0,
+                    observed_at_ms=task.recorded_at_ms, layer="episodic", origin="core_verified_task",
+                    task_evidence=TaskMemoryEvidence(task_id=str(task.task_id), task_revision=task.revision),
+                ),
+            )
+            key = self._resource_key("memory", outcome.memory_id, 128)
+            self._put_indexed_memory(
+                connection, owner, key, outcome, self._term_keys(owner, outcome.content), task.recorded_at_ms,
+            )
+
+    async def advance_agent_task(
+        self, principal_id: str, task_id: UUID, expected_revision: int, state: TaskState,
+    ) -> TaskSnapshot:
+        return await self.mutate_agent_task(
+            principal_id, task_id, expected_revision, lambda _: {"state": state},
+        )
+
+    async def mutate_agent_task(
+        self, principal_id: str, task_id: UUID, expected_revision: int,
+        change: Callable[[TaskSnapshot], dict[str, object]],
+    ) -> TaskSnapshot:
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("agent_task", str(task_id), 36)
+        await self.initialize()
+        return await asyncio.to_thread(self._mutate_agent_task_sync, owner, key, expected_revision, change)
+
     async def get_identity(self, principal_id: str, *, revision: int | None = None) -> IdentityRevision:
         await self.initialize()
         return await asyncio.to_thread(self._get_identity_sync, self._owner_key(principal_id), revision)
@@ -3188,6 +3448,8 @@ class SqliteLilaStore:
             raise ValueError("Continuity transitions require 1 to 16 distinct record identifiers")
         if any(isinstance(change.value, IdentityProposal) for change in changes):
             raise ContinuityConflict("Identity proposals use the protected review workflow")
+        if any(change.record_id.startswith(("agent-task-", "agent-decision-")) for change in changes):
+            raise ContinuityConflict("Agent continuity is derived from the protected task store")
         await self.initialize()
         return await asyncio.to_thread(self._update_continuity_sync, self._owner_key(principal_id), changes)
 

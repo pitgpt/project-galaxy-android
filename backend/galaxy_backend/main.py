@@ -5,7 +5,7 @@ import time
 import uuid
 from dataclasses import replace
 from uuid import UUID
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import sqlite3
 from typing import Annotated, Any
 
@@ -33,6 +33,10 @@ from .lila_core.contracts import (
     ConversationModelSelectionResponse,
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
+from .lila_core.agent_api import task_router
+from .lila_core.agent_execution import AgentExecution
+from .lila_core.agent_model_planner import AgentModelPlanner
+from .lila_core.agent_runtime import AgentRuntime, workspace_configuration
 from .lila_core.context import AssembledContext, ContextAssembler
 from .lila_core.continuity import (
     ContinuityConflict, ContinuityRevision, ContinuityTransition,
@@ -409,6 +413,26 @@ def create_app(
             app.state.lila_core_service = None
             app.state.lila_provider_adapter = lila_provider_adapter
 
+        agent_worker = None
+        agent_config = app.state.settings.lila_agent_workspaces_json
+        if agent_config:
+            agent_store = app.state.lila_store
+            agent_resolver = app.state.lila_adapter_resolver
+            if not isinstance(agent_store, SqliteLilaStore) or agent_resolver is None:
+                raise RuntimeError("The agent runtime requires the configured Core store and model router")
+            agent_execution = AgentExecution(agent_store, workspace_configuration(agent_config))
+            agent_memory_tokens = app.state.settings.lila_memory_context_tokens
+            agent_context = ContextAssembler(
+                agent_store, app.state.lila_context_memory_reader, history_limit=0,
+                self_model_reader=agent_store.load_self_model,
+                identity_context_tokens=app.state.settings.lila_identity_context_tokens,
+                memory_limit=min(4, app.state.settings.lila_memory_retrieval_limit),
+                memory_context_bytes=min(4096, app.state.settings.lila_memory_context_bytes),
+                memory_context_tokens=1024 if agent_memory_tokens is None else min(1024, agent_memory_tokens),
+            )
+            agent_runtime = AgentRuntime(agent_execution, AgentModelPlanner(agent_store, agent_context, agent_resolver))
+            app.state.lila_agent_runtime = agent_runtime
+            agent_worker = asyncio.create_task(agent_runtime.worker())
         maintenance_stop = asyncio.Event()
         maintenance_task = None
         maintenance_store = app.state.lila_store
@@ -426,6 +450,10 @@ def create_app(
         try:
             yield
         finally:
+            if agent_worker is not None:
+                agent_worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await agent_worker
             if maintenance_task is not None:
                 maintenance_stop.set()
                 await maintenance_task
@@ -505,6 +533,7 @@ def create_app(
 
     app = FastAPI(title="Galaxy Backend", version="0.2.0", lifespan=lifespan)
     app.state.lila_core_service = lila_core_service
+    app.state.lila_agent_runtime = None
     app.state.lila_store = lila_store
     app.state.lila_history_reader = lila_history_reader
     app.state.lila_memory_reader = lila_memory_reader or lila_store
@@ -2120,6 +2149,7 @@ def create_app(
             raise HTTPException(status_code=503, detail="Realtime session service temporarily unavailable", headers={"Retry-After": "5"}) from exc
         return {"status": "closed"}
 
+    app.include_router(task_router(current_user))
     return app
 
 

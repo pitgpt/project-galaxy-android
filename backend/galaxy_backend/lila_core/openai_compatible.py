@@ -345,6 +345,10 @@ class OpenAICompatibleModelAdapter:
             provider_id=self.provider_id, model_id=self.model_id,
         )
 
+    @property
+    def permits_local_task_planning(self) -> bool:
+        return self._config.permits_retrieved_memory
+
     async def generate(self, context: AssembledContext) -> CoreTurnResponse:
         return await self.generate_stream(context)
 
@@ -376,6 +380,13 @@ class OpenAICompatibleModelAdapter:
             "messages": self._messages(context),
             "stream": stream,
         }
+        if context.max_output_tokens is not None:
+            body["max_tokens"] = context.max_output_tokens
+        if context.task_response_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "agent_plan", "strict": True, "schema": context.task_response_schema},
+            }
         if self._config.model_id == self._config.reasoning_off_model_id and self._config.is_local_endpoint:
             body["reasoning_effort"] = "none"
         timeout = float(self._config.timeout_seconds)

@@ -105,7 +105,7 @@ class ContinuityRevision(ContinuityValue):
     revision: RevisionNumber
     value: ContinuityData
     recorded_at_ms: int = Field(ge=0)
-    source: Literal["owner"] = "owner"
+    source: Literal["owner", "core_task"] = "owner"
 
 
 class ContinuityConflict(RuntimeError):

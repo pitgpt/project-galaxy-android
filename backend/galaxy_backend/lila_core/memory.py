@@ -64,6 +64,13 @@ class ResolvedMemoryEvidence(BaseModel):
     message: StoredConversationMessage
 
 
+class TaskMemoryEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    task_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    task_revision: int = Field(ge=1)
+
+
 class MemoryMetadata(BaseModel):
     """Descriptive metadata stored inside the encrypted memory payload."""
 
@@ -76,12 +83,15 @@ class MemoryMetadata(BaseModel):
     importance: float = Field(default=0.5, ge=0, le=1)
     evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=32)
     layer: MemoryLayer | None = None
-    origin: Literal["model_selected_user_quote"] | None = None
+    origin: Literal["model_selected_user_quote", "core_verified_task"] | None = None
+    task_evidence: TaskMemoryEvidence | None = None
     valid_from_ms: int | None = Field(default=None, ge=0)
     valid_until_ms: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_validity_window(self) -> MemoryMetadata:
+        if (self.origin == "core_verified_task") != (self.task_evidence is not None):
+            raise ValueError("Verified task memory requires task evidence")
         if self.valid_from_ms is not None and self.valid_until_ms is not None:
             if self.valid_from_ms >= self.valid_until_ms:
                 raise ValueError("valid_until_ms must follow valid_from_ms")

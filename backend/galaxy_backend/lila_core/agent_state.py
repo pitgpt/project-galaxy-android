@@ -1,0 +1,80 @@
+"""Authenticated task snapshots, execution checkpoints and completion guards."""
+
+from typing import Literal
+from uuid import UUID
+
+from pydantic import Field
+
+from .agent_planning import AgentPlan, StepGrant
+from .agent_tasks import AgentContract, AgentGoal, TASK_TRANSITIONS, TaskConflict, TaskKey, TaskState
+from .agent_workspace import WorkspaceObservation
+
+
+class StepCheckpoint(AgentContract):
+    step_id: TaskKey
+    observation: WorkspaceObservation
+
+
+class TaskView(AgentContract):
+    task_id: UUID
+    identity_id: UUID
+    identity_revision: int = Field(ge=1)
+    revision: int = Field(ge=1)
+    recorded_at_ms: int = Field(ge=0)
+    state: TaskState
+    goal: AgentGoal
+    plan: AgentPlan | None = None
+    checkpoints: list[StepCheckpoint] = Field(default_factory=list, max_length=16)
+    active_step: TaskKey | None = None
+    last_observation: WorkspaceObservation | None = None
+    error_code: Literal[
+        "interrupted", "budget", "policy", "tool", "verification", "planner", "dependencies",
+    ] | None = None
+
+
+class TaskSnapshot(TaskView):
+    grant: StepGrant | None = None
+    lease_id: UUID | None = None
+    lease_expires_ms: int = Field(default=0, ge=0)
+    deadline_ms: int = Field(default=0, ge=0)
+    attempts: int = Field(default=0, ge=0, le=3)
+    planning_attempts: int = Field(default=0, ge=0, le=3)
+
+    def evidence_is_complete(self) -> bool:
+        if self.plan is None or self.active_step is not None or (
+            [checkpoint.step_id for checkpoint in self.checkpoints] != [step.id for step in self.plan.steps]
+        ):
+            return False
+        if not self.goal.evidence or len(self.goal.evidence) != len(self.goal.acceptance):
+            return False
+        for requirement in self.goal.evidence:
+            if not any(
+                requirement.path == step.arguments.path and requirement.check == step.verification
+                and (requirement.check != "exit_zero" or checkpoint.observation.exit_code == 0)
+                and (
+                    requirement.check != "sha256" or requirement.expected_sha256 is None
+                    or requirement.expected_sha256 == checkpoint.observation.sha256
+                )
+                for step, checkpoint in zip(self.plan.steps, self.checkpoints, strict=True)
+            ):
+                return False
+        return True
+
+
+def check_successor(previous: TaskSnapshot, record: TaskSnapshot) -> None:
+    if (
+        record.revision != previous.revision + 1
+        or record.goal != previous.goal
+        or record.identity_id != previous.identity_id
+        or record.identity_revision != previous.identity_revision
+        or record.task_id != previous.task_id
+    ):
+        raise TaskConflict("Task identity, goal or revision is inconsistent")
+    if record.state == previous.state:
+        allowed = {TaskState.PLANNING, TaskState.RUNNING, TaskState.VERIFYING}
+        if record.state not in allowed:
+            raise TaskConflict("Task state does not allow checkpoints")
+    elif record.state not in TASK_TRANSITIONS.get(previous.state, ()):
+        raise TaskConflict("Task transition is not available")
+    if record.state is TaskState.COMPLETED and not record.evidence_is_complete():
+        raise TaskConflict("Completion requires verified evidence")
