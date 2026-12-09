@@ -81,4 +81,6 @@ Windows fixtures verified a two-step approved build/test task, a real executable
 
 ## Resume
 
-Run the final Windows regression and verify the updated Desktop controls against the staged Core. Include the packaged database and process recovery checks on the final candidate and close the remaining acceptance evidence gaps. The project catalogue covers Python zipapps and unittest in a bounded workspace. It does not publish guest build artifacts or infer arbitrary project commands. Deployment of the working service remains a separate owner-authorized operation.
+The Windows sweep on `47334afd33a63e96bb70ac01ebe5f4be2e967161` passed 387 backend tests with 19 skips, including live Qwen, the staged Windows Desktop, forced HTTP Core recovery and isolated Docker project commands. Two Compose checks passed separately. The Desktop suite passed 15 with one skip. The separately exported archive for that same commit passed schema 17 to 18 migration, restoration of task evidence, and rollback.
+
+Close P11 with a reproducible comparative evaluation report that aggregates plan validity, verified completion, rejected unsafe attempts, recovery and resource measurements. Prefer reusing the existing fixtures and separate live handoff evidence over repeating the broad regression. The project catalogue covers Python zipapps and unittest in a bounded workspace. It does not publish guest build artifacts or infer arbitrary project commands. Deployment of the working service remains a separate owner-authorized operation.
