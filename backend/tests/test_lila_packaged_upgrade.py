@@ -45,6 +45,7 @@ import asyncio
 from pathlib import Path
 import sys
 from fastapi.testclient import TestClient
+from uuid import uuid4
 from galaxy_backend.config import Settings
 from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 from galaxy_backend.local_auth import LocalTokenStore
@@ -84,6 +85,41 @@ with TestClient(create_app(settings=settings)) as client:
             "kind": "goal", "status": "active", "title": "Verify migration", "scope": "Synthetic test data",
         },
     }]}).raise_for_status().json()[0]
+    saved_task = None
+    if SqliteLilaStore._SCHEMA_VERSION >= 18:
+        from galaxy_backend.lila_core.agent_execution import AgentExecution
+        from galaxy_backend.lila_core.agent_planning import AgentPlanProposal
+        from galaxy_backend.lila_core.agent_tasks import TaskState
+
+        root = data / "workspace"
+        root.mkdir()
+        (root / "fixture.txt").write_bytes(b"packaged migration fixture")
+        key_header = {**headers, "Idempotency-Key": str(uuid4())}
+        request = {
+            "objective": "Verify fixture fingerprint", "autonomy": "A1", "workspace_id": "test",
+            "deliverables": ["Fingerprint"], "acceptance": ["Digest observed"],
+            "evidence": [{"path": "fixture.txt", "check": "sha256"}], "remember_verified_outcome": True,
+        }
+        created = client.post("/v1/lila/tasks", json=request, headers=key_header).raise_for_status().json()
+        assert client.post("/v1/lila/tasks", json=request, headers=key_header).raise_for_status().json() == created
+
+        async def run_task():
+            executor = AgentExecution(store, {"owner": {"test": root}})
+            task = (await store.list_agent_tasks("owner"))[0]
+            assert str(task.task_id) == created["task_id"]
+            task = await store.advance_agent_task("owner", task.task_id, task.revision, TaskState.PLANNING)
+            task = await executor.save_plan("owner", task, AgentPlanProposal(steps=[{
+                "id": "hash", "tool_id": "workspace.read", "tool_version": 1,
+                "arguments": {"path": "fixture.txt"}, "expected_result": "Fingerprint",
+                "verification": "sha256", "timeout_seconds": 2,
+            }]))
+            task = await executor.approve("owner", task, task.plan.digest, ttl_seconds=60)
+            await executor.run_next("owner", task.task_id)
+            task = await executor.run_next("owner", task.task_id)
+            assert task.state is TaskState.COMPLETED
+            return task, await store.list_agent_task_events("owner", task.task_id)
+
+        saved_task = asyncio.run(run_task())
     asyncio.run(store.backup_to(data / "after-upgrade.sqlite3"))
 
 assert backup.verify_backup() == BASE_SCHEMA
@@ -93,6 +129,14 @@ restored = SqliteLilaStore(data / "after-restore.sqlite3", key)
 assert asyncio.run(restored.get_identity("owner")).model_dump(mode="json") == identity
 assert asyncio.run(restored.get_continuity_record("owner", "migration")).model_dump(mode="json") == goal
 assert asyncio.run(restored.get_memory(principal_id="owner", memory_id="legacy")).content == "Updated record"
+if saved_task is not None:
+    task, events = saved_task
+    assert asyncio.run(restored.get_agent_task("owner", task.task_id)) == task
+    assert asyncio.run(restored.list_agent_task_events("owner", task.task_id)) == events
+    memory = asyncio.run(restored.get_memory(principal_id="owner", memory_id=f"agent-outcome-{task.task_id}"))
+    assert memory.metadata.task_evidence.task_revision == task.revision
+    assert asyncio.run(restored.get_agent_task("other", task.task_id)) is None
+    print("Verified restored task, events, outcome provenance and owner boundary")
 print(f"Verified migration {BASE_SCHEMA} -> {SqliteLilaStore._SCHEMA_VERSION} and restored identity, goal and memory")
 """
 

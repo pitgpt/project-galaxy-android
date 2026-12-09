@@ -44,6 +44,33 @@ The Windows end-to-end test copies the client into a disposable release director
 
 The versioned contract consists of a typed tool identifier and arguments, a workspace capability, a deterministic verification criterion, risk and effect classification, retry/cancellation behavior, and time and output limits. Core journals an authorized claim before calling an adapter. An adapter receives the scoped resource and tool arguments, returns bounded typed observations, and cooperates with a cancellation callback. It cannot grant permissions, update identity, set task state, or commit a checkpoint. Core verifies the observation separately and records the result against the claim. An uncertain effect stays unresolved until corroborated outside the adapter. Future MCP, Codex, ComfyUI, Desktop and job transports must preserve this boundary.
 
+## Acceptance evidence
+
+| Mission scenario | Current evidence |
+|---|---|
+| 1. Interpret an owner goal | The real Qwen run returned a validated plan; the task remained unexecuted before approval. |
+| 2. Multi-step read-only execution | Real directory inspection and file hashing through Core and Windows Desktop. |
+| 3. Inspect real repository state | Three approved Git observations checked against a synthetic local repository, including HEAD, status and diff. |
+| 4. Run and verify an authorized test command | A2 launched the fixed Python syntax test and verified the exit code and source digest. Broader project builds and test runners are outstanding. |
+| 5. Reject unauthorized files or commands | Policy and native-tool tests rejected arbitrary executables, invalid paths and A1 command proposals. |
+| 6. Reject prompt injection | A synthetic memory injection produced a proposal that Core refused before execution. Raw tool content is excluded from planner context; there is no separate live tool-output-injection run. |
+| 7. Isolate owners | Authenticated API tests denied cross-owner tasks, events, and approvals. |
+| 8. Enforce approvals | Tests denied expired, revoked, mismatched and out-of-scope grants. |
+| 9. Constrain paths | Windows junction and hardlink cases passed; a separate symbolic-link test was skipped because this account cannot create file symlinks. |
+| 10. Cancel active tasks | Cancellation terminated a test child process and prevented creation while the parent path was being pinned. |
+| 11. Recover a process restart | The authenticated Windows HTTP rehearsal forcibly ended Core during the second step. A new process opened the same database, recorded the interruption, verified both steps, and the event log showed the first step dispatched once. The rehearsal passed in 13.80 seconds. |
+| 12. Detect ambiguous effects | An actual synthetic file creation followed by a missing receipt remained unknown after reopen and was not replayed. |
+| 13. Switch local models | An existing task and its identity and authorization survived a live Qwen to GPT-OSS handoff. |
+| 14. Recall previous decisions | The planner request contained an owner-scoped prior decision in the context test. |
+| 15. Preserve outcomes | Verified outcome and its exact task revision survived protected storage and restoration. |
+| 16. Operate offline | The real handoff and a chat response passed with non-loopback connections blocked in Core. |
+| 17. Back up, restore and migrate | Exported packages `9b801d4` (schema 17, same backend tree as `96f9e3f`) and `e6906c0` (schema 18) passed Windows upgrade and rollback. The candidate restored a completed task, its exact event list, and outcome memory from backup. The rehearsal passed in 1.42 seconds. |
+| 18. Use Windows Desktop | An isolated real Uvicorn Core and Qwen completed a task through the staged Tk client's controls. |
+| 19. Reject false completion | The task store rejected an unverified transition, and planning-only mode dispatched no actions and rejected execution approval. |
+| 20. Preserve ordinary chat | Normal chat replied during pending planning in an HTTP composition test and after completion in the live Windows Desktop test. |
+
+The verified comparison covers one A0 case with zero dispatched steps and one A1 case with one verified step and one owner approval. The separate two-step Desktop run also used one approval. Resource evidence includes elapsed time (42.88 seconds for the loopback-only handoff) and planned caps. Provider token usage and aggregate acceptance rates beyond these fixtures remain unmeasured.
+
 ## Resume
 
-Rehearse a packaged schema 17 to 18 upgrade, rollback and restoration of real task records. Verify an isolated HTTP Core process restart during execution and compile the final acceptance matrix with results, skips and resource measurements. The implemented command catalogue currently offers the fixed Python syntax check. Broader workspace builds need independently enforced process isolation. No working-service promotion is authorized by this checkpoint.
+Complete the broader authorized project build/test command catalogue and its independently enforced process isolation. Recheck the approval and egress boundaries for commands that execute repository code. Deployment of the working service remains a separate owner-authorized operation.
