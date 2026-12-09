@@ -101,6 +101,8 @@ TOOL_CONTRACTS = MappingProxyType({
     "git.info": ToolContract(1, "workspace.read", frozenset({"git_head"}), 5, 1024),
     "git.status": ToolContract(1, "workspace.read", frozenset({"git_status"}), 10, 1024),
     "git.diff": ToolContract(1, "workspace.read", frozenset({"git_diff"}), 10, 1024),
+    "python.project_build": ToolContract(1, "workspace.project", frozenset({"project_build"}), 30, 1024, risk="moderate"),
+    "python.project_test": ToolContract(1, "workspace.project", frozenset({"project_tests"}), 30, 1024, risk="moderate"),
 })
 
 
@@ -133,6 +135,10 @@ def validate_plan(
             goal.autonomy != "A2" or not step.arguments.path.lower().endswith(".py")
         ):
             raise PlanRejected("The approved syntax test only accepts Python source under A2")
+        if contract.capability == "workspace.project" and (
+            goal.autonomy != "A2" or step.arguments.path != "." or step.retry_limit
+        ):
+            raise PlanRejected("Project commands require A2, a registered root and no automatic retries")
         if (step.tool_id == "git.diff" and step.arguments.path == ".") or (
             step.tool_id == "git.info" and step.arguments.path != "."
         ):
@@ -170,19 +176,24 @@ class StepGrant(AgentContract):
     plan_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     workspace_id: TaskKey
     workspace_binding: str = Field(pattern=r"^[a-f0-9]{64}$")
+    project_image: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
     step_ids: list[TaskKey] = Field(min_length=1, max_length=16)
     expires_ms: int = Field(ge=0)
     revoked: bool = False
 
 
 class PolicyGate:
-    def __init__(self, owner_workspaces: dict[str, dict[str, str]], *, stop_file: Path | None = None) -> None:
+    def __init__(
+        self, owner_workspaces: dict[str, dict[str, str]], *, stop_file: Path | None = None,
+        project_image: str | None = None,
+    ) -> None:
         self._owner_workspaces = {
             owner: {key: hashlib.sha256(root.encode("utf-8")).hexdigest() for key, root in roots.items()}
             for owner, roots in owner_workspaces.items()
         }
         self._stopped = Event()
         self._stop_file = stop_file
+        self._project_image = project_image
 
     def stop(self) -> None:
         self._stopped.set()
@@ -215,10 +226,17 @@ class PolicyGate:
             or not set(step_ids) <= {step.id for step in plan.steps}
         ):
             raise PolicyDenied("Grant duration or step scope is invalid")
+        project_steps = any(
+            step.id in step_ids and TOOL_CONTRACTS[step.tool_id].capability == "workspace.project"
+            for step in plan.steps
+        )
+        if project_steps and self._project_image is None:
+            raise PolicyDenied("Project isolation is unavailable")
         return StepGrant(
             grant_id=uuid4(), owner=owner, task_id=task_id, plan_digest=plan.digest,
             workspace_id=goal.workspace_id,
             workspace_binding=self._owner_workspaces[owner][goal.workspace_id],
+            project_image=self._project_image if project_steps else None,
             step_ids=step_ids, expires_ms=now_ms + ttl_seconds * 1000,
         )
 
@@ -235,9 +253,13 @@ class PolicyGate:
             or grant.workspace_binding != self._owner_workspaces[owner][goal.workspace_id]
             or step not in plan.steps or step.id not in grant.step_ids
             or contract is None or step.tool_version != contract.version
+            or (contract.capability == "workspace.project" and (
+                self._project_image is None or grant.project_image != self._project_image
+            ))
             or (
                 contract.capability != "workspace.read"
-                and (contract.capability not in {"workspace.test", "workspace.create"} or goal.autonomy != "A2")
+                and (contract.capability not in {"workspace.test", "workspace.create", "workspace.project"}
+                     or goal.autonomy != "A2")
             )
         ):
             raise PolicyDenied("No active grant matches this tool invocation")

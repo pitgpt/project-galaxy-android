@@ -24,6 +24,7 @@ class TaskView(AgentContract):
     state: TaskState
     goal: AgentGoal
     plan: AgentPlan | None = None
+    project_image_id: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
     checkpoints: list[StepCheckpoint] = Field(default_factory=list, max_length=16)
     active_step: TaskKey | None = None
     last_observation: WorkspaceObservation | None = None
@@ -51,10 +52,16 @@ class TaskSnapshot(TaskView):
             return False
         if not self.goal.evidence or len(self.goal.evidence) != len(self.goal.acceptance):
             return False
+        project_hashes = {
+            entry.observation.sha256 for entry in self.checkpoints if entry.observation.sandbox_image is not None
+        }
+        if len(project_hashes) > 1 or None in project_hashes:
+            return False
         for requirement in self.goal.evidence:
             if not any(
                 requirement.path == step.arguments.path and requirement.check == step.verification
-                and (requirement.check != "exit_zero" or checkpoint.observation.exit_code == 0)
+                and (requirement.check not in {"exit_zero", "project_build", "project_tests"}
+                     or checkpoint.observation.exit_code == 0)
                 and (requirement.check != "created_empty_file" or checkpoint.observation.created)
                 and (
                     requirement.check != "sha256" or requirement.expected_sha256 is None

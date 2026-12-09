@@ -11,7 +11,7 @@ from pydantic import Field
 
 from .agent_state import TaskView
 from .agent_tasks import AgentContract, AgentGoal, TaskConflict, TaskState
-from .agent_planning import PlanRejected, PolicyDenied
+from .agent_planning import PlanRejected, PolicyDenied, TOOL_CONTRACTS
 from .agent_runtime import AgentRuntime
 from .sqlite_store import SqliteLilaStore
 
@@ -73,6 +73,15 @@ def task_router(current_user: Callable) -> APIRouter:
     @router.get("/workspaces", response_model=list[str])
     async def workspaces(request: Request, owner: Owner, store: Store):
         return sorted(require_runtime(request, owner).execution.roots[owner])
+
+    @router.get("/checks", response_model=list[str])
+    async def evidence_checks(request: Request, owner: Owner, store: Store):
+        projects = require_runtime(request, owner).execution.project_runner is not None
+        return sorted({
+            check for contract in TOOL_CONTRACTS.values()
+            if projects or contract.capability != "workspace.project"
+            for check in contract.verification
+        })
 
     @router.post("", response_model=TaskView, status_code=201)
     async def create_task(

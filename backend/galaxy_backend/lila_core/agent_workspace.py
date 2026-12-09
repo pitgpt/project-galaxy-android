@@ -62,6 +62,9 @@ class WorkspaceObservation(AgentContract):
     names: list[str] | None = Field(default=None, max_length=_SCAN_LIMIT)
     truncated: bool = False
     exit_code: int | None = None
+    execution_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    duration_ms: int | None = Field(default=None, ge=0)
     created: bool = False
     file_identity: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     git: GitInfo | GitStatus | GitDiff | None = None

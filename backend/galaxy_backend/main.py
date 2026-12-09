@@ -37,6 +37,7 @@ from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.agent_api import task_router
 from .lila_core.agent_execution import AgentExecution
 from .lila_core.agent_model_planner import AgentModelPlanner
+from .lila_core.agent_project import DockerProjectRunner
 from .lila_core.agent_runtime import AgentRuntime, workspace_configuration
 from .lila_core.context import AssembledContext, ContextAssembler
 from .lila_core.continuity import (
@@ -422,9 +423,11 @@ def create_app(
             if not isinstance(agent_store, SqliteLilaStore) or agent_resolver is None:
                 raise RuntimeError("The agent runtime requires the configured Core store and model router")
             stop_file = app.state.settings.lila_agent_stop_file
+            image_id = app.state.settings.lila_agent_container_image_id
             agent_execution = AgentExecution(
                 agent_store, workspace_configuration(agent_config),
                 stop_file=LocalPath(stop_file) if stop_file else None,
+                project_runner=DockerProjectRunner(image_id) if image_id else None,
             )
             agent_memory_tokens = app.state.settings.lila_memory_context_tokens
             agent_context = ContextAssembler(

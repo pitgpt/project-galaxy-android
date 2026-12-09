@@ -51,7 +51,7 @@ The versioned contract consists of a typed tool identifier and arguments, a work
 | 1. Interpret an owner goal | The real Qwen run returned a validated plan; the task remained unexecuted before approval. |
 | 2. Multi-step read-only execution | Real directory inspection and file hashing through Core and Windows Desktop. |
 | 3. Inspect real repository state | Three approved Git observations checked against a synthetic local repository, including HEAD, status and diff. |
-| 4. Run and verify an authorized test command | A2 launched the fixed Python syntax test and verified the exit code and source digest. Broader project builds and test runners are outstanding. |
+| 4. Run and verify an authorized test command | A2 ran the fixed syntax check and a real isolated Python zipapp build and unittest suite. Core verified the container exit receipts and re-read the source fingerprint. |
 | 5. Reject unauthorized files or commands | Policy and native-tool tests rejected arbitrary executables, invalid paths and A1 command proposals. |
 | 6. Reject prompt injection | A synthetic memory injection produced a proposal that Core refused before execution. Raw tool content is excluded from planner context; there is no separate live tool-output-injection run. |
 | 7. Isolate owners | Authenticated API tests denied cross-owner tasks, events, and approvals. |
@@ -71,6 +71,14 @@ The versioned contract consists of a typed tool identifier and arguments, a work
 
 The verified comparison covers one A0 case with zero dispatched steps and one A1 case with one verified step and one owner approval. The separate two-step Desktop run also used one approval. Resource evidence includes elapsed time (42.88 seconds for the loopback-only handoff) and planned caps. Provider token usage and aggregate acceptance rates beyond these fixtures remain unmeasured.
 
+## Isolated project commands
+
+The Windows operator may set `LILA_AGENT_CONTAINER_IMAGE_ID` to an already present trusted Linux Python image ID. If unset, Core offers only its existing tools. The approved A2 workspace root is copied to a bounded in-memory snapshot. The build tool produces and checks a Python zipapp in disposable storage. The test tool runs `unittest` discovery from `tests` and fails when zero tests run. The two fixed commands receive no model-provided executable or arguments.
+
+The local Docker Desktop Linux engine runs each command without a host bind mount, Docker API socket, external network interface, inherited host environment, or root privileges. Core disables image pulling and container logging, verifies launch scope, reads the exit receipt from Docker and validates the input fingerprint again before checkpointing. Build and test checkpoints must refer to the same snapshot. The pinned image participates in approval, including invalidation when the configured image changes. Completed and cancelled containers are removed by their owned invocation label. A cleanup that cannot be confirmed fails the step. An interrupted Core can leave an exited container if it loses the Docker engine during cleanup. The guest has an independent deadline and its project files are in disposable memory.
+
+Windows fixtures verified a two-step approved build/test task, a real executable test suite, failure with zero tests or an early zero exit, no network interface except loopback, read-only guest root, an isolated guest write, and cancellation of an actual running container. Core checks that the fixed test runner completed; assertions inside a suite remain project-controlled. The staging image was pulled once and then used by immutable ID with run-time pulls disabled.
+
 ## Resume
 
-Complete the broader authorized project build/test command catalogue and its independently enforced process isolation. Recheck the approval and egress boundaries for commands that execute repository code. Deployment of the working service remains a separate owner-authorized operation.
+Run the final Windows regression and verify the updated Desktop controls against the staged Core. Include the packaged database and process recovery checks on the final candidate and close the remaining acceptance evidence gaps. The project catalogue covers Python zipapps and unittest in a bounded workspace. It does not publish guest build artifacts or infer arbitrary project commands. Deployment of the working service remains a separate owner-authorized operation.

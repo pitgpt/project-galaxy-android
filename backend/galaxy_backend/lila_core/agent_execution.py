@@ -1,6 +1,7 @@
 """Sequential execution of authorized Core tasks with durable claims and evidence."""
 
 import asyncio
+import hashlib
 import os
 import time
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from .agent_planning import (
 from .agent_state import StepCheckpoint, TaskSnapshot
 from .agent_tasks import TaskConflict, TaskState
 from .agent_workspace import ToolNotApplied, ToolRejected, observe_workspace, verify_observation
+from .agent_project import DockerProjectRunner, project_snapshot
 from .sqlite_store import SqliteLilaStore
 
 
@@ -23,8 +25,10 @@ def _now_ms() -> int:
 class AgentExecution:
     def __init__(
         self, store: SqliteLilaStore, roots: dict[str, dict[str, Path]], *, stop_file: Path | None = None,
+        project_runner: DockerProjectRunner | None = None,
     ) -> None:
         self.store = store
+        self.project_runner = project_runner
         self.roots = {owner: dict(workspaces) for owner, workspaces in roots.items()}
         if stop_file is not None:
             if (
@@ -36,7 +40,7 @@ class AgentExecution:
         self.policy = PolicyGate({
             owner: {key: str(path) for key, path in workspaces.items()}
             for owner, workspaces in roots.items()
-        }, stop_file=stop_file)
+        }, stop_file=stop_file, project_image=project_runner.image_id if project_runner else None)
 
     async def _change(self, owner: str, task: TaskSnapshot, **changes) -> TaskSnapshot:
         return await self.store.mutate_agent_task(owner, task.task_id, task.revision, lambda _: changes)
@@ -48,12 +52,17 @@ class AgentExecution:
             task.goal, proposal, revision=1 if task.plan is None else task.plan.revision + 1,
             plan_id=None if task.plan is None else task.plan.plan_id,
         )
+        runs_project = any(
+            TOOL_CONTRACTS[step.tool_id].capability == "workspace.project" for step in plan.steps
+        )
+        if self.project_runner is None and runs_project:
+            raise PlanRejected("Project isolation is not enabled")
         planned_acceptance = {(step.arguments.path, step.verification) for step in plan.steps}
         if any((requirement.path, requirement.check) not in planned_acceptance for requirement in task.goal.evidence):
             raise PlanRejected("Plan omits owner-supplied evidence requirements")
         return await self._change(
             owner, task, state=TaskState.PLANNED if task.goal.autonomy == "A0" else TaskState.AWAITING_APPROVAL,
-            plan=plan, grant=None,
+            plan=plan, grant=None, project_image_id=self.project_runner.image_id if runs_project else None,
             checkpoints=[], active_step=None, attempts=0,
             lease_id=None, lease_expires_ms=0, lease_effect="none", retry_after_ms=0, error_code=None,
         )
@@ -65,6 +74,10 @@ class AgentExecution:
             raise TaskConflict("Approval no longer matches the current task plan")
         if not task.goal.evidence or len(task.goal.acceptance) != len(task.goal.evidence):
             raise PlanRejected("Executable tasks require explicit evidence for each acceptance criterion")
+        if task.project_image_id is not None and (
+            self.project_runner is None or self.project_runner.image_id != task.project_image_id
+        ):
+            raise TaskConflict("The configured project runner changed; review a new plan")
         grant = self.policy.grant(
             owner=owner, task_id=str(task.task_id), goal=task.goal, plan=task.plan,
             step_ids=[step.id for step in task.plan.steps], now_ms=_now_ms(), ttl_seconds=ttl_seconds,
@@ -139,11 +152,13 @@ class AgentExecution:
                 owner=owner, task_id=str(task_id), goal=task.goal, plan=task.plan,
                 step=step, grant=task.grant, now_ms=_now_ms(),
             )
-            async with asyncio.timeout(min(step.timeout_seconds, max(0, deadline - _now_ms()) / 1000)):
+            step_timeout = min(step.timeout_seconds, max(0, deadline - _now_ms()) / 1000)
+            step_deadline = time.monotonic() + step_timeout
+            async with asyncio.timeout(step_timeout):
                 dispatched = True
                 observed = await asyncio.to_thread(
                     self._observe, owner, task, workspace, step.tool_id, step.arguments,
-                    timeout_seconds=min(step.timeout_seconds, max(0, deadline - _now_ms()) / 1000),
+                    step_deadline=step_deadline,
                 )
                 await self._assert_current(owner, task)
                 self.policy.authorize(
@@ -151,7 +166,7 @@ class AgentExecution:
                     step=step, grant=task.grant, now_ms=_now_ms(),
                 )
                 verified = await asyncio.to_thread(
-                    verify_observation, workspace, step.tool_id, step.arguments, step.verification, observed,
+                    self._verify, workspace, step.tool_id, step.arguments, step.verification, observed, step_deadline,
                 )
                 self.policy.authorize(
                     owner=owner, task_id=str(task_id), goal=task.goal, plan=task.plan,
@@ -185,12 +200,12 @@ class AgentExecution:
             active_step=None, lease_id=None, lease_expires_ms=0, lease_effect="none", attempts=0, error_code=None,
         )
 
-    def _observe(self, owner, task, *args, **kwargs):
+    def _observe(self, owner, task, workspace, tool_id, arguments, *, step_deadline):
         def stopped_by_policy():
             now = _now_ms()
             return (
                 self.policy.is_stopped() or task.grant is None or now >= task.grant.expires_ms
-                or now >= task.deadline_ms
+                or now >= task.deadline_ms or time.monotonic() >= step_deadline
             )
 
         def stopped():
@@ -207,7 +222,32 @@ class AgentExecution:
 
         if stopped():
             raise ToolNotApplied("Execution is stopped")
-        return observe_workspace(*args, **kwargs, stop_requested=stopped, effect_guard=effect_guard)
+        if TOOL_CONTRACTS[tool_id].capability == "workspace.project":
+            if self.project_runner is None:
+                raise ToolNotApplied("Project isolation is not enabled")
+            snapshot = project_snapshot(workspace, stopped)
+            fingerprint = hashlib.sha256(snapshot).hexdigest()
+            if any(
+                item.observation.sandbox_image is not None and item.observation.sha256 != fingerprint
+                for item in task.checkpoints
+            ):
+                raise ToolNotApplied("Project changed after a verified command")
+            if stopped():
+                raise ToolNotApplied("Project operation stopped")
+            return self.project_runner.run(
+                tool_id, snapshot, timeout=step_deadline - time.monotonic(), stop_requested=stopped,
+            )
+        return observe_workspace(
+            workspace, tool_id, arguments, timeout_seconds=max(0, step_deadline - time.monotonic()),
+            stop_requested=stopped, effect_guard=effect_guard,
+        )
+
+    def _verify(self, workspace, tool_id, arguments, criterion, observed, step_deadline):
+        if TOOL_CONTRACTS[tool_id].capability == "workspace.project":
+            return self.project_runner is not None and self.project_runner.verifies(
+                observed, project_snapshot(workspace, lambda: time.monotonic() >= step_deadline),
+            )
+        return verify_observation(workspace, tool_id, arguments, criterion, observed)
 
     async def _unknown(self, owner: str, task: TaskSnapshot) -> TaskSnapshot:
         return await self._change(owner, task, **task.interrupt_changes(TaskState.OUTCOME_UNKNOWN))

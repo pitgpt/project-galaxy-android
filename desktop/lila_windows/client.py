@@ -253,6 +253,13 @@ class LilaClient:
             raise LilaApiError(None, "Core вернул некорректный список рабочих областей.")
         return values
 
+    def list_task_checks(self) -> list[str]:
+        values = self._read_json(self._api_request("GET", f"{TASKS_ROUTE}/checks"), expected_type=list)
+        if len(values) > 24 or any(not isinstance(item, str) or not re.fullmatch(r"[a-z0-9_]{1,48}", item)
+                                   for item in values):
+            raise LilaApiError(None, "Core вернул некорректный список проверок.")
+        return values
+
     def create_task(self, goal: dict, idempotency_key: str) -> dict:
         request = self._api_request("POST", TASKS_ROUTE, goal)
         request.add_header("Idempotency-Key", str(uuid.UUID(idempotency_key)))

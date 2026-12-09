@@ -24,7 +24,10 @@ _CHECKS = {
     "Контрольная сумма SHA-256": "sha256", "Проверка Python, код выхода 0": "exit_zero",
     "Создан пустой файл": "created_empty_file", "Git HEAD": "git_head", "Статус Git": "git_status",
     "Проверка изменений Git": "git_diff",
+    "Сборка Python-проекта": "project_build", "Тесты Python-проекта": "project_tests",
 }
+_PROJECT_CHECKS = {"project_build", "project_tests"}
+_A2_CHECKS = {"exit_zero", "created_empty_file"} | _PROJECT_CHECKS
 _ACTIONS = {
     "approve": ("Подтвердить план", {"awaiting_approval"}),
     "reject": ("Отклонить", {"awaiting_approval"}),
@@ -49,6 +52,7 @@ class TaskWindow(tk.Toplevel):
         self.client = client
         self.conversation_id = conversation_id
         self.workspaces = None
+        self.check_types = []
         self.records = {}
         self.cursor = None
         self.cursor_stack = []
@@ -114,16 +118,23 @@ class TaskWindow(tk.Toplevel):
         super().destroy()
 
     def _load_initial(self):
+        checks = [check for check in _CHECKS.values() if check not in _PROJECT_CHECKS]
         try:
             workspaces = self.client.list_task_workspaces()
         except LilaApiError as error:
             if error.status not in {403, 404, 503}:
                 raise
             workspaces = None
-        return workspaces, self.client.list_tasks()
+        if workspaces is not None:
+            try:
+                checks = self.client.list_task_checks()
+            except LilaApiError as error:
+                if error.status != 404:
+                    raise
+        return workspaces, checks, self.client.list_tasks()
 
     def _ready(self, result):
-        self.workspaces, records = result
+        self.workspaces, self.check_types, records = result
         self._render_page(records)
         if self.workspaces is None:
             self.status.set("Запуск задач недоступен для этого подключения к Core.")
@@ -257,6 +268,8 @@ class TaskWindow(tk.Toplevel):
             lines.extend(["", "Ограничения владельца", *goal["constraints"]])
         if plan:
             lines.extend(["", f"План v{plan['revision']} · {plan['digest']}"])
+            if item.get("project_image_id"):
+                lines.append(f"Изолированный образ: {item['project_image_id']}")
             lines.extend(_plan_lines(plan))
         if item.get("active_step"):
             lines.extend(["", f"Текущий шаг: {item['active_step']}"])
@@ -295,6 +308,7 @@ class TaskWindow(tk.Toplevel):
             if action == "approve":
                 review = "\n".join([
                     f"Область: {task['goal']['workspace_id']}", f"План: {plan['digest']}",
+                    *([f"Изолированный образ: {task['project_image_id']}"] if task.get("project_image_id") else []),
                     "Срок разрешения: 120 секунд.", "", *_plan_lines(plan),
                 ])
                 if not messagebox.askyesno("Подтвердить точный план Core", review, parent=self):
@@ -341,7 +355,7 @@ class TaskWindow(tk.Toplevel):
         if self.dialog is not None and self.dialog.winfo_exists():
             self.dialog.lift()
             return
-        self.dialog = NewTaskDialog(self, self.workspaces)
+        self.dialog = NewTaskDialog(self, self.workspaces, self.check_types)
 
     def submit(self, dialog, payload, request_key):
         self._cancel_timer()
@@ -365,7 +379,7 @@ def _plan_lines(plan):
 
 
 class NewTaskDialog(tk.Toplevel):
-    def __init__(self, parent, workspaces):
+    def __init__(self, parent, workspaces, available_checks):
         super().__init__(parent, background="#151923")
         self.parent = parent
         self.title("Новая задача")
@@ -379,6 +393,7 @@ class NewTaskDialog(tk.Toplevel):
         self.autonomy = tk.StringVar(value="A1" if workspaces else "A0")
         self.remember = tk.BooleanVar()
         self.error = tk.StringVar()
+        self.check_labels = tuple(label for label, check in _CHECKS.items() if check in available_checks)
         fields = ttk.Frame(self, padding=12)
         fields.pack(fill="x")
         fields.columnconfigure(1, weight=1)
@@ -396,7 +411,7 @@ class NewTaskDialog(tk.Toplevel):
             ttk.Combobox(fields, textvariable=variable, values=values, state="readonly").grid(
                 row=index, column=1, sticky="ew", padx=(8, 0), pady=3,
             )
-        ttk.Label(fields, text="A0 — план · A1 — просмотр · A2 — проверка кода и создание файла").grid(
+        ttk.Label(fields, text="A0 — план · A1 — просмотр · A2 — разрешённые действия").grid(
             row=4, column=1, sticky="w", padx=(8, 0),
         )
         self.checks = ttk.LabelFrame(fields, text="Проверки результата", padding=8)
@@ -419,13 +434,13 @@ class NewTaskDialog(tk.Toplevel):
         self.add_check()
 
     def add_check(self):
-        if len(self.rows) >= 8:
+        if len(self.rows) >= 8 or not self.check_labels:
             return
-        path, check, sha = tk.StringVar(), tk.StringVar(value=next(iter(_CHECKS))), tk.StringVar()
+        path, check, sha = tk.StringVar(), tk.StringVar(value=self.check_labels[0]), tk.StringVar()
         row = len(self.rows) + 1
         widgets = (
             ttk.Entry(self.checks, width=23, textvariable=path),
-            ttk.Combobox(self.checks, textvariable=check, values=tuple(_CHECKS), state="readonly", width=33),
+            ttk.Combobox(self.checks, textvariable=check, values=self.check_labels, state="readonly", width=33),
             ttk.Entry(self.checks, width=24, textvariable=sha),
         )
         for index, widget in enumerate(widgets):
@@ -462,8 +477,11 @@ class NewTaskDialog(tk.Toplevel):
         if self.autonomy.get() != "A0" and not evidence:
             self.error.set("Для выполнения нужна хотя бы одна проверка результата. Для корня укажи точку.")
             return
-        if self.autonomy.get() == "A1" and any(item["check"] in {"exit_zero", "created_empty_file"} for item in evidence):
-            self.error.set("Для запуска проверки Python или создания файла выбери A2.")
+        if self.autonomy.get() != "A2" and any(item["check"] in _A2_CHECKS for item in evidence):
+            self.error.set("Для выбранных проверок нужен режим A2.")
+            return
+        if any(item["check"] in _PROJECT_CHECKS and item["path"] != "." for item in evidence):
+            self.error.set("Для сборки и тестов проекта укажи точку.")
             return
         if self.parent._busy:
             self.error.set("Подожди ответа Core и повтори отправку.")
