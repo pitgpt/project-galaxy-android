@@ -6,6 +6,7 @@ import uuid
 from dataclasses import replace
 from uuid import UUID
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path as LocalPath
 import sqlite3
 from typing import Annotated, Any
 
@@ -420,7 +421,11 @@ def create_app(
             agent_resolver = app.state.lila_adapter_resolver
             if not isinstance(agent_store, SqliteLilaStore) or agent_resolver is None:
                 raise RuntimeError("The agent runtime requires the configured Core store and model router")
-            agent_execution = AgentExecution(agent_store, workspace_configuration(agent_config))
+            stop_file = app.state.settings.lila_agent_stop_file
+            agent_execution = AgentExecution(
+                agent_store, workspace_configuration(agent_config),
+                stop_file=LocalPath(stop_file) if stop_file else None,
+            )
             agent_memory_tokens = app.state.settings.lila_memory_context_tokens
             agent_context = ContextAssembler(
                 agent_store, app.state.lila_context_memory_reader, history_limit=0,

@@ -1,5 +1,6 @@
 """Windows Desktop acceptance against a disposable authenticated Core server."""
 
+import gc
 import hashlib
 import json
 import os
@@ -135,6 +136,8 @@ def test_windows_desktop_reviews_and_verifies_a_real_task(tmp_path, monkeypatch)
         finally:
             if root is not None:
                 root.destroy()
+                app = tasks = dialog = windows = root = None
+                gc.collect()
             server.should_exit = True
             thread.join(timeout=10)
     assert not thread.is_alive()

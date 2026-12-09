@@ -22,6 +22,8 @@ _ACTIVE = {"created", "planning", "queued", "running", "verifying", "interrupted
 _CHECKS = {
     "Каталог": "directory", "Обычный файл": "regular_file",
     "Контрольная сумма SHA-256": "sha256", "Проверка Python, код выхода 0": "exit_zero",
+    "Создан пустой файл": "created_empty_file", "Git HEAD": "git_head", "Статус Git": "git_status",
+    "Проверка изменений Git": "git_diff",
 }
 _ACTIONS = {
     "approve": ("Подтвердить план", {"awaiting_approval"}),
@@ -394,7 +396,7 @@ class NewTaskDialog(tk.Toplevel):
             ttk.Combobox(fields, textvariable=variable, values=values, state="readonly").grid(
                 row=index, column=1, sticky="ew", padx=(8, 0), pady=3,
             )
-        ttk.Label(fields, text="A0 — только план · A1 — просмотр · A2 — проверка кода").grid(
+        ttk.Label(fields, text="A0 — план · A1 — просмотр · A2 — проверка кода и создание файла").grid(
             row=4, column=1, sticky="w", padx=(8, 0),
         )
         self.checks = ttk.LabelFrame(fields, text="Проверки результата", padding=8)
@@ -459,6 +461,9 @@ class NewTaskDialog(tk.Toplevel):
             acceptance.append(f"{label} · {path}")
         if self.autonomy.get() != "A0" and not evidence:
             self.error.set("Для выполнения нужна хотя бы одна проверка результата. Для корня укажи точку.")
+            return
+        if self.autonomy.get() == "A1" and any(item["check"] in {"exit_zero", "created_empty_file"} for item in evidence):
+            self.error.set("Для запуска проверки Python или создания файла выбери A2.")
             return
         if self.parent._busy:
             self.error.set("Подожди ответа Core и повтори отправку.")

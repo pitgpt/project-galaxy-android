@@ -1,16 +1,18 @@
 """Sequential execution of authorized Core tasks with durable claims and evidence."""
 
 import asyncio
+import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from .agent_planning import (
-    AgentPlanProposal, PlanRejected, PolicyDenied, PolicyGate, validate_plan,
+    AgentPlanProposal, PlanRejected, PolicyDenied, PolicyGate, TOOL_CONTRACTS, validate_plan,
 )
 from .agent_state import StepCheckpoint, TaskSnapshot
 from .agent_tasks import TaskConflict, TaskState
-from .agent_workspace import ToolRejected, observe_workspace, verify_observation
+from .agent_workspace import ToolNotApplied, ToolRejected, observe_workspace, verify_observation
 from .sqlite_store import SqliteLilaStore
 
 
@@ -19,13 +21,22 @@ def _now_ms() -> int:
 
 
 class AgentExecution:
-    def __init__(self, store: SqliteLilaStore, roots: dict[str, dict[str, Path]]) -> None:
+    def __init__(
+        self, store: SqliteLilaStore, roots: dict[str, dict[str, Path]], *, stop_file: Path | None = None,
+    ) -> None:
         self.store = store
         self.roots = {owner: dict(workspaces) for owner, workspaces in roots.items()}
+        if stop_file is not None:
+            if (
+                not stop_file.is_absolute() or ".." in stop_file.parts or len(stop_file.parts) < 2
+                or (os.name == "nt" and len(stop_file.drive) != 2)
+                or any(stop_file.is_relative_to(path) for workspaces in roots.values() for path in workspaces.values())
+            ):
+                raise ValueError("The emergency stop file must be absolute and outside tool workspaces")
         self.policy = PolicyGate({
             owner: {key: str(path) for key, path in workspaces.items()}
             for owner, workspaces in roots.items()
-        })
+        }, stop_file=stop_file)
 
     async def _change(self, owner: str, task: TaskSnapshot, **changes) -> TaskSnapshot:
         return await self.store.mutate_agent_task(owner, task.task_id, task.revision, lambda _: changes)
@@ -44,7 +55,7 @@ class AgentExecution:
             owner, task, state=TaskState.PLANNED if task.goal.autonomy == "A0" else TaskState.AWAITING_APPROVAL,
             plan=plan, grant=None,
             checkpoints=[], active_step=None, attempts=0,
-            lease_id=None, lease_expires_ms=0, error_code=None,
+            lease_id=None, lease_expires_ms=0, lease_effect="none", retry_after_ms=0, error_code=None,
         )
 
     async def approve(
@@ -71,6 +82,10 @@ class AgentExecution:
                 owner, task, state=TaskState.COMPLETED if success else TaskState.FAILED,
                 error_code=None if success else "verification", grant=None,
             )
+        if task.lease_id is not None and task.lease_effect != "none" and task.lease_expires_ms <= now:
+            return await self._unknown(owner, task)
+        if self.policy.is_stopped():
+            return task
         if task.state is TaskState.INTERRUPTED and task.plan is not None and task.grant is not None:
             task = await self._change(
                 owner, task, state=TaskState.QUEUED, active_step=None, lease_id=None, lease_expires_ms=0,
@@ -84,6 +99,7 @@ class AgentExecution:
         if len(task.checkpoints) == len(task.plan.steps):
             return await self._change(owner, task, state=TaskState.VERIFYING, active_step=None)
         step = task.plan.steps[len(task.checkpoints)]
+        contract = TOOL_CONTRACTS.get(step.tool_id)
         if task.lease_id is not None:
             # Only read-only integrations are registered. Recovery of a write will
             # require a trustworthy effect receipt before taking another action.
@@ -102,6 +118,7 @@ class AgentExecution:
             )
         except PolicyDenied:
             return await self._fail(owner, task, "policy")
+        assert contract is not None  # The policy gate verifies the versioned contract.
         for dependency in task.goal.dependencies:
             parent = await self.store.get_agent_task(owner, dependency)
             if parent is None or parent.state is not TaskState.COMPLETED:
@@ -111,19 +128,21 @@ class AgentExecution:
         task = await self._change(
             owner, task, state=TaskState.RUNNING, active_step=step.id, lease_id=lease,
             lease_expires_ms=min(deadline, now + step.timeout_seconds * 1000) + 5000,
-            deadline_ms=deadline, attempts=task.attempts + 1, error_code=None,
+            lease_effect=contract.side_effects, deadline_ms=deadline, attempts=task.attempts + 1, error_code=None,
         )
         # A concurrent revocation, cancellation or pause before dispatch must win.
         await self._assert_current(owner, task)
         workspace = self.roots[owner][task.goal.workspace_id]
+        dispatched = False
         try:
             self.policy.authorize(
                 owner=owner, task_id=str(task_id), goal=task.goal, plan=task.plan,
                 step=step, grant=task.grant, now_ms=_now_ms(),
             )
             async with asyncio.timeout(min(step.timeout_seconds, max(0, deadline - _now_ms()) / 1000)):
+                dispatched = True
                 observed = await asyncio.to_thread(
-                    observe_workspace, workspace, step.tool_id, step.arguments,
+                    self._observe, owner, task, workspace, step.tool_id, step.arguments,
                     timeout_seconds=min(step.timeout_seconds, max(0, deadline - _now_ms()) / 1000),
                 )
                 await self._assert_current(owner, task)
@@ -134,15 +153,27 @@ class AgentExecution:
                 verified = await asyncio.to_thread(
                     verify_observation, workspace, step.tool_id, step.arguments, step.verification, observed,
                 )
+                self.policy.authorize(
+                    owner=owner, task_id=str(task_id), goal=task.goal, plan=task.plan,
+                    step=step, grant=task.grant, now_ms=_now_ms(),
+                )
         except PolicyDenied:
+            if dispatched and task.lease_effect != "none":
+                return await self._unknown(owner, task)
             return await self._fail(owner, task, "policy")
+        except ToolNotApplied:
+            return await self._fail(owner, task, "tool")
         except (ToolRejected, TimeoutError):
+            if task.lease_effect != "none":
+                return await self._unknown(owner, task)
             if task.attempts <= step.retry_limit and _now_ms() < deadline:
                 return await self._change(
                     owner, task, active_step=None, lease_id=None, lease_expires_ms=0, error_code="tool",
                 )
             return await self._fail(owner, task, "tool")
         if not verified:
+            if task.lease_effect != "none":
+                return await self._unknown(owner, task)
             return await self._change(
                 owner, task, state=TaskState.FAILED, active_step=None, lease_id=None,
                 lease_expires_ms=0, grant=None, error_code="verification", last_observation=observed,
@@ -151,8 +182,35 @@ class AgentExecution:
         state = TaskState.VERIFYING if len(checkpoints) == len(task.plan.steps) else TaskState.RUNNING
         return await self._change(
             owner, task, state=state, checkpoints=checkpoints,
-            active_step=None, lease_id=None, lease_expires_ms=0, attempts=0, error_code=None,
+            active_step=None, lease_id=None, lease_expires_ms=0, lease_effect="none", attempts=0, error_code=None,
         )
+
+    def _observe(self, owner, task, *args, **kwargs):
+        def stopped_by_policy():
+            now = _now_ms()
+            return (
+                self.policy.is_stopped() or task.grant is None or now >= task.grant.expires_ms
+                or now >= task.deadline_ms
+            )
+
+        def stopped():
+            return stopped_by_policy() or not self.store.agent_claim_is_current(
+                owner, task.task_id, task.revision, task.lease_id,
+            )
+
+        @contextmanager
+        def effect_guard():
+            with self.store.guard_agent_effect(owner, task.task_id, task.revision, task.lease_id) as current:
+                if not current or stopped_by_policy():
+                    raise ToolNotApplied("Execution is stopped")
+                yield
+
+        if stopped():
+            raise ToolNotApplied("Execution is stopped")
+        return observe_workspace(*args, **kwargs, stop_requested=stopped, effect_guard=effect_guard)
+
+    async def _unknown(self, owner: str, task: TaskSnapshot) -> TaskSnapshot:
+        return await self._change(owner, task, **task.interrupt_changes(TaskState.OUTCOME_UNKNOWN))
 
     async def _assert_current(self, owner: str, task: TaskSnapshot) -> None:
         current = await self.store.get_agent_task(owner, task.task_id)
@@ -162,5 +220,5 @@ class AgentExecution:
     async def _fail(self, owner: str, task: TaskSnapshot, code: str) -> TaskSnapshot:
         return await self._change(
             owner, task, state=TaskState.FAILED, active_step=None, lease_id=None,
-            lease_expires_ms=0, grant=None, error_code=code,
+            lease_expires_ms=0, lease_effect="none", grant=None, error_code=code,
         )

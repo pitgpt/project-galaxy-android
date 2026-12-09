@@ -29,6 +29,7 @@ class TaskView(AgentContract):
     last_observation: WorkspaceObservation | None = None
     error_code: Literal[
         "interrupted", "budget", "policy", "tool", "verification", "planner", "dependencies",
+        "ambiguous_effect", "provider_retry",
     ] | None = None
 
 
@@ -36,9 +37,12 @@ class TaskSnapshot(TaskView):
     grant: StepGrant | None = None
     lease_id: UUID | None = None
     lease_expires_ms: int = Field(default=0, ge=0)
+    lease_effect: Literal["none", "workspace_create"] = "none"
     deadline_ms: int = Field(default=0, ge=0)
     attempts: int = Field(default=0, ge=0, le=3)
     planning_attempts: int = Field(default=0, ge=0, le=3)
+    planning_deadline_ms: int = Field(default=0, ge=0)
+    retry_after_ms: int = Field(default=0, ge=0)
 
     def evidence_is_complete(self) -> bool:
         if self.plan is None or self.active_step is not None or (
@@ -51,6 +55,7 @@ class TaskSnapshot(TaskView):
             if not any(
                 requirement.path == step.arguments.path and requirement.check == step.verification
                 and (requirement.check != "exit_zero" or checkpoint.observation.exit_code == 0)
+                and (requirement.check != "created_empty_file" or checkpoint.observation.created)
                 and (
                     requirement.check != "sha256" or requirement.expected_sha256 is None
                     or requirement.expected_sha256 == checkpoint.observation.sha256
@@ -59,6 +64,14 @@ class TaskSnapshot(TaskView):
             ):
                 return False
         return True
+
+    def interrupt_changes(self, requested: TaskState, **fields) -> dict:
+        if self.lease_id is not None and self.lease_effect != "none":
+            return {
+                "state": TaskState.OUTCOME_UNKNOWN, "grant": None, "lease_id": None, "lease_expires_ms": 0,
+                "lease_effect": "none", "error_code": "ambiguous_effect",
+            }
+        return {"state": requested, **fields}
 
 
 def check_successor(previous: TaskSnapshot, record: TaskSnapshot) -> None:

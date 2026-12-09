@@ -24,7 +24,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Awaitable
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Callable, NamedTuple, Sequence
@@ -3247,6 +3247,38 @@ class SqliteLilaStore:
         key = self._resource_key("agent_task", str(task_id), 36)
         await self.initialize()
         return await asyncio.to_thread(self._mutate_agent_task_sync, owner, key, expected_revision, change)
+
+    def agent_claim_is_current(self, principal_id: str, task_id: UUID, revision: int, lease_id: UUID) -> bool:
+        """Check a live journal claim from the thread carrying out an authorized tool."""
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("agent_task", str(task_id), 36)
+        with closing(self._connect()) as connection:
+            current = self._read_agent_task(connection, owner, key)
+        return self._matches_agent_claim(current, revision, lease_id)
+
+    @staticmethod
+    def _matches_agent_claim(current: TaskSnapshot | None, revision: int, lease_id: UUID) -> bool:
+        return (
+            current is not None and current.revision == revision and current.lease_id == lease_id
+            and current.state is TaskState.RUNNING
+        )
+
+    @contextmanager
+    def guard_agent_effect(self, principal_id: str, task_id: UUID, revision: int, lease_id: UUID):
+        """Order a short local effect against concurrent cancellation or revocation."""
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("agent_task", str(task_id), 36)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                current = self._read_agent_task(connection, owner, key)
+                yield self._matches_agent_claim(current, revision, lease_id)
+
+    async def cancel_agent_task(self, principal_id: str, task_id: UUID, expected_revision: int) -> TaskSnapshot:
+        return await self.mutate_agent_task(
+            principal_id, task_id, expected_revision,
+            lambda record: record.interrupt_changes(TaskState.CANCELLED, grant=None),
+        )
 
     async def get_identity(self, principal_id: str, *, revision: int | None = None) -> IdentityRevision:
         await self.initialize()

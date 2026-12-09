@@ -66,6 +66,8 @@ time.sleep(60)
     ) as worker:
         try:
             checkpoint_revision = await asyncio.wait_for(asyncio.to_thread(worker.stdout.readline), 10)
+            if not checkpoint_revision:
+                pytest.fail(f"Isolated worker exited before its checkpoint: {worker.stderr.read()[:1500]}")
             assert checkpoint_revision.strip().isdigit()
         finally:
             worker.kill()

@@ -1,11 +1,13 @@
 import hashlib
 import os
 import subprocess
+from threading import Event
 
 import pytest
 
 from galaxy_backend.lila_core.agent_planning import WorkspacePath
-from galaxy_backend.lila_core.agent_workspace import ToolRejected, observe_workspace, verify_observation
+from galaxy_backend.lila_core import agent_workspace
+from galaxy_backend.lila_core.agent_workspace import ToolNotApplied, ToolRejected, observe_workspace, verify_observation
 
 
 def test_observation_is_real_bounded_and_blocks_multiple_file_names(tmp_path):
@@ -51,6 +53,27 @@ def test_allowlisted_process_returns_real_exit_code_without_importing_source(tmp
     assert invalid.exit_code == 1
     assert not verify_observation(tmp_path, "python.syntax_test", args, "exit_zero", invalid)
     assert not verify_observation(tmp_path, "python.syntax_test", args, "exit_zero", valid)
+
+
+def test_cancel_signal_terminates_running_allowlisted_process(tmp_path, monkeypatch):
+    child_started = Event()
+    processes = []
+    launch = subprocess.Popen
+
+    def track(*args, **kwargs):
+        process = launch(*args, **kwargs)
+        processes.append(process)
+        child_started.set()
+        return process
+
+    monkeypatch.setattr(agent_workspace, "_COMPILE_SOURCE", "import time; time.sleep(20)")
+    monkeypatch.setattr(agent_workspace.subprocess, "Popen", track)
+    (tmp_path / "example.py").write_bytes(b"pass\n")
+    with pytest.raises(ToolNotApplied, match="cancelled"):
+        observe_workspace(
+            tmp_path, "python.syntax_test", WorkspacePath(path="example.py"), stop_requested=child_started.is_set,
+        )
+    assert len(processes) == 1 and processes[0].poll() is not None
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows junction coverage")

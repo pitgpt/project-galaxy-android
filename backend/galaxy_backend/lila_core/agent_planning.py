@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event
 from types import MappingProxyType
 from typing import Annotated, Literal
@@ -45,7 +46,7 @@ class WorkspacePath(AgentContract):
             stem, _, suffix = part.lower().partition(".")
             if (
                 not _PATH_COMPONENT.fullmatch(part) or part.endswith((".", " "))
-                or stem in _DEVICE_NAMES | _SENSITIVE_NAMES
+                or stem.rstrip(" .") in _DEVICE_NAMES | _SENSITIVE_NAMES
                 or suffix.rsplit(".", 1)[-1] in _SENSITIVE_SUFFIXES
             ):
                 raise ValueError("Path is outside the supported workspace scope")
@@ -83,7 +84,7 @@ class ToolContract:
     timeout_seconds: int
     output_bytes: int
     risk: Literal["low", "moderate"] = "low"
-    side_effects: Literal["none"] = "none"
+    side_effects: Literal["none", "workspace_create"] = "none"
     idempotent: bool = True
     cancellable: bool = True
 
@@ -93,6 +94,13 @@ TOOL_CONTRACTS = MappingProxyType({
     "workspace.metadata": ToolContract(1, "workspace.read", frozenset({"regular_file", "directory"}), 5, 1024),
     "workspace.read": ToolContract(1, "workspace.read", frozenset({"sha256"}), 5, 8192),
     "python.syntax_test": ToolContract(1, "workspace.test", frozenset({"exit_zero"}), 10, 1024, risk="moderate"),
+    "workspace.create_empty": ToolContract(
+        1, "workspace.create", frozenset({"created_empty_file"}), 5, 1024,
+        risk="moderate", side_effects="workspace_create", idempotent=False, cancellable=False,
+    ),
+    "git.info": ToolContract(1, "workspace.read", frozenset({"git_head"}), 5, 1024),
+    "git.status": ToolContract(1, "workspace.read", frozenset({"git_status"}), 10, 1024),
+    "git.diff": ToolContract(1, "workspace.read", frozenset({"git_diff"}), 10, 1024),
 })
 
 
@@ -113,6 +121,7 @@ def validate_plan(
         raise PlanRejected("Plan exceeds its step or revision budget")
     seconds = output_bytes = 0
     seen: set[str] = set()
+    creation_paths: set[str] = set()
     for step in proposal.steps:
         contract = TOOL_CONTRACTS.get(step.tool_id)
         if (
@@ -124,6 +133,18 @@ def validate_plan(
             goal.autonomy != "A2" or not step.arguments.path.lower().endswith(".py")
         ):
             raise PlanRejected("The approved syntax test only accepts Python source under A2")
+        if (step.tool_id == "git.diff" and step.arguments.path == ".") or (
+            step.tool_id == "git.info" and step.arguments.path != "."
+        ):
+            raise PlanRejected("Git diff requires a file and Git information requires the workspace root")
+        if contract.side_effects != "none":
+            path = step.arguments.path
+            if (
+                goal.autonomy != "A2" or step.retry_limit or path == "." or path.casefold() in creation_paths
+                or not any(item.path == path and item.check == step.verification for item in goal.evidence)
+            ):
+                raise PlanRejected("Creation requires an explicit owner path, A2 and no automatic retries")
+            creation_paths.add(path.casefold())
         if step.id in seen or not set(step.dependencies) <= seen:
             raise PlanRejected("Steps must have unique identifiers and use earlier dependencies")
         try:
@@ -155,19 +176,29 @@ class StepGrant(AgentContract):
 
 
 class PolicyGate:
-    def __init__(self, owner_workspaces: dict[str, dict[str, str]]) -> None:
+    def __init__(self, owner_workspaces: dict[str, dict[str, str]], *, stop_file: Path | None = None) -> None:
         self._owner_workspaces = {
             owner: {key: hashlib.sha256(root.encode("utf-8")).hexdigest() for key, root in roots.items()}
             for owner, roots in owner_workspaces.items()
         }
         self._stopped = Event()
+        self._stop_file = stop_file
 
     def stop(self) -> None:
         self._stopped.set()
 
+    def is_stopped(self) -> bool:
+        if self._stopped.is_set() or self._stop_file is None:
+            return self._stopped.is_set()
+        from .agent_workspace import stop_marker_present
+
+        if stop_marker_present(self._stop_file):
+            self.stop()
+        return self._stopped.is_set()
+
     def _check_scope(self, owner: str, goal: AgentGoal, plan: AgentPlan) -> None:
         if (
-            self._stopped.is_set() or goal.autonomy not in {"A1", "A2"}
+            self.is_stopped() or goal.autonomy not in {"A1", "A2"}
             or goal.workspace_id not in self._owner_workspaces.get(owner, ())
             or not hmac.compare_digest(_digest(goal, plan), plan.digest)
         ):
@@ -204,9 +235,9 @@ class PolicyGate:
             or grant.workspace_binding != self._owner_workspaces[owner][goal.workspace_id]
             or step not in plan.steps or step.id not in grant.step_ids
             or contract is None or step.tool_version != contract.version
-            or contract.side_effects != "none" or (
+            or (
                 contract.capability != "workspace.read"
-                and (contract.capability != "workspace.test" or goal.autonomy != "A2")
+                and (contract.capability not in {"workspace.test", "workspace.create"} or goal.autonomy != "A2")
             )
         ):
             raise PolicyDenied("No active grant matches this tool invocation")

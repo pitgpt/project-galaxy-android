@@ -24,7 +24,9 @@ class TaskBudget(AgentContract):
 
 class TaskEvidenceRequirement(AgentContract):
     path: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    check: Literal["directory", "regular_file", "sha256", "exit_zero"]
+    check: Literal[
+        "directory", "regular_file", "sha256", "exit_zero", "created_empty_file", "git_head", "git_status", "git_diff",
+    ]
     expected_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 

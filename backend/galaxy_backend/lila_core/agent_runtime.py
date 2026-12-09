@@ -8,10 +8,10 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from .adapters import ModelAdapterContractError, ModelProviderRejected
+from .adapters import ModelAdapterContractError, ModelProviderConnectionUnavailable, ModelProviderRejected
 from .agent_execution import AgentExecution, _now_ms
 from .agent_model_planner import AgentModelPlanner
-from .agent_planning import PlanRejected
+from .agent_planning import PlanRejected, TOOL_CONTRACTS
 from .agent_state import TaskSnapshot
 from .agent_tasks import TaskConflict, TaskState
 from .openai_compatible import ModelProviderConfigurationError, ModelProviderUnavailable
@@ -55,37 +55,60 @@ class AgentRuntime:
     async def change(
         self, owner: str, task: TaskSnapshot, state: TaskState, **fields,
     ) -> TaskSnapshot:
-        record = await self.execution.store.mutate_agent_task(
-            owner, task.task_id, task.revision, lambda _: {"state": state, **fields},
-        )
+        def transition(current):
+            if state in {TaskState.CANCELLED, TaskState.PAUSED, TaskState.AWAITING_APPROVAL}:
+                return current.interrupt_changes(state, **fields)
+            return {"state": state, **fields}
+
+        record = await self.execution.store.mutate_agent_task(owner, task.task_id, task.revision, transition)
         self.wake()
         return record
 
     async def request_replan(self, owner: str, task: TaskSnapshot) -> TaskSnapshot:
         if task.planning_attempts >= 3:
             raise TaskConflict("Task planning attempts are exhausted")
+        if task.plan is not None and task.checkpoints and any(
+            TOOL_CONTRACTS[step.tool_id].side_effects != "none"
+            for step in task.plan.steps[:len(task.checkpoints)]
+            if step.tool_id in TOOL_CONTRACTS
+        ):
+            raise TaskConflict("Replanning cannot discard a verified effect")
         return await self.change(
             owner, task, TaskState.PLANNING, grant=None, active_step=None, attempts=0,
-            checkpoints=[], lease_id=None, lease_expires_ms=0,
+            checkpoints=[], lease_id=None, lease_expires_ms=0, retry_after_ms=0,
         )
 
     async def _plan(self, owner: str, task: TaskSnapshot) -> None:
         now = _now_ms()
-        if task.lease_id is not None and task.lease_expires_ms > now:
+        if task.retry_after_ms > now or (task.lease_id is not None and task.lease_expires_ms > now):
             return
         if task.planning_attempts >= 3:
             await self.change(owner, task, TaskState.FAILED, error_code="planner", lease_id=None, lease_expires_ms=0)
             return
+        deadline = task.planning_deadline_ms or now + task.goal.budget.seconds * 1000
+        if deadline <= now:
+            await self.change(owner, task, TaskState.FAILED, error_code="budget", lease_id=None, lease_expires_ms=0)
+            return
+        timeout = min(45, (deadline - now) / 1000)
         task = await self.change(
-            owner, task, TaskState.PLANNING, lease_id=uuid4(), lease_expires_ms=now + 50_000,
-            planning_attempts=task.planning_attempts + 1,
+            owner, task, TaskState.PLANNING, lease_id=uuid4(), lease_expires_ms=now + int(timeout * 1000) + 5000,
+            planning_attempts=task.planning_attempts + 1, planning_deadline_ms=deadline, retry_after_ms=0,
         )
         try:
-            proposal = await self.planner.propose(owner, task)
+            async with asyncio.timeout(timeout):
+                proposal = await self.planner.propose(owner, task)
             await self.execution.save_plan(owner, task, proposal)
+        except (ModelProviderUnavailable, ModelProviderConnectionUnavailable, TimeoutError):
+            retry_at = _now_ms() + 1000 * (2 ** task.planning_attempts)
+            if task.planning_attempts < 3 and retry_at < deadline:
+                await self.change(
+                    owner, task, TaskState.PLANNING, lease_id=None, lease_expires_ms=0,
+                    retry_after_ms=retry_at, error_code="provider_retry",
+                )
+                return
+            await self.change(owner, task, TaskState.FAILED, error_code="planner", lease_id=None, lease_expires_ms=0)
         except (
-            PlanRejected, TimeoutError, ModelProviderRejected, ModelAdapterContractError,
-            ModelProviderUnavailable, ModelProviderConfigurationError,
+            PlanRejected, ModelProviderRejected, ModelAdapterContractError, ModelProviderConfigurationError,
         ) as exc:
             if isinstance(exc, PlanRejected):
                 _LOG.debug("Core agent planner rejected a proposal: %s", exc)

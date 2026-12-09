@@ -114,10 +114,7 @@ def task_router(current_user: Callable) -> APIRouter:
 
     @router.post("/{task_id}/cancel", response_model=TaskView)
     async def cancel_task(task_id: UUID, change: TaskRevisionRequest, owner: Owner, store: Store):
-        return await store.mutate_agent_task(
-            owner, task_id, change.revision,
-            lambda _: {"state": TaskState.CANCELLED, "grant": None},
-        )
+        return await store.cancel_agent_task(owner, task_id, change.revision)
 
     @router.post("/{task_id}/approvals", response_model=TaskView)
     async def review_task(task_id: UUID, review: ApprovalRequest, request: Request, owner: Owner, store: Store):

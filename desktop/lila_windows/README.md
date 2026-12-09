@@ -63,6 +63,6 @@ installed Russian Vosk model, sends the recognized question through Desktop,
 and directs Windows SAPI into a new answer WAV in the fixture directory.
 ## Agent tasks
 
-After connecting to Core, open **Задачи** from the main window. Select a workspace configured by the Core operator, enter the goal and expected deliverable, and choose a verification check for each required path. Use `.` for the workspace root. Choose A0 for a plan, A1 for read-only inspection, or A2 for the currently supported fixed Python syntax check.
+After connecting to Core, open **Задачи** from the main window. Select a workspace configured by the Core operator, enter the goal and expected deliverable, and choose a verification check for each required path. Use `.` for the workspace root. Choose A0 for a plan, A1 for read-only inspection, or A2 for the fixed Python syntax check or creation of a new empty file.
 
 The window displays the proposed plan, exact argument paths, progress, evidence and event history. Authorize the displayed digest only after reviewing its scope. The same Core connection and credentials serve chat and tasks. Closing the window leaves execution and recovery with Core.
