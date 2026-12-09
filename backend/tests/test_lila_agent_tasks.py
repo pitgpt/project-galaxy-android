@@ -8,9 +8,37 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from galaxy_backend.lila_core.agent_tasks import AgentGoal, TaskConflict, TaskState
+from galaxy_backend.lila_core.agent_execution import AgentExecution
+from galaxy_backend.lila_core.agent_planning import AgentPlanProposal
 from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 from galaxy_backend.main import create_app
 from test_lila_core_api import FakeAuthenticator, FakeHttpClient, make_settings
+
+
+@pytest.mark.asyncio
+async def test_successful_read_with_wrong_owner_digest_cannot_complete(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "fixture.txt").write_bytes(b"actual fixture")
+    store = SqliteLilaStore(tmp_path / "store.sqlite3", b"v" * 32)
+    executor = AgentExecution(store, {"owner": {"test": root}})
+    goal = AgentGoal(
+        objective="Verify expected file", autonomy="A1", workspace_id="test",
+        deliverables=["Digest"], acceptance=["Matches the owner digest"],
+        evidence=[{"path": "fixture.txt", "check": "sha256", "expected_sha256": "0" * 64}],
+    )
+    task = await store.create_agent_task("owner", "verification", goal)
+    task = await store.advance_agent_task("owner", task.task_id, task.revision, TaskState.PLANNING)
+    task = await executor.save_plan("owner", task, AgentPlanProposal(steps=[{
+        "id": "hash", "tool_id": "workspace.read", "tool_version": 1,
+        "arguments": {"path": "fixture.txt"}, "expected_result": "Matches the owner digest",
+        "verification": "sha256", "timeout_seconds": 2,
+    }]))
+    task = await executor.approve("owner", task, task.plan.digest, ttl_seconds=60)
+    task = await executor.run_next("owner", task.task_id)
+    assert task.state is TaskState.VERIFYING
+    result = await executor.run_next("owner", task.task_id)
+    assert result.state is TaskState.FAILED and result.error_code == "verification"
 
 KEY = b"\x31" * 32
 

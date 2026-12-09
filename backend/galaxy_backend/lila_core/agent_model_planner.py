@@ -52,6 +52,9 @@ def _plan_schema(task: TaskSnapshot) -> dict:
     if not tools or not checks <= set().union(*(contract.verification for contract in tools.values())):
         raise PlanRejected("Owner evidence requires a tool unavailable in this autonomy level")
     step["tool_id"]["enum"] = sorted(tools)
+    step["tool_version"]["enum"] = sorted({contract.version for contract in tools.values()})
+    step["timeout_seconds"]["maximum"] = max(contract.timeout_seconds for contract in tools.values())
+    step["timeout_seconds"]["description"] = "Use the smallest adequate timeout within this tool's published limit."
     schema["properties"]["steps"]["maxItems"] = task.goal.budget.steps
     if paths:
         step["verification"]["enum"] = sorted(checks)

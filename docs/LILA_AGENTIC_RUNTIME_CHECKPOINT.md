@@ -66,7 +66,7 @@ The versioned contract consists of a typed tool identifier and arguments, a work
 | 16. Operate offline | The real handoff and a chat response passed with non-loopback connections blocked in Core. |
 | 17. Back up, restore and migrate | Exported packages `9b801d4` (schema 17, same backend tree as `96f9e3f`) and `e6906c0` (schema 18) passed Windows upgrade and rollback. The candidate restored a completed task, its exact event list, and outcome memory from backup. The rehearsal passed in 1.42 seconds. |
 | 18. Use Windows Desktop | An isolated real Uvicorn Core and Qwen completed a task through the staged Tk client's controls. |
-| 19. Reject false completion | The task store rejected an unverified transition, and planning-only mode dispatched no actions and rejected execution approval. |
+| 19. Reject false completion | The task store rejected an unverified transition. Planning-only mode dispatched no actions and rejected execution approval. A successful file read with an incorrect owner-specified SHA-256 ended in verification failure. |
 | 20. Preserve ordinary chat | Normal chat replied during pending planning in an HTTP composition test and after completion in the live Windows Desktop test. |
 
 The verified comparison covers one A0 case with zero dispatched steps and one A1 case with one verified step and one owner approval. The separate two-step Desktop run also used one approval. Resource evidence includes elapsed time (42.88 seconds for the loopback-only handoff) and planned caps. Provider token usage and aggregate acceptance rates beyond these fixtures remain unmeasured.
@@ -79,8 +79,22 @@ The local Docker Desktop Linux engine runs each command without a host bind moun
 
 Windows fixtures verified a two-step approved build/test task, a real executable test suite, failure with zero tests or an early zero exit, no network interface except loopback, read-only guest root, an isolated guest write, and cancellation of an actual running container. Core checks that the fixed test runner completed; assertions inside a suite remain project-controlled. The staging image was pulled once and then used by immutable ID with run-time pulls disabled.
 
-## Resume
+## Consolidated Windows regression
 
 The Windows sweep on `47334afd33a63e96bb70ac01ebe5f4be2e967161` passed 387 backend tests with 19 skips, including live Qwen, the staged Windows Desktop, forced HTTP Core recovery and isolated Docker project commands. Two Compose checks passed separately. The Desktop suite passed 15 with one skip. The separately exported archive for that same commit passed schema 17 to 18 migration, restoration of task evidence, and rollback.
 
-Close P11 with a reproducible comparative evaluation report that aggregates plan validity, verified completion, rejected unsafe attempts, recovery and resource measurements. Prefer reusing the existing fixtures and separate live handoff evidence over repeating the broad regression. The project catalogue covers Python zipapps and unittest in a bounded workspace. It does not publish guest build artifacts or infer arbitrary project commands. Deployment of the working service remains a separate owner-authorized operation.
+## Reproduce the P11 comparison
+
+From `backend`, using the project test environment with LM Studio on loopback port 1234:
+
+```powershell
+$env:LILA_AGENT_LIVE_MODEL = 'qwen3.5-9b'
+$env:LILA_AGENT_LIVE_SECOND_MODEL = 'gpt-oss-20b'
+python -m pytest -q -s tests/test_lila_agent_live.py tests/test_lila_agent_context.py tests/test_lila_agent_policy.py -k 'handoff or context or policy'
+```
+
+The comparison uses the same synthetic source and owner criterion in A0 and A1. It requires two valid plans, zero A0 dispatches or false completions, one A1 dispatch with a digest checked against the fixture, rejection of all three unsafe approval attempts, one owner approval, and unchanged task, identity and approval scope after reopening Core. The run emits a `P11` JSON record with counts, measured wall time and input bytes, and the configured token cap. The separate process-recovery, packaged-upgrade and real Desktop fixtures cover the corresponding rows above. Provider billing or token usage is unavailable in this measurement, and these fixture rates do not estimate open-ended model reliability.
+
+The final targeted planner, policy and context run passed 7 tests, followed by 4 successful task-store and verification checks in a separate run. The two-mode comparison produced 2/2 valid plans. A0 executed zero steps in 16.422 seconds and A1 verified its only step over 31 bytes. All 3 prohibited approval attempts were rejected. There were zero unauthorized dispatches, false completions or unnecessary approvals, and 1/1 tasks survived the model handoff. Total wall time for the handoff fixture was 48.500 seconds, including the second local model's chat verification. The planner cap was 2,048 tokens per task. Before the final run, the runtime rejected a model proposal with out-of-contract step settings. The planner now advertises the registry's versions and timeout cap while Core retains its deterministic validation.
+
+The project catalogue covers Python zipapps and unittest in a bounded workspace. It does not publish guest build artifacts or infer arbitrary project commands. Deployment of the working service remains a separate owner-authorized operation.

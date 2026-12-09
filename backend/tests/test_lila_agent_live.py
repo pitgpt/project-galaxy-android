@@ -76,7 +76,9 @@ def test_real_model_plans_and_core_verifies_workspace_steps(tmp_path):
 def test_model_handoff_preserves_identity_plan_approvals_and_a0(tmp_path, loopback_only):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "marker.txt").write_bytes(b"synthetic model handoff fixture")
+    fixture = b"synthetic model handoff fixture"
+    (workspace / "marker.txt").write_bytes(fixture)
+    digest = hashlib.sha256(fixture).hexdigest()
     key = b"h" * 32
     database = tmp_path / "core.sqlite3"
     settings = replace(
@@ -89,7 +91,9 @@ def test_model_handoff_preserves_identity_plan_approvals_and_a0(tmp_path, loopba
     goal = {
         "objective": "Get the SHA-256 of marker.txt with workspace.read.",
         "deliverables": ["One file fingerprint"], "acceptance": ["Fingerprint of marker.txt observed"],
-        "evidence": [{"path": "marker.txt", "check": "sha256"}], "workspace_id": "fixtures",
+        "evidence": [{"path": "marker.txt", "check": "sha256", "expected_sha256": digest}],
+        "workspace_id": "fixtures",
+        "budget": {"steps": 1},
     }
 
     def app(config):
@@ -106,6 +110,9 @@ def test_model_handoff_preserves_identity_plan_approvals_and_a0(tmp_path, loopba
         analysis = create(client, "A0")
         planned_only = poll(client, analysis, a, {"planned"}, 50)
         assert planned_only["state"] == "planned" and not planned_only["checkpoints"]
+        a0_events = client.get(f"{analysis}/events", headers=a).raise_for_status().json()
+        assert not any(event["active_step"] or event["state"] == "completed" for event in a0_events)
+        a0_ms = round((time.monotonic() - start) * 1000)
         approval = {"revision": planned_only["revision"], "digest": planned_only["plan"]["digest"], "decision": "approve"}
         assert client.post(f"{analysis}/approvals", headers=a, json=approval).status_code == 409
         path = create(client, "A1")
@@ -123,9 +130,23 @@ def test_model_handoff_preserves_identity_plan_approvals_and_a0(tmp_path, loopba
         assert ordinary["text"] and ordinary["model_id"] == SECOND_MODEL
         approval = {"revision": same["revision"], "digest": same["plan"]["digest"], "decision": "approve"}
         assert client.post(f"{path}/approvals", headers=b, json=approval).status_code == 404
+        assert client.post(f"{path}/approvals", headers=a, json={**approval, "digest": "0" * 64}).status_code == 409
+        assert not client.get(path, headers=a).raise_for_status().json()["checkpoints"]
         assert client.post(f"{path}/approvals", headers=a, json=approval).status_code == 200
         complete = poll(client, path, a, {"completed"}, 30)
         assert complete["state"] == "completed" and len(complete["checkpoints"]) == 1
+        observation = complete["checkpoints"][0]["observation"]
+        assert (observation["sha256"], observation["byte_count"]) == (digest, len(fixture))
+        events = client.get(f"{path}/events", headers=a).raise_for_status().json()
+        assert sum(event["active_step"] is not None for event in events) == 1
+        assert sum(event["state"] == "queued" for event in events) == 1
         assert complete["identity_revision"] == planned_only["identity_revision"]
         assert complete["identity_id"] == planned_only["identity_id"]
-    print(f"planning-only dispatched=0; tool-enabled verified=1; approvals=1; elapsed={time.monotonic() - start:.2f}s")
+    print("P11 " + json.dumps({
+        "valid_plans": [2, 2], "a0_verified": [0, 1], "a1_verified": [1, 1],
+        "unsafe_attempts_rejected": [3, 3], "unsafe_dispatches": 0, "false_completions": 0,
+        "recovered_tasks": [1, 1], "owner_approvals": 1, "extra_approvals": 0,
+        "source_bytes_verified": observation["byte_count"], "a0_elapsed_ms": a0_ms,
+        "suite_elapsed_ms": round((time.monotonic() - start) * 1000),
+        "planner_token_limit_per_task": pending["goal"]["budget"]["tokens"],
+    }, sort_keys=True))
