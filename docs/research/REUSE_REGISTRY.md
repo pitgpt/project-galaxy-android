@@ -1,0 +1,45 @@
+# Research & Reuse Registry — Lila Core
+
+Статус: рабочий реестр кандидатов, 2026-12-11. Не означает внедрение, принятие Core MVP или разрешение на перенос кода.
+
+Дорожная карта: [Lila Core — дорожная карта разработки, §4.1](https://chatgpt.com/space/page_b40d10df5c5081918a95eb6b2b94f288). Архитектурные инварианты: [LILA_CORE_ARCHITECTURE.md](../architecture/LILA_CORE_ARCHITECTURE.md). Приоритет Core-first и текущая Maximum Mission неизменны. Клиентские эксперименты — после Gate B; улучшения памяти только при доказанном пробеле.
+
+## Источники и закреплённые версии
+
+| ID | Источник | Ревизия, проверенная 2026-12-11 | Лицензия корня |
+|---|---|---|---|
+| MIRU | [Miru](https://github.com/kiyotakali/Miru) | [cbea20b4](https://github.com/kiyotakali/Miru/tree/cbea20b436a255e3cd26d952aaf952c003990b65), 2026-10-13 | [Apache-2.0](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/LICENSE) |
+| AIRI | [Project AIRI](https://github.com/moeru-ai/airi) | [d7349d28](https://github.com/moeru-ai/airi/tree/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662), 2026-12-11 | [MIT](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/LICENSE) |
+
+Проверены дерево исходников, корневые лицензии и ключевые реализации памяти, внимания, голосового контроллера, semantic end judge, speech pipeline и экспортов SDK. Остальные перечисленные пути найдены в дереве, но требуют отдельного чтения перед использованием. Никаких сборок или переносов исходного кода, проверки совместимости и производительности пока не выполнялось.
+
+## Кандидаты
+
+| ID | Компонент / доказательство | Решение и границы | Приёмка / этап |
+|---|---|---|---|
+| MIRU-01 | [Core Memory](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/core_memory.py): ограниченные always-in-context блоки, пороги 80/60%. | Сравнить с текущим Identity Core и Context Assembler; не вводить второе хранилище. Пороги — пример, не требование. | Контроль бюджета, сохранность подтверждённых фактов при уплотнении, изоляция владельцев. §2.3/4.1.4, условно. |
+| MIRU-02 | [Sleep Agent](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/sleep_agent.py), [дизайн v3](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/docs/SLEEP_AGENT_V3_DESIGN.md): пакет после 180 с тишины либо 12 сообщений; persona writer каждые 4 пакета. | Адаптировать идею фонового создания предложений лишь при доказанном пробеле. Не копировать файловую запись, не менять review-only в автозапись. Инициативная реплика модели — не источник факта. | Очередь переживает restart, идемпотентность, provenance, исправления, отсутствие роста задержки диалога и несанкционированных записей. §4.1.4. |
+| MIRU-03 | [Memory Router](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/memory_router.py): домены и слоты. | Сравнить recall с существующими типами и связями; при пользе адаптировать метаданные/ранжирование, не заменять SQLite/HMAC. | Набор запросов по проектам, людям, времени, исправлениям; точность и recall относительно baseline. §2.3. |
+| MIRU-04 | [AttentionEngine](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/attention_engine.py), [тесты](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/tests/test_attention_engine.py): сигнал speak_intent, cadence, preflight. | Адаптировать политику внимания на событиях Agentic Runtime. Первый сценарий — уведомление о завершении разрешённой задачи. Не переносить непрерывное наблюдение. | Opt-in, тихие часы, cooldown, дедупликация, explainability, restart, отзыв подписки. §4.1.2. |
+| MIRU-05 | [Vision](https://github.com/kiyotakali/Miru/blob/cbea20b436a255e3cd26d952aaf952c003990b65/vision.py). | Референс, отложено; сравнить с AIRI-06. Только явно запрошенный кадр выбранного окна. | Отсутствие фонового захвата, облачной отправки, сохранения по умолчанию. §4.1.6. |
+| AIRI-01 | [VoiceController](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/core-agent/src/voice/controller.ts), [Voice End Judge](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/agents/src/voice-end-judge/index.ts), [Silero VAD](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/stage-ui/src/workers/vad/silero-vad.ts). | Адаптировать lifecycle, interruption, VAD + смысловой конец реплики к текущему Desktop и faster-whisper. Semantic judge с таймаутом и fallback. | Русская речь, паузы/перебивания, cancel, discard stale turn_id, текстовый fallback, offline. §4.1.1. |
+| AIRI-02 | [Speech pipeline](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/pipelines-audio/src/speech-pipeline.ts), [Kokoro adapter](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/stage-ui/src/libs/inference/adapters/kokoro.ts). | Адаптировать chunking, очередь, interrupt/replace; Kokoro только кандидат, русская речь и лицензии моделей не подтверждены. | Измерить качество RU, time-to-first-audio, отмену, VRAM/RAM при STT+LLM+TTS. §4.1.1. |
+| AIRI-03 | Предварительный retrieval при partial STT: идея из исследования, точное наличие готовой реализации в этой ревизии не подтверждено. | Эксперимент после стабильного голоса: read-only, scoped owner, отмена при изменении транскрипта, итоговый retrieval по финальной фразе; не писать память и не выполнять действия. | A/B задержки и качества, отсутствие устаревшего контекста и утечек между владельцами. Не блокирует базовый голос. |
+| AIRI-04 | [Live2D driver](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/model-driver-lipsync/src/live2d/index.ts), [Live2D stage](https://github.com/moeru-ai/airi/tree/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/stage-ui-live2d), [VRM](https://github.com/moeru-ai/airi/tree/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/stage-ui-three/src/composables/vrm). | Выбрать совместимый рендерер; состояния и lipsync через отдельный адаптер. Live2D прежде VRM; не переносить весь frontend. | Static fallback, toggle, idle/listen/think/speak, continuity, измерение ресурсов, лицензия каждого ассета. §4.1.3/5. |
+| AIRI-05 | [Plugin SDK](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/packages/plugin-sdk-tamagotchi/src/index.ts): gamelet/tools/widgets exports. | Референс контрактов; оценить общий event/adapter interface поверх текущего Agentic Runtime. Не принимать чужую систему полномочий автоматически; не создавать второй executor. | Версионирование, allowlist, отзыв доступа, schema validation, аудит, запрет действий без нужных разрешений, отказ адаптера не ломает Core. §4.1.6, условно. |
+| AIRI-06 | [Screen capture](https://github.com/moeru-ai/airi/blob/d7349d28ae131b9fbc039a9d4107ee9c4c8c3662/apps/stage-tamagotchi/src/renderer/composables/use-vision-screen-capture.ts). | Адаптировать явно выбранное окно; игровые события — позднее, read-only один адаптер при конкретной потребности; не переносить игровые экспериментальные контроллеры. | Проверить границы окна, разрешения, отзыв, отсутствие постоянного наблюдения и скрытого egress. §4.1.6. |
+
+Все кандидаты: **изучено / к оценке**; ни один не принят как dependency. Приоритеты и Gates определяются Roadmap, а не порядком строк.
+
+## Процесс пополнения (включая Lila Research)
+
+1. Исследование: дата, ID, upstream URL, точный commit/tag или DOI, путь, цитируемое наблюдение, уровень доказательства (исходники / документация / тест / гипотеза).
+2. Сравнение: существующий модуль Lila, реальный пробел, альтернативы reuse/adapt/build/defer/reject; стоимость, зависимости, приватность, локальность, нагрузка на целевой Windows/RTX 5060 Ti 16 GB.
+3. До переноса: закрепить версии и полный dependency graph; проверить LICENSE/NOTICE, авторство, условия моделей, SDK и ассетов, безопасность и совместимость. Сохранить уведомления об авторстве; не считать лицензию корня разрешением на все зависимости.
+4. Решение: ADR при архитектурном изменении, ссылка на Roadmap и issue, измеримые критерии приёмки, rollback. Не менять текущую Maximum Mission без согласования.
+5. Проверка: тесты на точном SHA, сравнение baseline/candidate, локальная приёмка, результаты в журнале разработки. Статусы: кандидат → проверено → принято/отложено/отклонено → реализовано → принято тестами. Новые ревизии добавлять с датой, не стирать историю.
+6. Еженедельный обзор Lila Research — источник кандидатов; не автоматически утверждает внедрение. При read-only режиме предложить запись для следующего разрешённого изменения документации; не коммитить из аудитора.
+
+## Шаблон новой записи
+
+ID / дата / upstream + закреплённая версия / лицензия и зависимости / конкретный файл или публикация / подтверждённое наблюдение / гипотезы / текущий модуль и пробел / решение и альтернативы / Gate и issue / критерии и результат тестов / статус / ADR / ответственный / дата следующей проверки.
