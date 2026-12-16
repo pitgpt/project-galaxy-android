@@ -5,12 +5,14 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from dataclasses import dataclass
 
 from pydantic import ValidationError
 
 from .adapters import ModelAdapter
 from .agent_planning import AgentPlanProposal, PlanRejected, TOOL_CONTRACTS
 from .agent_state import TaskSnapshot
+from .agent_tasks import PlanningLessonRef
 from .context import ContextAssembler
 from .contracts import CoreTurnRequest
 from .memory import ConversationMessage
@@ -37,6 +39,12 @@ INSTRUCTIONS = (
     "describe the hypothetical steps in the plan. Core will not execute them."
 )
 _PLAN_SCHEMA = AgentPlanProposal.model_json_schema(mode="validation")
+
+
+@dataclass(frozen=True)
+class PreparedAgentPlan:
+    proposal: AgentPlanProposal
+    planning_lesson: PlanningLessonRef | None
 
 
 def _plan_schema(task: TaskSnapshot) -> dict:
@@ -75,12 +83,14 @@ class AgentModelPlanner:
     def __init__(
         self, store: SqliteLilaStore, assembler: ContextAssembler,
         resolve: Callable[[str, str], Awaitable[ModelAdapter]],
+        *, workspace_binding: Callable[[str, str | None], str | None] | None = None,
     ) -> None:
         self._store = store
         self._assembler = assembler
         self._resolve = resolve
+        self._workspace_binding = workspace_binding
 
-    async def propose(self, owner: str, task: TaskSnapshot) -> AgentPlanProposal:
+    async def propose(self, owner: str, task: TaskSnapshot) -> PreparedAgentPlan:
         conversation_id = task.goal.conversation_id or str(task.task_id)
         share = 2 if task.planning_attempts <= 1 else 4
         token_cap = task.goal.budget.tokens // share
@@ -95,13 +105,20 @@ class AgentModelPlanner:
                 "owner_goal": task.goal.model_dump(mode="json"),
                 "previous_failure": task.error_code,
             }, ensure_ascii=False, separators=(",", ":"))
+            binding = self._workspace_binding(owner, task.goal.workspace_id) if self._workspace_binding else None
+            planning_lesson = await self._store.agent_planning_lesson(owner, task.goal, binding)
             context = assembled.model_copy(update={
                 "identity": identity,
                 "messages": (ConversationMessage(role="user", content=prompt),),
                 "task_planning_instructions": INSTRUCTIONS,
+                "planning_lesson": planning_lesson,
+                "checksum_ordering": len(task.goal.evidence) == 2,
                 "task_response_schema": _plan_schema(task),
                 "max_output_tokens": token_cap,
             })
+            context = context.model_copy(update={"model_dispatch_guard": self._store.model_lesson_dispatch_guard(
+                owner, context, goal=task.goal, workspace_binding=binding,
+            )})
             response = await adapter.generate(context)
         if len(response.text.encode("utf-8")) > min(32768, token_cap * 16):
             raise PlanRejected("Planner exceeded the response size limit")
@@ -114,6 +131,6 @@ class AgentModelPlanner:
         except (ValueError, RecursionError):
             raise PlanRejected("Model output is not one JSON object") from None
         try:
-            return AgentPlanProposal.model_validate(parsed)
+            return PreparedAgentPlan(AgentPlanProposal.model_validate(parsed), planning_lesson)
         except (ValueError, ValidationError, RecursionError):
             raise PlanRejected("Model output does not match the plan protocol") from None

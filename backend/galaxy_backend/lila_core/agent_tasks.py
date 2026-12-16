@@ -4,15 +4,28 @@ from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
 TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 TaskKey = Annotated[str, StringConstraints(min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9._-]+$")]
+PROJECT_CHECKS = frozenset({"project_build", "project_tests"})
 
 
 class AgentContract(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+
+
+class ProjectLessonRef(AgentContract):
+    lesson_id: UUID
+    revision: int = Field(ge=1)
+
+
+class WorkspaceLessonRef(ProjectLessonRef):
+    workspace_binding: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+PlanningLessonRef = WorkspaceLessonRef | ProjectLessonRef
 
 
 class TaskBudget(AgentContract):
@@ -29,6 +42,13 @@ class TaskEvidenceRequirement(AgentContract):
         "project_build", "project_tests",
     ]
     expected_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    expected_git_commit: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
+
+    @model_validator(mode="after")
+    def check_git_expectation(self) -> "TaskEvidenceRequirement":
+        if self.expected_git_commit is not None and self.check not in PROJECT_CHECKS | {"git_head"}:
+            raise ValueError("An exact Git commit requires a Git HEAD or project verification check")
+        return self
 
 
 class AgentGoal(AgentContract):
@@ -45,6 +65,20 @@ class AgentGoal(AgentContract):
     remember_verified_outcome: bool = False
     priority: int = Field(default=0, ge=0, le=9)
     budget: TaskBudget = Field(default_factory=TaskBudget)
+
+    @model_validator(mode="after")
+    def check_project_revision(self) -> "AgentGoal":
+        commits = {item.expected_git_commit for item in self.evidence if item.check in PROJECT_CHECKS}
+        if len(commits - {None}) > 1:
+            raise ValueError("Project commands must use one requested Git commit")
+        return self
+
+    @property
+    def project_git_commit(self) -> str | None:
+        return next((
+            item.expected_git_commit for item in self.evidence
+            if item.check in PROJECT_CHECKS and item.expected_git_commit is not None
+        ), None)
 
 
 class TaskState(StrEnum):

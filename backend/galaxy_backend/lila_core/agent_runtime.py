@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .adapters import ModelAdapterContractError, ModelProviderConnectionUnavailable, ModelProviderRejected
 from .agent_execution import AgentExecution, _now_ms
-from .agent_model_planner import AgentModelPlanner
+from .agent_model_planner import AgentModelPlanner, PreparedAgentPlan
 from .agent_planning import PlanRejected, TOOL_CONTRACTS
 from .agent_state import TaskSnapshot
 from .agent_tasks import TaskConflict, TaskState
@@ -96,8 +96,11 @@ class AgentRuntime:
         )
         try:
             async with asyncio.timeout(timeout):
-                proposal = await self.planner.propose(owner, task)
-            await self.execution.save_plan(owner, task, proposal)
+                prepared = await self.planner.propose(owner, task)
+            if isinstance(prepared, PreparedAgentPlan):
+                await self.execution.save_plan(owner, task, prepared.proposal, planning_lesson=prepared.planning_lesson)
+            else:
+                await self.execution.save_plan(owner, task, prepared)
         except (ModelProviderUnavailable, ModelProviderConnectionUnavailable, TimeoutError):
             retry_at = _now_ms() + 1000 * (2 ** task.planning_attempts)
             if task.planning_attempts < 3 and retry_at < deadline:

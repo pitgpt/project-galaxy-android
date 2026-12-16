@@ -801,12 +801,13 @@ def test_verify_backup_is_read_only_for_a_legacy_snapshot(tmp_path):
 
     restore_path = backup_path.parent / "restored.sqlite3"
     assert SqliteLilaStore(backup_path, KEY).stage_restore(restore_path) == 2
-    assert restore_path.read_bytes() == before
+    assert backup_path.read_bytes() == before
     recovered = SqliteLilaStore(restore_path, KEY)
     history = run(recovered.load_recent_messages(
         principal_id="owner", conversation_id="chat", limit=10,
     ))
     assert [message.content for message in history] == ["legacy question", "legacy response"]
+    assert run(recovered.agent_recovery_generation()) is not None
     assert SqliteLilaStore(restore_path, KEY).verify_backup() == SqliteLilaStore._SCHEMA_VERSION
     assert backup_path.read_bytes() == before
 
@@ -935,13 +936,17 @@ def test_verify_backup_command_reads_mounted_key_and_rejects_mismatch(tmp_path):
 
     restore_path = backup_path.parent / "restored.sqlite3"
     restore_args = ["--restore-to", str(restore_path)]
+    before = backup_path.read_bytes()
     staged = subprocess.run(
         module + restore_args, cwd=backend, env=env, capture_output=True, text=True, timeout=15,
     )
     assert staged.returncode == 0, staged.stderr
     assert "Lila restore copy prepared" in staged.stdout
     assert KEY.hex() not in staged.stdout + staged.stderr
-    assert restore_path.read_bytes() == backup_path.read_bytes()
+    assert backup_path.read_bytes() == before
+    restored = SqliteLilaStore(restore_path, KEY)
+    assert restored.verify_backup() == SqliteLilaStore._SCHEMA_VERSION
+    assert run(restored.agent_recovery_generation()) is not None
 
     existing = subprocess.run(
         module + restore_args, cwd=backend, env=env, capture_output=True, text=True, timeout=15,
@@ -1456,8 +1461,11 @@ def test_reopens_legacy_idempotency_rows_created_before_model_selection(tmp_path
     old_store = SqliteLilaStore(database, KEY)
     material = old_store._idempotency_material
 
-    def legacy_material(principal_id, conversation_id, idempotency_key, user_message, model_id=None):
-        assert model_id is None
+    def legacy_material(
+        principal_id, conversation_id, idempotency_key, user_message, model_id=None, report_review_id=None,
+        lesson_scope=None,
+    ):
+        assert model_id is None and report_review_id is None and lesson_scope is None
         owner, conversation, request, _ = material(
             principal_id, conversation_id, idempotency_key, user_message
         )

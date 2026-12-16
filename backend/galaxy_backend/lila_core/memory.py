@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal, Protocol, Sequence
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contracts import CoreTurnResponse, LilaCharacterProfile
+from .chat_lessons import ChatLessonObservation
 
 
 ConversationRole = Literal["user", "assistant"]
@@ -190,6 +192,7 @@ class ConversationHistoryWriter(Protocol):
         assistant_message: str,
         provider_id: str | None = None,
         model_id: str | None = None,
+        chat_lesson_observation: ChatLessonObservation | None = None,
     ) -> None:
         """Persist the user and assistant messages as one indivisible turn."""
         ...
@@ -202,6 +205,8 @@ class ConversationHistoryWriter(Protocol):
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
     ) -> CoreTurnResponse | None:
         """Claim a key or return its previously committed response.
 
@@ -218,6 +223,8 @@ class ConversationHistoryWriter(Protocol):
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -232,6 +239,8 @@ class ConversationHistoryWriter(Protocol):
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
     ) -> None:
         """Release a reservation only when provider execution has not started."""
         ...

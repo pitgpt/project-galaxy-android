@@ -1,8 +1,24 @@
 # Galaxy
 
-Personal AI companion platform for Android.
+Personal AI companion platform. The repository contains the Android client, the
+Lila Core backend, and a Windows desktop client.
 
-## Implemented foundation
+## Repository layout
+
+- **Galaxy** is the product: the Android application and the Windows desktop
+  client are its user-facing surfaces.
+- **Lila Core** is the provider-neutral intelligence and identity layer intended
+  to serve both clients. It owns conversation turns, context assembly, memory,
+  model routing, policy boundaries, and agent task execution. It lives in
+  `backend/galaxy_backend/lila_core`.
+- **Lila Desktop** is the Windows client MVP in `desktop/lila_windows`; it is not
+  a packaged public release. Install and run instructions are in
+  [desktop/lila_windows/README.md](desktop/lila_windows/README.md).
+- `docs/` holds architecture records and acceptance notes.
+
+## Android client
+
+The Android application is the implemented client foundation:
 
 - Kotlin and Android Gradle Plugin
 - Jetpack Compose UI
@@ -19,7 +35,8 @@ Personal AI companion platform for Android.
 
 ## Build
 
-The CI workflow currently installs Gradle 8.11.1 and runs:
+The Android CI workflow installs Gradle 8.11.1, runs the Android unit tests and
+the backend test suite, and builds the debug APK with:
 
 ```bash
 gradle assembleDebug
@@ -27,9 +44,22 @@ gradle assembleDebug
 
 A Gradle Wrapper is a planned build-reproducibility improvement and is not yet committed.
 
+## Lila Core
+
+Lila Core is developed incrementally and is not production-deployed. Current code
+and tests live in `backend/`; see [backend/README.md](backend/README.md) and
+[docs/architecture/LILA_CORE_ARCHITECTURE.md](docs/architecture/LILA_CORE_ARCHITECTURE.md).
+
+Reflection and Experience Learning is an in-progress prototype. It records task
+outcomes deterministically, queues bounded reflection jobs, and can derive narrow
+scoped lessons bound to task approvals. A measured improvement has not been
+established, and broader regression and live model evaluation remain open; do not
+treat it as a finished feature. See
+[docs/LILA_REFLECTION_CHECKPOINT.md](docs/LILA_REFLECTION_CHECKPOINT.md).
+
 ## Architecture
 
-The project currently remains a single Gradle module. Package boundaries are established before considering separate Gradle modules:
+The Android client currently remains a single Gradle module. Package boundaries are established before considering separate Gradle modules:
 
 - `MainActivity`: Android entry point and window setup
 - `ui`: Compose screens and reusable visual components
@@ -38,7 +68,7 @@ The project currently remains a single Gradle module. Package boundaries are est
 - `data/local`: Room database, entities, and DAOs
 - `data/repository`: Room-backed repository implementations
 - `voice`: realtime audio session and WebRTC integration (future)
-- `backend`: secure service integration for ephemeral credentials (future)
+- `backend`: client-side integration with the separate service in `backend/` (future)
 
 ## Memory ownership
 

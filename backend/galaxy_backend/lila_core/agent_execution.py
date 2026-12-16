@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -12,7 +12,7 @@ from .agent_planning import (
     AgentPlanProposal, PlanRejected, PolicyDenied, PolicyGate, TOOL_CONTRACTS, validate_plan,
 )
 from .agent_state import StepCheckpoint, TaskSnapshot
-from .agent_tasks import TaskConflict, TaskState
+from .agent_tasks import PlanningLessonRef, TaskConflict, TaskState
 from .agent_workspace import ToolNotApplied, ToolRejected, observe_workspace, verify_observation
 from .agent_project import DockerProjectRunner, project_snapshot
 from .sqlite_store import SqliteLilaStore
@@ -47,10 +47,17 @@ class AgentExecution:
 
     async def save_plan(
         self, owner: str, task: TaskSnapshot, proposal: AgentPlanProposal,
+        *, planning_lesson: PlanningLessonRef | None = None,
     ) -> TaskSnapshot:
+        if planning_lesson is not None and (
+            await self.store.agent_planning_lesson(owner, task.goal, self.policy.workspace_binding(owner, task.goal.workspace_id)) != planning_lesson
+        ):
+            raise PlanRejected("Planning lesson is no longer active")
         plan = validate_plan(
             task.goal, proposal, revision=1 if task.plan is None else task.plan.revision + 1,
             plan_id=None if task.plan is None else task.plan.plan_id,
+            planning_lesson=planning_lesson,
+            recovery_generation=await self.store.agent_recovery_generation() if planning_lesson is not None else None,
         )
         runs_project = any(
             TOOL_CONTRACTS[step.tool_id].capability == "workspace.project" for step in plan.steps
@@ -72,6 +79,11 @@ class AgentExecution:
     ) -> TaskSnapshot:
         if task.state is not TaskState.AWAITING_APPROVAL or task.plan is None or task.plan.digest != digest:
             raise TaskConflict("Approval no longer matches the current task plan")
+        if task.plan.planning_lesson is not None and (
+            task.plan.recovery_generation != await self.store.agent_recovery_generation()
+            or await self.store.agent_planning_lesson(owner, task.goal, self.policy.workspace_binding(owner, task.goal.workspace_id)) != task.plan.planning_lesson
+        ):
+            raise TaskConflict("Planning lesson is no longer active; replan before approval")
         if not task.goal.evidence or len(task.goal.acceptance) != len(task.goal.evidence):
             raise PlanRejected("Executable tasks require explicit evidence for each acceptance criterion")
         if task.project_image_id is not None and (
@@ -107,6 +119,11 @@ class AgentExecution:
             return task
         if task.lease_id is not None and task.lease_expires_ms > now:
             return task
+        if task.plan.planning_lesson is not None and (
+            task.plan.recovery_generation != await self.store.agent_recovery_generation()
+            or await self.store.agent_planning_lesson(owner, task.goal, self.policy.workspace_binding(owner, task.goal.workspace_id)) != task.plan.planning_lesson
+        ):
+            return await self._fail(owner, task, "policy")
         if task.deadline_ms and now >= task.deadline_ms:
             return await self._fail(owner, task, "budget")
         if len(task.checkpoints) == len(task.plan.steps):
@@ -167,6 +184,7 @@ class AgentExecution:
                 )
                 verified = await asyncio.to_thread(
                     self._verify, workspace, step.tool_id, step.arguments, step.verification, observed, step_deadline,
+                    expected_git_commit=task.goal.project_git_commit,
                 )
                 self.policy.authorize(
                     owner=owner, task_id=str(task_id), goal=task.goal, plan=task.plan,
@@ -208,24 +226,32 @@ class AgentExecution:
                 or now >= task.deadline_ms or time.monotonic() >= step_deadline
             )
 
+        effect_guard_held = False
+
         def stopped():
-            return stopped_by_policy() or not self.store.agent_claim_is_current(
+            return stopped_by_policy() or (not effect_guard_held and not self.store.agent_claim_is_current(
                 owner, task.task_id, task.revision, task.lease_id,
-            )
+            ))
 
         @contextmanager
         def effect_guard():
+            nonlocal effect_guard_held
             with self.store.guard_agent_effect(owner, task.task_id, task.revision, task.lease_id) as current:
                 if not current or stopped_by_policy():
                     raise ToolNotApplied("Execution is stopped")
-                yield
+                effect_guard_held = True
+                try:
+                    yield
+                finally:
+                    effect_guard_held = False
 
         if stopped():
             raise ToolNotApplied("Execution is stopped")
         if TOOL_CONTRACTS[tool_id].capability == "workspace.project":
             if self.project_runner is None:
                 raise ToolNotApplied("Project isolation is not enabled")
-            snapshot = project_snapshot(workspace, stopped)
+            commit = task.goal.project_git_commit
+            snapshot = project_snapshot(workspace, stopped, expected_git_commit=commit)
             fingerprint = hashlib.sha256(snapshot).hexdigest()
             if any(
                 item.observation.sandbox_image is not None and item.observation.sha256 != fingerprint
@@ -234,18 +260,27 @@ class AgentExecution:
                 raise ToolNotApplied("Project changed after a verified command")
             if stopped():
                 raise ToolNotApplied("Project operation stopped")
-            return self.project_runner.run(
+            result = self.project_runner.run(
                 tool_id, snapshot, timeout=step_deadline - time.monotonic(), stop_requested=stopped,
+                dispatch_guard=effect_guard if task.plan.planning_lesson is not None else nullcontext,
             )
+            return result.model_copy(update={"project_git_commit": commit})
         return observe_workspace(
             workspace, tool_id, arguments, timeout_seconds=max(0, step_deadline - time.monotonic()),
-            stop_requested=stopped, effect_guard=effect_guard,
+            stop_requested=stopped,
+            effect_guard=effect_guard if task.plan.planning_lesson is not None or tool_id == "workspace.create_empty" else nullcontext,
         )
 
-    def _verify(self, workspace, tool_id, arguments, criterion, observed, step_deadline):
+    def _verify(self, workspace, tool_id, arguments, criterion, observed, step_deadline, *, expected_git_commit):
         if TOOL_CONTRACTS[tool_id].capability == "workspace.project":
-            return self.project_runner is not None and self.project_runner.verifies(
-                observed, project_snapshot(workspace, lambda: time.monotonic() >= step_deadline),
+            return (
+                self.project_runner is not None
+                and observed.project_git_commit == expected_git_commit
+                and self.project_runner.verifies(
+                    observed, project_snapshot(
+                        workspace, lambda: time.monotonic() >= step_deadline, expected_git_commit=expected_git_commit,
+                    ),
+                )
             )
         return verify_observation(workspace, tool_id, arguments, criterion, observed)
 

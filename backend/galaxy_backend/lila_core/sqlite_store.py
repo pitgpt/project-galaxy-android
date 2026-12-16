@@ -24,17 +24,39 @@ import stat
 import tempfile
 import time
 from collections.abc import Awaitable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
-from typing import Callable, NamedTuple, Sequence
+from typing import Callable, NamedTuple, Sequence, TypeVar
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .agent_state import TaskSnapshot, check_successor
-from .agent_tasks import AgentGoal, TaskConflict, TaskState
+from .agent_tasks import AgentGoal, PlanningLessonRef, TaskConflict, TaskState, WorkspaceLessonRef
+from .adapters import ModelProviderRejected
+from .context import AssembledContext
+from .experience import (
+    AGENT_EXPERIENCE_STATES, ChatExperience, ChatFeedback, TaskExperience, chat_experience_id, task_experience,
+)
+from .chat_lessons import (
+    CHAT_FORMAT_PROCEDURE_STATEMENT, ChatLesson, ChatLessonConflict, ChatLessonObservation, ChatLessonProposal,
+    ResponseFormat, add_chat_lesson_evidence, chat_lesson_id, matches_response_format,
+)
+from .reflection import TaskReflection, reflect_task
+from .revocation_ledger import (
+    RevocationCheckpoint, RevocationEntry, RevocationLedger, RevocationScope, RevocationSnapshotBinding,
+    RevocationTarget, RevocationVerification,
+)
+from .revocation_service_state import RevocationServiceConfiguration, RevocationServiceState
+from .workspace_lessons import WorkspaceChecksumLesson, WorkspaceLessonSource, checksum_evidence, checksum_requirement
+from .project_receipts import (
+    ProjectLessonRef, ProjectReceiptQuery, ProjectReportContext, ProjectReportLesson, ProjectReportLessonView, ProjectReportOutcomes,
+    ProjectReportReview, ProjectReportReviewRequest,
+    ProjectReportSelection, ProjectTestReceipt, ReportSelectionPolicy, ReportSourceRevision, assess_project_report,
+    choose_report, project_report_lesson_id, project_test_receipts, report_review_id, supports_project_report_lesson,
+)
 from .contracts import CoreTurnResponse, LilaCharacterProfile
 from .continuity import (
     Checkpoint, ContinuityChange, ContinuityConflict, ContinuityRevision, Decision, Goal,
@@ -89,6 +111,9 @@ _MEMORY_JOB_ROWS = (
     "m.nonce AS message_nonce, m.ciphertext AS message_ciphertext, m.created_at_ms "
     "FROM lila_memory_jobs AS j JOIN lila_messages AS m USING (owner_key, conversation_key, sequence) "
 )
+
+_LessonResult = TypeVar("_LessonResult", ProjectReportLesson, WorkspaceChecksumLesson, ChatLesson)
+_WriteResult = TypeVar("_WriteResult")
 
 
 class ProviderAlreadyExists(RuntimeError):
@@ -308,7 +333,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 18
+    _SCHEMA_VERSION = 28
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -318,6 +343,8 @@ class SqliteLilaStore:
     def __init__(
         self, database_path: str | Path, encryption_key: bytes, *, consolidation_min_sources: int = 2,
         model_extraction_enabled: bool = False,
+        revocation_authority: Callable[[str], RevocationServiceState | None] | None = None,
+        revocation_configuration: RevocationServiceConfiguration | None = None,
     ) -> None:
         path = Path(database_path)
         if not path.is_absolute():
@@ -336,20 +363,264 @@ class SqliteLilaStore:
         self._path = path
         self._consolidation_min_sources = consolidation_min_sources
         self._model_extraction_enabled = model_extraction_enabled
+        if revocation_configuration is not None and revocation_authority is not None:
+            raise ValueError("Configure only one REF-01 authority resolver")
+        self._revocation_authority = (revocation_authority if revocation_configuration is None else
+                                      lambda owner: self._resolve_configured_authority(revocation_configuration, owner))
         self._initialized = False
         self._init_lock = Lock()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(database_path={str(self._path)!r})"
 
+    def _resolve_configured_authority(self, config: RevocationServiceConfiguration, owner: str) -> RevocationServiceState | None:
+        try:
+            directory = config.directory.resolve(strict=True)
+            if directory.is_relative_to(self._path.parent.resolve()):
+                return None
+            _check_private_directory(directory)
+            return RevocationServiceConfiguration(directory, config.installation_id).authority(owner)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def retained_revocation_authority(self, principal_id: str) -> RevocationServiceState:
+        owner = self._owner_key(principal_id)
+        authority = self._revocation_authority(owner) if self._revocation_authority is not None else None
+        if authority is None or authority.scope.owner_id != owner:
+            raise LilaStoreIntegrityError("No retained REF-01 authority is configured for this owner")
+        return authority
+
     async def initialize(self) -> None:
         await asyncio.to_thread(self._ensure_initialized_sync)
+
+    def build_revocation_enrollment(self, principal_id: str, installation_id: str) -> RevocationLedger:
+        """Export existing restrictions from the operator-selected live store during maintenance."""
+        owner = self._owner_key(principal_id)
+        scope = RevocationScope(installation_id=installation_id, owner_id=owner)
+        self._check_private_database_file()
+        with closing(sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN")
+            row = connection.execute("SELECT key_check FROM lila_meta WHERE singleton=1").fetchone()
+            if (row is None or not isinstance(row[0], bytes) or not hmac.compare_digest(row[0], self._key_check())
+                    or connection.execute("PRAGMA user_version").fetchone()[0] != self._SCHEMA_VERSION
+                    or not self._project_learning_available(connection)):
+                raise LilaStoreIntegrityError("Revocation enrollment requires the verified current live database")
+            targets = self._revocation_enrollment_targets(connection, owner)
+        return RevocationLedger(scope=scope, entries=tuple(
+            RevocationEntry(sequence=position, target=target) for position, target in enumerate(targets, 1)
+        ))
+
+    def record_revocation_enrollment(self, checkpoint: RevocationCheckpoint) -> None:
+        """Keep the owner enrolled even if the service's configuration is later missing."""
+        owner = checkpoint.scope.owner_id
+        payload = checkpoint.model_dump_json()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                previous = self._read_revocation_enrollment(connection, owner)
+                if previous is not None and previous != checkpoint:
+                    raise LilaStoreIntegrityError("REF-01 owner already has a different enrollment checkpoint")
+                connection.execute("INSERT OR IGNORE INTO lila_revocation_enrollment VALUES (?, ?, ?)",
+                                   (owner, payload, self._revocation_enrollment_seal(payload)))
+
+    def _revocation_enrollment_seal(self, payload: str) -> bytes:
+        return hmac.digest(self._index_key, b"lila-ref-01-enrollment-v1\0" + payload.encode(), "sha256")
+
+    def _decode_revocation_enrollment(self, owner: str, payload: str, seal: bytes) -> RevocationCheckpoint:
+        if (not isinstance(payload, str) or not isinstance(seal, bytes)
+                or not hmac.compare_digest(self._revocation_enrollment_seal(payload), seal)):
+            raise LilaStoreIntegrityError("REF-01 enrollment failed authentication")
+        try:
+            checkpoint = RevocationCheckpoint.model_validate_json(payload)
+        except ValueError:
+            raise LilaStoreIntegrityError("REF-01 enrollment checkpoint is invalid") from None
+        if checkpoint.scope.owner_id != owner:
+            raise LilaStoreIntegrityError("REF-01 enrollment belongs to a different owner")
+        return checkpoint
+
+    def _read_revocation_enrollment(self, connection: sqlite3.Connection, owner: str) -> RevocationCheckpoint | None:
+        row = connection.execute("SELECT checkpoint, seal FROM lila_revocation_enrollment WHERE owner_key=?", (owner,)).fetchone()
+        return self._decode_revocation_enrollment(owner, *row) if row is not None else None
+
+    def _revocation_enrollment_targets(self, connection: sqlite3.Connection, owner: str) -> list[RevocationTarget]:
+        targets = [RevocationTarget(kind="source", namespace="memory", identifier=key)
+                   for (key,) in connection.execute(
+                       "SELECT memory_key FROM lila_memory_exclusions WHERE owner_key=? ORDER BY memory_key", (owner,),
+                   )]
+        for key, sequence in connection.execute(
+            "SELECT conversation_key, sequence FROM lila_memory_source_exclusions WHERE owner_key=? "
+            "ORDER BY conversation_key, sequence", (owner,),
+        ):
+            targets.append(RevocationTarget(kind="source", namespace="chat-turn", identifier=f"{key}:{sequence}"))
+
+        for namespace, lessons in self._revocation_lesson_families(connection, owner):
+            for _, lesson in lessons:
+                if lesson.status == "deactivated":
+                    targets.append(RevocationTarget(kind="lesson", namespace=namespace, identifier=str(lesson.lesson_id)))
+        return targets
+
+    def _revocation_lesson_families(self, connection: sqlite3.Connection, owner: str):
+        for namespace, table, decode in (
+            ("project-report", "lila_project_report_lessons", self._decode_project_report_lesson),
+            ("workspace-checksum", "lila_workspace_checksum_lessons", self._decode_workspace_lesson),
+            ("chat", "lila_chat_lesson_revisions", self._decode_chat_lesson),
+        ):
+            # Table names come from the closed list above.
+            rows = connection.execute(
+                f"SELECT lesson_key, revision, nonce, ciphertext FROM {table} AS current WHERE owner_key=? "
+                f"AND NOT EXISTS (SELECT 1 FROM {table} AS later WHERE later.owner_key=current.owner_key "
+                "AND later.lesson_key=current.lesson_key AND later.revision>current.revision) ORDER BY lesson_key",
+                (owner,),
+            )
+            yield namespace, ((row[0], decode(owner, *row)) for row in rows)
+
+    def project_retained_revocations(self, scope: RevocationScope, targets: tuple[RevocationTarget, ...]) -> None:
+        """Apply an already-authorized service intent under the authority lock."""
+        self._ensure_initialized_sync()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                self._apply_retained_revocations(connection, scope.owner_id, targets)
+
+    def _write_lesson_change(
+        self, owner: str, namespace: str,
+        change: Callable[[sqlite3.Connection], tuple[_LessonResult | None, bool]], *, revoke: bool = True,
+    ) -> _LessonResult | None:
+        def write(connection, targets):
+            result, changed = change(connection)
+            if revoke and changed and result is not None:
+                targets.append(RevocationTarget(kind="lesson", namespace=namespace, identifier=str(result.lesson_id)))
+            return result
+
+        return self._write_with_revocations(owner, write, journal=revoke)
+
+    def _write_with_revocations(
+        self, owner: str, change: Callable[[sqlite3.Connection, list[RevocationTarget]], _WriteResult], *, journal: bool = True,
+    ) -> _WriteResult:
+        authority = None
+        if journal and self._revocation_authority is not None:
+            authority = self._revocation_authority(owner)
+            if authority is None or authority.scope.owner_id != owner:
+                raise LilaStoreIntegrityError("Revocation authority is unavailable for this owner")
+        with closing(self._connect()) as connection, connection:
+            if authority is None:
+                connection.execute("BEGIN IMMEDIATE")
+                targets: list[RevocationTarget] = []
+                unjournaled = change(connection, targets)
+                if targets and self._read_revocation_enrollment(connection, owner) is not None:
+                    raise LilaStoreIntegrityError("An enrolled owner's revocation requires the retained REF-01 journal")
+                return unjournaled
+            result: _WriteResult
+
+            def validate_targets() -> tuple[RevocationTarget, ...]:
+                nonlocal result
+                connection.execute("BEGIN IMMEDIATE")
+                enrollment = self._read_revocation_enrollment(connection, owner)
+                if enrollment is not None and enrollment.scope != authority.scope:
+                    raise LilaStoreIntegrityError("The configured REF-01 authority differs from enrollment")
+                targets: list[RevocationTarget] = []
+                result = change(connection, targets)
+                return tuple(targets)
+
+            # The SQL change stays uncommitted until the external intent and journal are durable.
+            authority.revoke(uuid4(), validate_targets, lambda operation_id, targets: connection.commit())
+            return result
+
+    def _apply_retained_revocations(
+        self, connection: sqlite3.Connection, owner: str, targets: Sequence[RevocationTarget],
+    ) -> None:
+        if re.fullmatch(r"[a-f0-9]{64}", owner) is None:
+            raise ValueError("Revocation projection requires an opaque owner key")
+        lessons: dict[str, set[str]] = {}
+        for target in targets:
+            if target.kind == "lesson" and target.namespace in {"project-report", "workspace-checksum", "chat"}:
+                if str(UUID(target.identifier)) != target.identifier:
+                    raise ValueError("Revocation lesson ID must be canonical")
+                lessons.setdefault(target.namespace, set()).add(target.identifier)
+            else:
+                self._project_retained_source_revocation(connection, owner, target)
+        if lessons:
+            self._project_retained_lesson_revocations(connection, owner, lessons)
+
+    @staticmethod
+    def _project_retained_source_revocation(
+        connection: sqlite3.Connection, owner: str, target: RevocationTarget,
+    ) -> None:
+        if target.kind == "source" and target.namespace == "memory" and re.fullmatch(r"[a-f0-9]{64}", target.identifier):
+            connection.execute("INSERT OR IGNORE INTO lila_memory_exclusions VALUES (?, ?)", (owner, target.identifier))
+            connection.execute("DELETE FROM lila_memories WHERE owner_key=? AND memory_key=?", (owner, target.identifier))
+            return
+        if target.kind == "source" and target.namespace == "chat-turn":
+            match = re.fullmatch(r"([a-f0-9]{64}):([1-9][0-9]{0,18})", target.identifier)
+            if match is not None and (sequence := int(match[2])) < 2**63:
+                connection.execute("INSERT OR IGNORE INTO lila_memory_source_exclusions VALUES (?, ?, ?)",
+                                   (owner, match[1], sequence))
+                return
+        raise ValueError("Unsupported revocation target")
+
+    def _project_retained_lesson_revocations(
+        self, connection: sqlite3.Connection, owner: str, targets: dict[str, set[str]],
+    ) -> None:
+        now = time.time_ns() // 1_000_000
+        for namespace, lessons in self._revocation_lesson_families(connection, owner):
+            if namespace not in targets:
+                continue
+            for key, lesson in lessons:
+                if lesson.status == "deactivated" or str(lesson.lesson_id) not in targets[namespace]:
+                    continue
+                changes = {"revision": lesson.revision + 1, "status": "deactivated"}
+                if namespace == "chat":
+                    stopped = lesson.model_copy(update={**changes, "approved_format": None, "recorded_at_ms": now})
+                    self._write_chat_lesson(connection, owner, key, stopped)
+                elif namespace == "workspace-checksum":
+                    self._write_workspace_checksum_lesson(connection, owner, key, lesson.model_copy(update=changes))
+                else:
+                    stopped = lesson.model_copy(update={**changes, "recorded_at_ms": now})
+                    self._write_project_report_lesson(connection, owner, stopped)
 
     async def backup_to(self, backup_path: str | Path) -> None:
         """Create a private, standalone SQLite snapshot without replacing files."""
         destination = self._backup_destination(backup_path)
         await self.initialize()
         await asyncio.to_thread(self._backup_sync, destination, require_current_schema=True)
+
+    def backup_with_revocation_binding(
+        self, backup_path: str | Path, authority: RevocationServiceState, *, authority_retained: bool,
+    ) -> RevocationSnapshotBinding:
+        """Create a fresh snapshot and return the metadata to retain alongside it."""
+        destination = self._backup_destination(backup_path)
+        self._check_private_database_file()
+        with authority.verified(authority_retained=authority_retained) as verified:
+            if verified.status != "current" or verified.journal is None:
+                raise LilaStoreIntegrityError("Snapshot binding requires current retained revocation authority")
+            self._backup_sync(destination, require_current_schema=True, require_live_learning=True)
+            checkpoint = verified.journal.checkpoint()
+            with destination.open("rb") as snapshot:
+                digest = hashlib.file_digest(snapshot, "sha256").hexdigest()
+            return RevocationSnapshotBinding(
+                checkpoint=checkpoint, snapshot_digest=digest, seal=self._revocation_snapshot_seal(checkpoint, digest),
+            )
+
+    def verify_revocation_snapshot_binding(
+        self, binding: RevocationSnapshotBinding, retained: RevocationVerification,
+    ) -> bool:
+        """Check this immutable snapshot against an authority held by the caller."""
+        self._check_backup_file()
+        return self._matches_revocation_snapshot(self._path, binding, retained)
+
+    def _matches_revocation_snapshot(
+        self, path: Path, binding: RevocationSnapshotBinding, retained: RevocationVerification,
+    ) -> bool:
+        if not hmac.compare_digest(binding.seal, self._revocation_snapshot_seal(binding.checkpoint, binding.snapshot_digest)):
+            return False
+        if not retained.covers(binding.checkpoint):
+            return False
+        with path.open("rb") as snapshot:
+            return hmac.compare_digest(binding.snapshot_digest, hashlib.file_digest(snapshot, "sha256").hexdigest())
+
+    def _revocation_snapshot_seal(self, checkpoint: RevocationCheckpoint, digest: str) -> str:
+        payload = b"lila-ref-01-snapshot-v1\0" + checkpoint.model_dump_json().encode("utf-8") + b"\0" + digest.encode("ascii")
+        return hmac.digest(self._index_key, payload, "sha256").hex()
 
     def backup_existing_to(self, backup_path: str | Path) -> int:
         """Snapshot an existing database without initializing or migrating it."""
@@ -370,9 +641,12 @@ class SqliteLilaStore:
         return self._verify_backup_file(self._path)
 
     def stage_restore(
-        self, restore_path: str | Path, *, exclusions_from: str | Path | None = None
+        self, restore_path: str | Path, *, exclusions_from: str | Path | None = None,
+        retained_authority: RevocationServiceState | None = None, authority_retained: bool = False,
+        snapshot_binding: RevocationSnapshotBinding | None = None,
+        activate_lessons: bool = False,
     ) -> int:
-        """Publish a verified recovery copy under a new name in a private directory."""
+        """Publish a quarantined recovery copy, importing restrictions from trusted service state when supplied."""
         destination = Path(restore_path)
         if not destination.is_absolute() or destination.name in {"", ".", ".."}:
             raise ValueError("Lila restore destination must be an absolute file path")
@@ -395,12 +669,37 @@ class SqliteLilaStore:
                 target.flush()
                 os.fsync(target.fileno())
             version = self._verify_backup_file(temporary)
-            if exclusions_from is not None:
-                self._apply_restore_exclusions(temporary, Path(exclusions_from))
-                version = self._verify_backup_file(temporary)
-            if _has_sqlite_sidecars(destination):
-                raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
-            os.link(temporary, destination)
+            verification = (retained_authority.verified(authority_retained=authority_retained)
+                            if retained_authority is not None and version >= 25 else nullcontext())
+            with verification as retained:
+                import_retained = retained is not None and retained.status == "current" and (
+                    snapshot_binding is None or self._matches_revocation_snapshot(temporary, snapshot_binding, retained)
+                )
+                if exclusions_from is not None:
+                    self._apply_restore_exclusions(temporary, Path(exclusions_from))
+                    version = self._verify_backup_file(temporary)
+                with closing(sqlite3.connect(temporary)) as staged, staged:
+                    staged.execute("PRAGMA foreign_keys=ON")
+                    staged.execute("PRAGMA secure_delete=ON")
+                    staged.execute("BEGIN IMMEDIATE")
+                    if version < 22:
+                        self._create_learning_guard(staged, state="quarantined")
+                    self._quarantine_project_learning(staged)
+                    self._create_recovery_generation_table(staged)
+                    generation = str(uuid4())
+                    staged.execute("INSERT OR REPLACE INTO lila_recovery_generation VALUES (1, ?, ?)",
+                                   (generation, self._recovery_generation_seal(generation)))
+                    if import_retained:
+                        self._apply_retained_revocations(staged, retained_authority.scope.owner_id, tuple(retained.revoked))
+                    if version >= 27:
+                        staged.execute("DELETE FROM lila_restored_learning_owners")
+                        if activate_lessons and import_retained and snapshot_binding is not None:
+                            self._record_restored_learning_owner(staged, retained.journal.checkpoint(), generation)
+                if import_retained:
+                    self._verify_backup_file(temporary)
+                if _has_sqlite_sidecars(destination):
+                    raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
+                os.link(temporary, destination)
             return version
         finally:
             temporary.unlink(missing_ok=True)
@@ -443,6 +742,58 @@ class SqliteLilaStore:
                     "DELETE FROM lila_memories WHERE (owner_key, memory_key) IN "
                     "(SELECT owner_key, memory_key FROM lila_memory_exclusions)"
                 )
+                if ledger_version >= 22 and recovery.execute("PRAGMA user_version").fetchone()[0] >= 22:
+                    self._merge_project_lesson_revocations(recovery, ledger)
+                if ledger_version >= 23 and recovery.execute("PRAGMA user_version").fetchone()[0] >= 23:
+                    self._merge_chat_lesson_revocations(recovery, ledger)
+                if ledger_version >= 25 and recovery.execute("PRAGMA user_version").fetchone()[0] >= 25:
+                    self._merge_workspace_lesson_revocations(recovery, ledger)
+
+    def _merge_chat_lesson_revocations(self, recovery: sqlite3.Connection, ledger: sqlite3.Connection) -> None:
+        for owner, key in recovery.execute("SELECT DISTINCT owner_key, lesson_key FROM lila_chat_lesson_revisions"):
+            restored = self._read_chat_lesson(recovery, owner, key)
+            latest = self._read_chat_lesson(ledger, owner, key)
+            if (restored.status != "deactivated" and latest is not None and latest.status == "deactivated"
+                    and latest.revision > restored.revision
+                    and self._read_chat_lesson(ledger, owner, key, revision=restored.revision) == restored):
+                self._write_chat_lesson(recovery, owner, key, restored.model_copy(update={
+                    "revision": restored.revision + 1, "status": "deactivated", "approved_format": None,
+                    "recorded_at_ms": latest.recorded_at_ms,
+                }))
+
+    def _merge_workspace_lesson_revocations(self, recovery: sqlite3.Connection, ledger: sqlite3.Connection) -> None:
+        for owner, key in recovery.execute("SELECT DISTINCT owner_key, lesson_key FROM lila_workspace_checksum_lessons"):
+            restored = self._read_workspace_checksum_lesson(recovery, owner, key)
+            latest = self._read_workspace_checksum_lesson(ledger, owner, key)
+            if (restored.status == "validated" and latest is not None and latest.status == "deactivated"
+                    and latest.lesson_id == restored.lesson_id and latest.revision > restored.revision
+                    and latest.sources[:len(restored.sources)] == restored.sources):
+                self._write_workspace_checksum_lesson(recovery, owner, key, restored.model_copy(update={
+                    "revision": restored.revision + 1, "status": "deactivated",
+                }))
+
+    def _merge_project_lesson_revocations(
+        self, recovery: sqlite3.Connection, ledger: sqlite3.Connection,
+    ) -> None:
+        # A ledger import can only restrict a restored lesson. Freshness
+        # still has to be established independently before any activation.
+        self._project_learning_available(ledger)
+        originals = recovery.execute(
+            "SELECT owner_key, lesson_key, revision, nonce, ciphertext "
+            "FROM lila_project_report_lessons AS first WHERE revision=1 AND NOT EXISTS ("
+            "SELECT 1 FROM lila_project_report_lessons AS later WHERE later.owner_key=first.owner_key "
+            "AND later.lesson_key=first.lesson_key AND later.revision>first.revision)"
+        )
+        for owner, key, revision, nonce, ciphertext in originals:
+            restored = self._decode_project_report_lesson(owner, key, revision, nonce, ciphertext)
+            ledger_original = self._read_project_report_lesson(ledger, owner, restored.workspace_id, revision=revision)
+            latest = self._read_project_report_lesson(ledger, owner, restored.workspace_id)
+            if (
+                ledger_original == restored and latest is not None
+                and latest.status == "deactivated" and latest.revision == revision + 1
+                and latest.source_review_id == restored.source_review_id
+            ):
+                self._write_project_report_lesson(recovery, owner, latest)
 
     def _check_backup_file(self) -> None:
         self._check_private_database_file()
@@ -478,7 +829,9 @@ class SqliteLilaStore:
         connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
-    def _backup_sync(self, destination: Path, *, require_current_schema: bool) -> int:
+    def _backup_sync(
+        self, destination: Path, *, require_current_schema: bool, require_live_learning: bool = False,
+    ) -> int:
         self._check_private_database_file()
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _check_private_directory(destination.parent)
@@ -502,6 +855,12 @@ class SqliteLilaStore:
                 if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                     raise LilaStoreIntegrityError("Lila backup could not be made standalone")
                 version = self._validate_backup(snapshot, require_current_schema=require_current_schema)
+                if require_live_learning and not self._project_learning_available(snapshot):
+                    raise LilaStoreIntegrityError("A quarantined database cannot issue a bound snapshot")
+                if version >= 22:
+                    self._quarantine_project_learning(snapshot)
+                if version >= 27:
+                    snapshot.execute("DELETE FROM lila_restored_learning_owners")
             if _has_sqlite_sidecars(destination):
                 raise FileExistsError("Lila backup destination already exists or has SQLite sidecars")
             os.link(temporary, destination)
@@ -559,9 +918,32 @@ class SqliteLilaStore:
                 "lila_identity_revisions": 16,
                 "lila_continuity_revisions": 17,
                 "lila_agent_task_revisions": 18,
+                "lila_task_experiences": 19,
+                "lila_task_reflections": 19,
+                "lila_chat_experiences": 20,
+                "lila_project_report_reviews": 21,
+                "lila_project_report_lessons": 22,
+                "lila_learning_guard": 22,
+                "lila_chat_lesson_revisions": 23,
+                "lila_chat_lesson_observations": 24,
+                "lila_workspace_checksum_lessons": 25,
+                "lila_recovery_generation": 26,
+                "lila_restored_learning_owners": 27,
+                "lila_revocation_enrollment": 28,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
+            if version >= 25:
+                self._validate_workspace_checksum_lessons(snapshot)
+            if "lila_recovery_generation" in tables:
+                self._read_recovery_generation(snapshot)
+            if version >= 27:
+                generation = self._read_recovery_generation(snapshot)
+                for owner, payload, seal in snapshot.execute("SELECT owner_key, checkpoint, seal FROM lila_restored_learning_owners"):
+                    self._decode_restored_learning_owner(owner, generation, payload, seal)
+            if version >= 28:
+                for owner, payload, seal in snapshot.execute("SELECT owner_key, checkpoint, seal FROM lila_revocation_enrollment"):
+                    self._decode_revocation_enrollment(owner, payload, seal)
             if version >= 13:
                 job_columns = {row[1] for row in snapshot.execute("PRAGMA table_info(lila_memory_jobs)")}
                 if not {"requires_model", "retry_after_ms"} <= job_columns:
@@ -671,6 +1053,22 @@ class SqliteLilaStore:
                     "FROM lila_agent_task_revisions ORDER BY owner_key, task_key, revision"
                 ):
                     record = self._decode_agent_task(owner, key, revision, request_key, nonce, ciphertext)
+                    if record.plan is not None and record.plan.planning_lesson is not None:
+                        reference = record.plan.planning_lesson
+                        workspace = record.goal.workspace_id
+                        if isinstance(reference, WorkspaceLessonRef):
+                            if version < 25 or checksum_requirement(record.goal) is None:
+                                raise LilaStoreIntegrityError("Snapshot task has a checksum lesson outside its scope")
+                            lesson = self._read_workspace_checksum_lesson(
+                                snapshot, owner, self._workspace_lesson_key(workspace, reference.workspace_binding),
+                                revision=reference.revision,
+                            )
+                        else:
+                            if version < 22 or workspace is None or record.goal.project_git_commit is None:
+                                raise LilaStoreIntegrityError("Snapshot task has a report lesson outside its scope")
+                            lesson = self._read_project_report_lesson(snapshot, owner, workspace, revision=reference.revision)
+                        if lesson is None or lesson.status != "validated" or lesson.lesson_id != reference.lesson_id:
+                            raise LilaStoreIntegrityError("Snapshot task has an invalid lesson reference")
                     if (owner, key) != previous_task:
                         identity = self._read_identity(snapshot, owner, record.identity_revision)
                         if (
@@ -684,6 +1082,107 @@ class SqliteLilaStore:
                         except TaskConflict:
                             raise LilaStoreIntegrityError("Snapshot task history is inconsistent") from None
                     previous_task, previous_record = (owner, key), record
+            if version >= 19:
+                for owner, key, recorded_at, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, experience_key, recorded_at_ms, nonce, ciphertext FROM lila_task_experiences"
+                ):
+                    experience = self._decode_task_experience(owner, key, recorded_at, nonce, ciphertext)
+                    task_key = self._resource_key("agent_task", str(experience.source_id), 36)
+                    source = self._agent_task_rows(
+                        snapshot, owner, "AND task_key=? AND revision=?", (task_key, experience.source_revision),
+                    )
+                    if not source or task_experience(source[0]) != experience:
+                        raise LilaStoreIntegrityError("Snapshot task experience disagrees with its source")
+                for owner, key, recorded_at, nonce, ciphertext, queued_at, result_nonce, result_ciphertext in snapshot.execute(
+                    "SELECT e.owner_key, e.experience_key, e.recorded_at_ms, e.nonce, e.ciphertext, r.queued_at_ms, r.nonce, "
+                    "r.ciphertext FROM lila_task_experiences e LEFT JOIN lila_task_reflections r "
+                    "USING(owner_key, experience_key)"
+                ):
+                    if queued_at != recorded_at:
+                        raise LilaStoreIntegrityError("Snapshot reflection job does not match its experience")
+                    if result_nonce is None:
+                        continue
+                    experience = self._decode_task_experience(owner, key, recorded_at, nonce, ciphertext)
+                    result = self._decode_task_reflection(owner, key, result_nonce, result_ciphertext)
+                    if result != reflect_task(experience, result.recorded_at_ms, cancel=result.status == "cancelled"):
+                        raise LilaStoreIntegrityError("Snapshot reflection disagrees with its evidence")
+            if version >= 20:
+                for owner, *row in snapshot.execute(
+                    "SELECT owner_key, experience_key, recorded_at_ms, nonce, ciphertext FROM lila_chat_experiences"
+                ):
+                    record = self._decode_chat_experience(owner, *row)
+                    identity = self._read_identity(snapshot, owner, record.feedback_identity_revision)
+                    conversation = self._resource_key("conversation", record.conversation_id, 128)
+                    if (
+                        identity is None or identity.identity_id != record.identity_id
+                        or not self._chat_feedback_source_rows(snapshot, owner, conversation, record)
+                    ):
+                        raise LilaStoreIntegrityError("Snapshot chat feedback has an invalid source")
+            if version >= 21:
+                for owner, *row in snapshot.execute(
+                    "SELECT owner_key, review_key, recorded_at_ms, nonce, ciphertext FROM lila_project_report_reviews"
+                ):
+                    review = self._decode_project_report_review(owner, *row)
+                    sources = []
+                    for reference in review.sources:
+                        task_key = self._resource_key("agent_task", str(reference.task_id), 36)
+                        records = self._agent_task_rows(
+                            snapshot, owner, "AND task_key=? AND revision=?", (task_key, reference.revision),
+                        )
+                        if (
+                            reference.task_id not in review.request.task_ids or not records
+                            or records[0].goal.workspace_id != review.request.workspace_id
+                        ):
+                            raise LilaStoreIntegrityError("Snapshot project review has an invalid source")
+                        sources.append(records[0])
+                    if review.selection_policy != "reported":
+                        expected = choose_report(
+                            tuple(sources), review.request.requested_commit, apply_lesson=review.lesson is not None,
+                        )
+                        if (
+                            expected != review.request.selected
+                            or (review.lesson is not None) != (review.selection_policy == "lesson")
+                        ):
+                            raise LilaStoreIntegrityError("Snapshot project review has an invalid decision")
+                    if review.lesson is not None:
+                        if version < 22 or review.selection_policy != "lesson":
+                            raise LilaStoreIntegrityError("Snapshot project review has an invalid lesson")
+                        lesson = self._read_project_report_lesson(
+                            snapshot, owner, review.request.workspace_id, revision=review.lesson.revision,
+                        )
+                        if lesson is None or lesson.status != "validated" or lesson.lesson_id != review.lesson.lesson_id:
+                            raise LilaStoreIntegrityError("Snapshot project review has an invalid lesson reference")
+                    if review != assess_project_report(
+                        review.review_id, review.request, tuple(sources), review.recorded_at_ms,
+                        policy=review.selection_policy, lesson=review.lesson,
+                    ):
+                        raise LilaStoreIntegrityError("Snapshot project review disagrees with its evidence")
+            if version >= 22:
+                self._project_learning_available(snapshot)
+                previous = None
+                for owner, key, revision, nonce, ciphertext in snapshot.execute(
+                    "SELECT owner_key, lesson_key, revision, nonce, ciphertext FROM lila_project_report_lessons "
+                    "ORDER BY owner_key, lesson_key, revision"
+                ):
+                    lesson = self._decode_project_report_lesson(owner, key, revision, nonce, ciphertext)
+                    if (owner, key) != previous:
+                        source_key = self._resource_key("project_report_review", str(lesson.source_review_id), 36)
+                        source = self._read_project_report_review(snapshot, owner, source_key)
+                        if (
+                            revision != 1 or lesson.status != "validated" or source is None
+                            or source.request.workspace_id != lesson.workspace_id or not supports_project_report_lesson(source)
+                        ):
+                            raise LilaStoreIntegrityError("Snapshot lesson has no validating evidence")
+                    elif (
+                        revision != prior_lesson.revision + 1 or prior_lesson.status != "validated"
+                        or lesson.status != "deactivated" or lesson.source_review_id != prior_lesson.source_review_id
+                    ):
+                        raise LilaStoreIntegrityError("Snapshot lesson revision history is inconsistent")
+                    previous, prior_lesson = (owner, key), lesson
+            if version >= 23:
+                self._validate_chat_lessons_backup(snapshot)
+            if version >= 24:
+                self._validate_chat_observations_backup(snapshot)
             return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
@@ -989,6 +1488,169 @@ class SqliteLilaStore:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_agent_task_revisions'"
                 ).fetchone() is None:
                     raise LilaStoreIntegrityError("Lila store is missing agent task revisions")
+                if version < 19:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_task_experiences (
+                            owner_key TEXT NOT NULL,
+                            experience_key TEXT NOT NULL,
+                            recorded_at_ms INTEGER NOT NULL,
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, experience_key)
+                        ) WITHOUT ROWID"""
+                    )
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_lila_task_experiences_recent "
+                        "ON lila_task_experiences(owner_key, recorded_at_ms DESC, experience_key)"
+                    )
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_task_reflections (
+                            owner_key TEXT NOT NULL,
+                            experience_key TEXT NOT NULL,
+                            queued_at_ms INTEGER NOT NULL,
+                            nonce BLOB CHECK(length(nonce) = 12),
+                            ciphertext BLOB,
+                            CHECK((nonce IS NULL) = (ciphertext IS NULL)),
+                            PRIMARY KEY(owner_key, experience_key),
+                            FOREIGN KEY(owner_key, experience_key)
+                                REFERENCES lila_task_experiences(owner_key, experience_key) ON DELETE CASCADE
+                        ) WITHOUT ROWID"""
+                    )
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_lila_task_reflections_pending "
+                        "ON lila_task_reflections(queued_at_ms, owner_key, experience_key) WHERE nonce IS NULL"
+                    )
+                elif connection.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('lila_task_experiences', 'lila_task_reflections')"
+                ).fetchone()[0] != 2:
+                    raise LilaStoreIntegrityError("Lila store is missing experience or reflection storage")
+                if version < 20:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_chat_experiences (
+                            owner_key TEXT NOT NULL,
+                            experience_key TEXT NOT NULL,
+                            recorded_at_ms INTEGER NOT NULL,
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, experience_key)
+                        ) WITHOUT ROWID"""
+                    )
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_lila_chat_experiences_recent "
+                        "ON lila_chat_experiences(owner_key, recorded_at_ms DESC, experience_key)"
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_chat_experiences'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing chat experiences")
+                if version < 21:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_project_report_reviews (
+                            owner_key TEXT NOT NULL,
+                            review_key TEXT NOT NULL,
+                            recorded_at_ms INTEGER NOT NULL,
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, review_key)
+                        ) WITHOUT ROWID"""
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_project_report_reviews'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing project report reviews")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_lila_project_report_reviews_recent "
+                    "ON lila_project_report_reviews(owner_key, recorded_at_ms DESC, review_key)"
+                )
+                if version < 22:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_project_report_lessons (
+                            owner_key TEXT NOT NULL,
+                            lesson_key TEXT NOT NULL,
+                            revision INTEGER NOT NULL CHECK(revision > 0),
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, lesson_key, revision)
+                        ) WITHOUT ROWID"""
+                    )
+                    self._create_learning_guard(connection, state="live")
+                elif connection.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('lila_project_report_lessons', 'lila_learning_guard')"
+                ).fetchone()[0] != 2:
+                    raise LilaStoreIntegrityError("Lila store is missing report lessons or the learning guard")
+                if version < 23:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_chat_lesson_revisions (
+                            owner_key TEXT NOT NULL,
+                            lesson_key TEXT NOT NULL,
+                            revision INTEGER NOT NULL CHECK(revision > 0),
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            source_key TEXT,
+                            PRIMARY KEY(owner_key, lesson_key, revision),
+                            UNIQUE(owner_key, lesson_key, source_key)
+                        ) WITHOUT ROWID"""
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_chat_lesson_revisions'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing chat lesson revisions")
+                if version < 24:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_chat_lesson_observations (
+                            owner_key TEXT NOT NULL,
+                            conversation_key TEXT NOT NULL,
+                            assistant_sequence INTEGER NOT NULL,
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, conversation_key, assistant_sequence),
+                            FOREIGN KEY(owner_key, conversation_key, assistant_sequence)
+                                REFERENCES lila_messages(owner_key, conversation_key, sequence) ON DELETE CASCADE
+                        ) WITHOUT ROWID"""
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_chat_lesson_observations'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing chat lesson observations")
+                if version < 25:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS lila_workspace_checksum_lessons (
+                            owner_key TEXT NOT NULL,
+                            lesson_key TEXT NOT NULL,
+                            revision INTEGER NOT NULL CHECK(revision > 0),
+                            nonce BLOB NOT NULL CHECK(length(nonce) = 12),
+                            ciphertext BLOB NOT NULL,
+                            PRIMARY KEY(owner_key, lesson_key, revision)
+                        ) WITHOUT ROWID"""
+                    )
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_workspace_checksum_lessons'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing workspace checksum lessons")
+                if version < 26:
+                    self._create_recovery_generation_table(connection)
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_recovery_generation'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing the recovery generation table")
+                if version < 27:
+                    connection.execute("""CREATE TABLE IF NOT EXISTS lila_restored_learning_owners (
+                        owner_key TEXT PRIMARY KEY, checkpoint TEXT NOT NULL, seal BLOB NOT NULL
+                    ) WITHOUT ROWID""")
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_restored_learning_owners'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing the restored learning owner table")
+                if version < 28:
+                    connection.execute("""CREATE TABLE IF NOT EXISTS lila_revocation_enrollment (
+                        owner_key TEXT PRIMARY KEY, checkpoint TEXT NOT NULL, seal BLOB NOT NULL
+                    ) WITHOUT ROWID""")
+                elif connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_revocation_enrollment'"
+                ).fetchone() is None:
+                    raise LilaStoreIntegrityError("Lila store is missing the revocation enrollment table")
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -1057,6 +1719,190 @@ class SqliteLilaStore:
 
     def _key_check(self) -> bytes:
         return hmac.new(self._index_key, b"lila-store-key-check-v1", hashlib.sha256).digest()
+
+    def _project_learning_seal(self, state: str) -> bytes:
+        return hmac.digest(self._index_key, f"lila-learning-guard-v1:{state}".encode("ascii"), "sha256")
+
+    @staticmethod
+    def _create_recovery_generation_table(connection: sqlite3.Connection) -> None:
+        connection.execute("""CREATE TABLE IF NOT EXISTS lila_recovery_generation (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1), generation TEXT NOT NULL, seal BLOB NOT NULL
+        )""")
+
+    def _recovery_generation_seal(self, generation: str) -> bytes:
+        return hmac.digest(self._index_key, b"lila-recovery-generation-v1\0" + generation.encode(), "sha256")
+
+    def _restored_learning_seal(self, payload: str, generation: str) -> bytes:
+        return hmac.digest(self._index_key, b"lila-restored-learning-v1\0" + generation.encode() + b"\0"
+                           + payload.encode(), "sha256")
+
+    def _record_restored_learning_owner(
+        self, connection: sqlite3.Connection, checkpoint: RevocationCheckpoint, generation: str,
+    ) -> None:
+        payload = checkpoint.model_dump_json()
+        connection.execute("INSERT INTO lila_restored_learning_owners VALUES (?, ?, ?)",
+                           (checkpoint.scope.owner_id, payload, self._restored_learning_seal(payload, generation)))
+
+    def _decode_restored_learning_owner(
+        self, owner: str, generation: UUID | None, payload: str, seal: bytes,
+    ) -> RevocationCheckpoint:
+        if (generation is None or not isinstance(payload, str) or not isinstance(seal, bytes)
+                or not hmac.compare_digest(self._restored_learning_seal(payload, str(generation)), seal)):
+            raise LilaStoreIntegrityError("Restored lesson activation failed authentication")
+        try:
+            checkpoint = RevocationCheckpoint.model_validate_json(payload)
+        except ValueError:
+            raise LilaStoreIntegrityError("Restored lesson activation has an invalid checkpoint") from None
+        if checkpoint.scope.owner_id != owner:
+            raise LilaStoreIntegrityError("Restored lesson activation names a different owner")
+        return checkpoint
+
+    def _read_recovery_generation(self, connection: sqlite3.Connection) -> UUID | None:
+        row = connection.execute("SELECT generation, seal FROM lila_recovery_generation WHERE singleton=1").fetchone()
+        if row is None:
+            return None
+        value, seal = row
+        try:
+            generation = UUID(value) if isinstance(value, str) else None
+        except ValueError:
+            generation = None
+        if generation is None or str(generation) != value or not isinstance(seal, bytes) or not hmac.compare_digest(
+            self._recovery_generation_seal(value), seal,
+        ):
+            raise LilaStoreIntegrityError("Lila recovery generation failed authentication")
+        return generation
+
+    async def agent_recovery_generation(self) -> UUID | None:
+        await self.initialize()
+
+        def load() -> UUID | None:
+            with closing(self._connect()) as connection:
+                return self._read_recovery_generation(connection)
+
+        return await asyncio.to_thread(load)
+
+    def _create_learning_guard(self, connection: sqlite3.Connection, *, state: str) -> None:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS lila_learning_guard (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                state TEXT NOT NULL CHECK(state IN ('live', 'quarantined')),
+                seal BLOB NOT NULL
+            )"""
+        )
+        connection.execute("INSERT OR IGNORE INTO lila_learning_guard VALUES (1, ?, ?)",
+                           (state, self._project_learning_seal(state)))
+
+    def _project_learning_available(self, connection: sqlite3.Connection) -> bool:
+        row = connection.execute("SELECT state, seal FROM lila_learning_guard WHERE singleton=1").fetchone()
+        if (
+            row is None or row[0] not in {"live", "quarantined"} or not isinstance(row[1], bytes)
+            or not hmac.compare_digest(self._project_learning_seal(row[0]), row[1])
+        ):
+            raise LilaStoreIntegrityError("Lila learning guard is missing or invalid")
+        return row[0] == "live"
+
+    @contextmanager
+    def _retained_revocation_view(self, owner: str):
+        if self._revocation_authority is None:
+            with closing(self._connect()) as connection:
+                enrolled = self._read_revocation_enrollment(connection, owner) is not None
+            yield RevocationVerification("authority_unavailable") if enrolled else None
+            return
+        authority = self._revocation_authority(owner)
+        if authority is None or authority.scope.owner_id != owner:
+            yield RevocationVerification("authority_unavailable")
+            return
+        with authority.verified(authority_retained=True) as verification:
+            with closing(self._connect()) as connection:
+                enrollment = self._read_revocation_enrollment(connection, owner)
+            yield (RevocationVerification("authority_unavailable")
+                   if enrollment is not None and not verification.covers(enrollment) else verification)
+
+    def _lesson_is_available(
+        self, connection: sqlite3.Connection, retained: RevocationVerification | None, namespace: str, lesson_id: UUID,
+    ) -> bool:
+        live = self._project_learning_available(connection)
+        if not live:
+            if retained is None or retained.status != "current" or retained.journal is None:
+                return False
+            owner = retained.journal.scope.owner_id
+            activation = connection.execute(
+                "SELECT checkpoint, seal FROM lila_restored_learning_owners WHERE owner_key=?", (owner,),
+            ).fetchone()
+            if activation is None or not retained.covers(self._decode_restored_learning_owner(
+                owner, self._read_recovery_generation(connection), *activation,
+            )):
+                return False
+        if retained is None:
+            return self._revocation_authority is None
+        target = RevocationTarget(kind="lesson", namespace=namespace, identifier=str(lesson_id))
+        return retained.status == "current" and target not in retained.revoked
+
+    def model_lesson_dispatch_guard(
+        self, principal_id: str, context: AssembledContext, *, goal: AgentGoal | None = None,
+        workspace_binding: str | None = None,
+    ):
+        """Revalidate the exact learned context under the lock at HTTP body dispatch."""
+        if self._revocation_authority is None:
+            return None
+        guide = context.chat_lesson_guide
+        report = context.historical_report
+        planned = context.planning_lesson
+        facts = tuple(record.value for record in context.continuity if isinstance(record.value, SelfModelFact)
+                      and record.value.chat_lesson is not None and record.value.status == "evidence_backed")
+        if guide is None and (report is None or report.active_lesson is None) and planned is None and not facts:
+            return None
+        owner = self._owner_key(principal_id)
+
+        @contextmanager
+        def verify():
+            with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+                connection.execute("BEGIN")
+                if not self._model_lesson_context_is_current(connection, owner, retained, context, facts, goal, workspace_binding):
+                    raise ModelProviderRejected("The learned context changed before model dispatch")
+                yield
+
+        return verify
+
+    def _model_lesson_context_is_current(
+        self, connection: sqlite3.Connection, owner: str, retained: RevocationVerification | None,
+        context: AssembledContext, facts: tuple[SelfModelFact, ...], goal: AgentGoal | None, workspace_binding: str | None,
+    ) -> bool:
+        if retained is None or retained.status != "current":
+            return False
+        if guide := context.chat_lesson_guide:
+            key = self._resource_key("chat_lesson", guide.scope, 96)
+            lesson = self._read_chat_lesson(connection, owner, key)
+            if (lesson is None or lesson.status != "validated" or lesson.lesson_id != guide.lesson_id
+                    or lesson.revision != guide.revision or lesson.approved_format != guide.response_format
+                    or not self._lesson_is_available(connection, retained, "chat", lesson.lesson_id)
+                    or not self._chat_lesson_sources_available(connection, owner, lesson, retained)):
+                return False
+        if (report := context.historical_report) is not None and report.active_lesson is not None:
+            key = self._resource_key("project_report_review", str(report.review_id), 36)
+            source = self._read_project_report_review(connection, owner, key)
+            if source is None or self._active_project_report_lesson(
+                connection, owner, source.request.workspace_id, retained,
+            ) != report.active_lesson:
+                return False
+        if reference := context.planning_lesson:
+            if goal is None or goal.workspace_id is None:
+                return False
+            if isinstance(reference, WorkspaceLessonRef):
+                if workspace_binding is None or self._active_workspace_lesson(
+                    connection, owner, goal, workspace_binding, retained,
+                ) != reference:
+                    return False
+            elif self._active_project_report_lesson(connection, owner, goal.workspace_id, retained) != reference:
+                return False
+        return all(self._has_chat_lesson_procedural_support(connection, owner, fact, retained) for fact in facts)
+
+    def _quarantine_project_learning(self, connection: sqlite3.Connection) -> None:
+        self._project_learning_available(connection)
+        connection.execute(
+            "UPDATE lila_learning_guard SET state='quarantined', seal=? WHERE singleton=1",
+            (self._project_learning_seal("quarantined"),),
+        )
 
     @staticmethod
     def _aad(kind: str, owner_key: str, resource_key: str, suffix: str = "") -> bytes:
@@ -1160,10 +2006,11 @@ class SqliteLilaStore:
 
     def _find_deleted_memory_replays(
         self, connection: sqlite3.Connection, owner_key: str, conversation_key: str, rows: list[sqlite3.Row],
+        retained: RevocationVerification | None = None,
     ) -> set[int]:
-        if not rows or connection.execute(
+        if not rows or ((retained is None or not retained.revoked) and connection.execute(
             "SELECT 1 FROM lila_memory_exclusions WHERE owner_key=? LIMIT 1", (owner_key,)
-        ).fetchone() is None:
+        ).fetchone() is None):
             return set()
         # Inspect the preceding user message even if its assistant reply is
         # the oldest entry and the user message is outside the result window.
@@ -1192,13 +2039,15 @@ class SqliteLilaStore:
         if not candidates:
             return set()
         placeholders = ",".join("?" for _ in candidates)
-        return {
-            sequence for (key,) in connection.execute(
-                f"SELECT memory_key FROM lila_memory_exclusions WHERE owner_key=? AND memory_key IN ({placeholders})",
-                (owner_key, *candidates),
-            )
-            for sequence in candidates[key]
-        }
+        excluded = {key for (key,) in connection.execute(
+            f"SELECT memory_key FROM lila_memory_exclusions WHERE owner_key=? AND memory_key IN ({placeholders})",
+            (owner_key, *candidates),
+        )}
+        if retained is not None:
+            excluded.update(key for key in candidates if RevocationTarget(
+                kind="source", namespace="memory", identifier=key,
+            ) in retained.revoked)
+        return {sequence for key in excluded for sequence in candidates[key]}
 
     async def load_conversation_page(
         self,
@@ -1298,6 +2147,8 @@ class SqliteLilaStore:
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
     ) -> tuple[str, str, str, str]:
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
@@ -1305,13 +2156,20 @@ class SqliteLilaStore:
         conversation_key = self._resource_key("conversation", conversation_id, 128)
         request_key = self._resource_key("turn", idempotency_key, 128)
         selected = model_id if model_id is not None else "<configured-default>"
-        digest = self._sign_turn_request(
-            owner_key, conversation_key, f"{user_message}\0{selected}",
-        )
+        if lesson_scope is not None:
+            body = json.dumps([
+                user_message, model_id, str(report_review_id) if report_review_id else None, lesson_scope,
+            ], ensure_ascii=False, separators=(",", ":"))
+            digest = self._sign_turn_request(owner_key, conversation_key, body, version="v3-learning")
+        elif report_review_id is None:
+            digest = self._sign_turn_request(owner_key, conversation_key, f"{user_message}\0{selected}")
+        else:
+            body = json.dumps([user_message, model_id, str(report_review_id)], ensure_ascii=False, separators=(",", ":"))
+            digest = self._sign_turn_request(owner_key, conversation_key, body, version="v2-report")
         return owner_key, conversation_key, request_key, digest
 
-    def _sign_turn_request(self, owner_key: str, conversation_key: str, body: str) -> str:
-        message = "\0".join(("lila-idempotency-request-v1", owner_key, conversation_key, body))
+    def _sign_turn_request(self, owner_key: str, conversation_key: str, body: str, *, version: str = "v1") -> str:
+        message = "\0".join((f"lila-idempotency-request-{version}", owner_key, conversation_key, body))
         return hmac.new(
             self._index_key, message.encode("utf-8"),
             hashlib.sha256,
@@ -1325,18 +2183,21 @@ class SqliteLilaStore:
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
     ) -> CoreTurnResponse | None:
         ConversationMessage(role="user", content=user_message)
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message, model_id
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
         )
         # Older stores did not include model selection in the signed request.
         # Match those rows only for a default-model retry whose message cannot
         # be mistaken for a model suffix in the newer encoding.
         legacy_digest = (
             self._sign_turn_request(owner_key, conversation_key, user_message)
-            if model_id is None and "\0" not in user_message else None
+            if model_id is None and report_review_id is None and lesson_scope is None and "\0" not in user_message
+            else None
         )
         return await asyncio.to_thread(
             self._load_or_reserve_idempotent_turn_sync,
@@ -1421,11 +2282,13 @@ class SqliteLilaStore:
         idempotency_key: str,
         user_message: str,
         model_id: str,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
     ) -> CoreTurnResponse | None:
         """Check an explicitly selected turn without creating a reservation."""
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message, model_id
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
         )
         return await asyncio.to_thread(
             self._load_or_reserve_idempotent_turn_sync,
@@ -1515,6 +2378,8 @@ class SqliteLilaStore:
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -1525,7 +2390,7 @@ class SqliteLilaStore:
             raise ValueError("idempotent response conversation does not match the request")
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message, model_id
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
         )
         response_payload = bytearray(validated_response.model_dump_json().encode("utf-8"))
         try:
@@ -1548,6 +2413,7 @@ class SqliteLilaStore:
             ciphertext,
             validated_response.provider_id,
             validated_response.model_id,
+            validated_response.chat_lesson_observation,
         )
 
     def _complete_idempotent_turn_sync(
@@ -1563,6 +2429,7 @@ class SqliteLilaStore:
         response_ciphertext: bytes,
         provider_id: str | None,
         model_id: str | None,
+        chat_lesson_observation: ChatLessonObservation | None,
     ) -> None:
         connection = self._connect()
         try:
@@ -1604,6 +2471,10 @@ class SqliteLilaStore:
                 self._insert_turn_metadata(
                     connection, owner_key, conversation_key, current + 2, provider_id, model_id
                 )
+                if chat_lesson_observation is not None:
+                    self._write_chat_lesson_observation(
+                        connection, owner_key, conversation_key, current + 2, chat_lesson_observation, assistant.content,
+                    )
                 updated = connection.execute(
                     "UPDATE lila_turn_requests SET state='completed', response_nonce=?, "
                     "response_ciphertext=?, updated_at_ms=? WHERE owner_key=? AND request_key=? "
@@ -1636,10 +2507,12 @@ class SqliteLilaStore:
         idempotency_key: str,
         user_message: str,
         model_id: str | None = None,
+        report_review_id: UUID | None = None,
+        lesson_scope: str | None = None,
     ) -> None:
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
         )
         await asyncio.to_thread(
             self._release_idempotent_turn_sync,
@@ -1705,6 +2578,7 @@ class SqliteLilaStore:
         assistant_message: str,
         provider_id: str | None = None,
         model_id: str | None = None,
+        chat_lesson_observation: ChatLessonObservation | None = None,
     ) -> None:
         user = ConversationMessage(role="user", content=user_message)
         assistant = ConversationMessage(role="assistant", content=assistant_message)
@@ -1713,7 +2587,7 @@ class SqliteLilaStore:
         conversation_key = self._resource_key("conversation", conversation_id, 128)
         await asyncio.to_thread(
             self._append_turn_sync, owner_key, conversation_key, conversation_id,
-            user, assistant, provider_id, model_id
+            user, assistant, provider_id, model_id, chat_lesson_observation,
         )
 
     def _append_turn_sync(
@@ -1725,6 +2599,7 @@ class SqliteLilaStore:
         assistant: ConversationMessage,
         provider_id: str | None,
         model_id: str | None,
+        chat_lesson_observation: ChatLessonObservation | None,
     ) -> None:
         connection = self._connect()
         try:
@@ -1753,6 +2628,10 @@ class SqliteLilaStore:
                 self._insert_turn_metadata(
                     connection, owner_key, conversation_key, current + 2, provider_id, model_id
                 )
+                if chat_lesson_observation is not None:
+                    self._write_chat_lesson_observation(
+                        connection, owner_key, conversation_key, current + 2, chat_lesson_observation, assistant.content,
+                    )
                 self._enqueue_memory_job(connection, owner_key, conversation_key, conversation_id, current + 1)
                 connection.execute("COMMIT")
             except BaseException:
@@ -1802,6 +2681,11 @@ class SqliteLilaStore:
                     cursor = await asyncio.to_thread(self._maintain_memory_queue, cursor)
                 except Exception:
                     logger.warning("Lila memory maintenance deferred after queue selection failed")
+                if not stop.is_set():
+                    try:
+                        await self.reflect_next()
+                    except (OSError, sqlite3.Error, ValueError, RuntimeError):
+                        logger.warning("Lila task reflection deferred after local processing failed")
                 if archive_after_days and not stop.is_set():
                     cutoff_ms = time.time_ns() // 1_000_000 - archive_after_days * 86_400_000
                     try:
@@ -1881,26 +2765,22 @@ class SqliteLilaStore:
                 "SELECT 1 FROM lila_memory_jobs WHERE owner_key=? AND requires_model=0 LIMIT 1", (owner_key,)
             ).fetchone() is None:
                 return
-            connection.execute("BEGIN IMMEDIATE")
-            with connection:
-                rows = connection.execute(
-                    _MEMORY_JOB_ROWS + "WHERE j.owner_key=? AND m.role='user' AND j.requires_model=0 "
-                    "ORDER BY j.conversation_key, j.sequence LIMIT 24",
-                    (owner_key,),
-                ).fetchall()
-                for row in rows:
-                    needs_model = self._integrate_memory_job(connection, owner_key, row)
-                    operation = (
-                        "UPDATE lila_memory_jobs SET requires_model=1" if needs_model
-                        else "DELETE FROM lila_memory_jobs"
-                    )
-                    connection.execute(
-                        operation + " WHERE owner_key=? AND conversation_key=? AND sequence=?",
-                        (owner_key, row["conversation_key"], row["sequence"]),
-                    )
+
+        def write(connection, targets):
+            rows = connection.execute(
+                _MEMORY_JOB_ROWS + "WHERE j.owner_key=? AND m.role='user' AND j.requires_model=0 "
+                "ORDER BY j.conversation_key, j.sequence LIMIT 24", (owner_key,),
+            ).fetchall()
+            for row in rows:
+                needs_model = self._integrate_memory_job(connection, owner_key, row, targets)
+                operation = "UPDATE lila_memory_jobs SET requires_model=1" if needs_model else "DELETE FROM lila_memory_jobs"
+                connection.execute(operation + " WHERE owner_key=? AND conversation_key=? AND sequence=?",
+                                   (owner_key, row["conversation_key"], row["sequence"]))
+
+        self._write_with_revocations(owner_key, write)
 
     def _integrate_memory_job(
-        self, connection: sqlite3.Connection, owner_key: str, row: sqlite3.Row
+        self, connection: sqlite3.Connection, owner_key: str, row: sqlite3.Row, targets: list[RevocationTarget],
     ) -> bool:
         conversation_key, sequence = row["conversation_key"], row["sequence"]
         plaintext = self._decrypt(
@@ -1910,11 +2790,12 @@ class SqliteLilaStore:
         extracted = extract_user_memory(plaintext.decode("utf-8"))
         if extracted is None:
             return self._model_extraction_enabled
-        self._capture_memory_job(connection, owner_key, row, extracted)
+        self._capture_memory_job(connection, owner_key, row, extracted, targets)
         return False
 
     def _capture_memory_job(
         self, connection: sqlite3.Connection, owner_key: str, row: sqlite3.Row, extracted: ExtractedMemory,
+        targets: list[RevocationTarget],
     ) -> None:
         conversation_key, sequence = row["conversation_key"], row["sequence"]
         content, kind, layer, origin = extracted
@@ -1927,7 +2808,7 @@ class SqliteLilaStore:
             "SELECT 1 FROM lila_memory_exclusions WHERE owner_key=? AND memory_key=?",
             (owner_key, memory_key),
         ).fetchone() is not None:
-            self._exclude_memory_source_turn(connection, owner_key, conversation_key, sequence)
+            self._exclude_memory_source_turn(connection, owner_key, conversation_key, sequence, targets)
             return
         conversation_id = self._decode_memory_job(
             owner_key, conversation_key, sequence, row["nonce"], row["ciphertext"]
@@ -2032,30 +2913,29 @@ class SqliteLilaStore:
         self, row: sqlite3.Row, candidate: ExtractedMemory | None, retry_after_ms: int | None,
     ) -> None:
         keys = (row["owner_key"], row["conversation_key"], row["sequence"])
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            with connection:
-                current = connection.execute(
-                    "SELECT nonce, ciphertext FROM lila_memory_jobs "
-                    "WHERE owner_key=? AND conversation_key=? AND sequence=? AND requires_model=1", keys,
-                ).fetchone()
-                if current is None or tuple(current) != (row["nonce"], row["ciphertext"]):
-                    return
-                if retry_after_ms is not None:
-                    connection.execute(
-                        "UPDATE lila_memory_jobs SET retry_after_ms=? "
-                        "WHERE owner_key=? AND conversation_key=? AND sequence=?",
-                        (retry_after_ms, *keys),
-                    )
-                    return
-                if candidate is not None and connection.execute(
-                    "SELECT 1 FROM lila_memory_source_exclusions "
-                    "WHERE owner_key=? AND conversation_key=? AND sequence=?", keys,
-                ).fetchone() is None:
-                    self._capture_memory_job(connection, row["owner_key"], row, candidate)
+
+        def write(connection, targets):
+            current = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_memory_jobs "
+                "WHERE owner_key=? AND conversation_key=? AND sequence=? AND requires_model=1", keys,
+            ).fetchone()
+            if current is None or tuple(current) != (row["nonce"], row["ciphertext"]):
+                return
+            if retry_after_ms is not None:
                 connection.execute(
-                    "DELETE FROM lila_memory_jobs WHERE owner_key=? AND conversation_key=? AND sequence=?", keys,
+                    "UPDATE lila_memory_jobs SET retry_after_ms=? WHERE owner_key=? AND conversation_key=? AND sequence=?",
+                    (retry_after_ms, *keys),
                 )
+                return
+            if candidate is not None and connection.execute(
+                "SELECT 1 FROM lila_memory_source_exclusions WHERE owner_key=? AND conversation_key=? AND sequence=?", keys,
+            ).fetchone() is None:
+                self._capture_memory_job(connection, row["owner_key"], row, candidate, targets)
+            connection.execute(
+                "DELETE FROM lila_memory_jobs WHERE owner_key=? AND conversation_key=? AND sequence=?", keys,
+            )
+
+        self._write_with_revocations(row["owner_key"], write, journal=candidate is not None)
 
     def _captured_memory_id(
         self, owner_key: str, normalized: str, kind: MemoryKind = "preference"
@@ -2309,54 +3189,42 @@ class SqliteLilaStore:
         return await asyncio.to_thread(self._delete_memory_sync, owner_key, memory_key)
 
     def _delete_memory_sync(self, owner_key: str, memory_key: str) -> bool:
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                record = connection.execute(
-                    "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
-                    (owner_key, memory_key),
-                ).fetchone()
-                if record is not None:
-                    current = self._decode_memory(owner_key, memory_key, *record)
-                    self._exclude_memory_sources(connection, owner_key, current)
-                    revisions = connection.execute(
-                        "SELECT revision, nonce, ciphertext FROM lila_memory_revisions "
-                        "WHERE owner_key=? AND memory_key=?",
-                        (owner_key, memory_key),
-                    )
-                    for row in revisions:
-                        previous = self._decode_memory_revision(owner_key, memory_key, *row)
-                        self._exclude_memory_sources(connection, owner_key, previous)
-                cursor = connection.execute(
-                    "DELETE FROM lila_memories WHERE owner_key=? AND memory_key=?",
-                    (owner_key, memory_key),
-                )
-                if cursor.rowcount:
-                    connection.execute(
-                        "INSERT OR IGNORE INTO lila_memory_exclusions (owner_key, memory_key) VALUES (?, ?)",
-                        (owner_key, memory_key),
-                    )
-                connection.execute("COMMIT")
-                return cursor.rowcount > 0
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
-        finally:
-            connection.close()
+        def write(connection, targets):
+            record = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?", (owner_key, memory_key),
+            ).fetchone()
+            if record is None:
+                return False
+            current = self._decode_memory(owner_key, memory_key, *record)
+            self._exclude_memory_sources(connection, owner_key, current, targets)
+            for row in connection.execute(
+                "SELECT revision, nonce, ciphertext FROM lila_memory_revisions WHERE owner_key=? AND memory_key=?",
+                (owner_key, memory_key),
+            ):
+                previous = self._decode_memory_revision(owner_key, memory_key, *row)
+                self._exclude_memory_sources(connection, owner_key, previous, targets)
+            connection.execute("DELETE FROM lila_memories WHERE owner_key=? AND memory_key=?", (owner_key, memory_key))
+            excluded = connection.execute(
+                "INSERT OR IGNORE INTO lila_memory_exclusions (owner_key, memory_key) VALUES (?, ?)", (owner_key, memory_key),
+            )
+            if excluded.rowcount:
+                targets.append(RevocationTarget(kind="source", namespace="memory", identifier=memory_key))
+            return True
+
+        return self._write_with_revocations(owner_key, write)
 
     def _exclude_memory_sources(
-        self, connection: sqlite3.Connection, owner_key: str, memory: MemorySnippet
+        self, connection: sqlite3.Connection, owner_key: str, memory: MemorySnippet, targets: list[RevocationTarget],
     ) -> None:
         for reference in memory.metadata.evidence if memory.metadata else ():
             conversation_key = self._resource_key("conversation", reference.conversation_id, 128)
-            self._exclude_memory_source_turn(connection, owner_key, conversation_key, reference.sequence)
+            self._exclude_memory_source_turn(connection, owner_key, conversation_key, reference.sequence, targets)
 
     @staticmethod
     def _exclude_memory_source_turn(
-        connection: sqlite3.Connection, owner_key: str, conversation_key: str, sequence: int
+        connection: sqlite3.Connection, owner_key: str, conversation_key: str, sequence: int, targets: list[RevocationTarget],
     ) -> None:
-        connection.execute(
+        inserted = connection.execute(
             """INSERT OR IGNORE INTO lila_memory_source_exclusions (owner_key, conversation_key, sequence)
             SELECT candidate.owner_key, candidate.conversation_key, candidate.sequence
             FROM lila_messages AS source
@@ -2364,9 +3232,12 @@ class SqliteLilaStore:
             WHERE source.owner_key=? AND source.conversation_key=? AND source.sequence=?
             AND (candidate.sequence=source.sequence
                 OR (source.role='user' AND candidate.role='assistant' AND candidate.sequence=source.sequence+1)
-                OR (source.role='assistant' AND candidate.role='user' AND candidate.sequence=source.sequence-1))""",
+                OR (source.role='assistant' AND candidate.role='user' AND candidate.sequence=source.sequence-1))
+            RETURNING sequence""",
             (owner_key, conversation_key, sequence),
         )
+        targets.extend(RevocationTarget(kind="source", namespace="chat-turn", identifier=f"{conversation_key}:{item[0]}")
+                       for item in inserted)
 
     async def search_relevant_memories(
         self, *, principal_id: str, query: str, limit: int,
@@ -3109,6 +3980,456 @@ class SqliteLilaStore:
         )
         return rows[0] if rows else None
 
+    def _workspace_source_binding(
+        self, connection: sqlite3.Connection, owner: str, workspace: str, source: WorkspaceLessonSource,
+    ) -> str | None:
+        key = self._resource_key("agent_task", str(source.task_id), 36)
+        records = self._agent_task_rows(
+            connection, owner, "AND task_key=? AND revision IN (?, ?) ORDER BY revision",
+            (key, source.revision - 1, source.revision),
+        )
+        if len(records) != 2 or records[1].goal.workspace_id != workspace:
+            return None
+        return checksum_evidence(records[1], records[0])
+
+    def _workspace_lesson_key(self, workspace: str, binding: str) -> str:
+        return self._resource_key("workspace_checksum_lesson", f"{workspace}:{binding}", 161)
+
+    def _decode_workspace_lesson(
+        self, owner: str, key: str, revision: int, nonce: bytes, ciphertext: bytes,
+    ) -> WorkspaceChecksumLesson:
+        try:
+            lesson = WorkspaceChecksumLesson.model_validate_json(self._decrypt(
+                nonce, ciphertext, self._aad("workspace_checksum_lesson", owner, key, str(revision)),
+            ))
+            if lesson.revision != revision or self._workspace_lesson_key(lesson.workspace_id, lesson.workspace_binding) != key:
+                raise ValueError
+        except ValueError:
+            raise LilaStoreIntegrityError("Workspace checksum lesson failed validation") from None
+        return lesson
+
+    def _read_workspace_checksum_lesson(
+        self, connection: sqlite3.Connection, owner: str, key: str, *, revision: int | None = None,
+    ) -> WorkspaceChecksumLesson | None:
+        row = connection.execute(
+            "SELECT revision, nonce, ciphertext FROM lila_workspace_checksum_lessons "
+            "WHERE owner_key=? AND lesson_key=? AND (? IS NULL OR revision=?) ORDER BY revision DESC LIMIT 1",
+            (owner, key, revision, revision),
+        ).fetchone()
+        return self._decode_workspace_lesson(owner, key, *row) if row is not None else None
+
+    def _write_workspace_checksum_lesson(
+        self, connection: sqlite3.Connection, owner: str, key: str, lesson: WorkspaceChecksumLesson,
+    ) -> None:
+        nonce, ciphertext = self._encrypt(lesson.model_dump_json().encode(), self._aad(
+            "workspace_checksum_lesson", owner, key, str(lesson.revision),
+        ))
+        connection.execute("INSERT INTO lila_workspace_checksum_lessons VALUES (?, ?, ?, ?, ?)",
+                           (owner, key, lesson.revision, nonce, ciphertext))
+
+    def _validate_workspace_checksum_lessons(self, connection: sqlite3.Connection) -> None:
+        previous_key, previous = None, None
+        for owner, key, revision, nonce, ciphertext in connection.execute(
+            "SELECT owner_key, lesson_key, revision, nonce, ciphertext FROM lila_workspace_checksum_lessons "
+            "ORDER BY owner_key, lesson_key, revision"
+        ):
+            lesson = self._decode_workspace_lesson(owner, key, revision, nonce, ciphertext)
+            if previous_key != (owner, key):
+                valid = revision == 1 and lesson.status == "validated" and len(lesson.sources) == 1
+                added = lesson.sources
+            else:
+                added = lesson.sources[len(previous.sources):]
+                valid = (
+                    lesson.lesson_id == previous.lesson_id and previous.status == "validated"
+                    and revision == previous.revision + 1 and lesson.sources[:len(previous.sources)] == previous.sources
+                    and len(added) == (1 if lesson.status == "validated" else 0)
+                    and not set(added).intersection(previous.sources)
+                )
+            if not valid or any(self._workspace_source_binding(connection, owner, lesson.workspace_id, source)
+                                != lesson.workspace_binding for source in added):
+                raise LilaStoreIntegrityError("Snapshot has an invalid workspace checksum lesson history")
+            previous_key, previous = (owner, key), lesson
+
+    async def get_workspace_checksum_lesson(self, principal_id: str, workspace: str, binding: str) -> WorkspaceChecksumLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(self._load_workspace_checksum_lesson, self._owner_key(principal_id), workspace, binding)
+
+    def _load_workspace_checksum_lesson(self, owner: str, workspace: str, binding: str) -> WorkspaceChecksumLesson | None:
+        with closing(self._connect()) as connection:
+            return self._read_workspace_checksum_lesson(connection, owner, self._workspace_lesson_key(workspace, binding))
+
+    async def deactivate_workspace_checksum_lesson(
+        self, principal_id: str, workspace: str, binding: str, revision: int,
+    ) -> WorkspaceChecksumLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._deactivate_workspace_checksum_lesson, self._owner_key(principal_id), workspace, binding, revision,
+        )
+
+    def _deactivate_workspace_checksum_lesson(
+        self, owner: str, workspace: str, binding: str, revision: int,
+    ) -> WorkspaceChecksumLesson | None:
+        key = self._workspace_lesson_key(workspace, binding)
+
+        def change(connection):
+            current = self._read_workspace_checksum_lesson(connection, owner, key)
+            if current is None or current.revision != revision or current.status == "deactivated":
+                return None, False
+            withdrawn = current.model_copy(update={"revision": revision + 1, "status": "deactivated"})
+            self._write_workspace_checksum_lesson(connection, owner, key, withdrawn)
+            return withdrawn, True
+
+        return self._write_lesson_change(owner, "workspace-checksum", change)
+
+    def _learn_workspace_checksum(self, connection: sqlite3.Connection, owner: str, experience: TaskExperience) -> None:
+        if experience.assessment != "verified" or experience.source_revision < 2 or not self._project_learning_available(connection):
+            return
+        task_key = self._resource_key("agent_task", str(experience.source_id), 36)
+        records = self._agent_task_rows(connection, owner, "AND task_key=? AND revision=?", (task_key, experience.source_revision))
+        if not records or checksum_requirement(records[0].goal) is None:
+            return
+        workspace = records[0].goal.workspace_id
+        source = WorkspaceLessonSource(task_id=experience.source_id, revision=experience.source_revision)
+        binding = self._workspace_source_binding(connection, owner, workspace, source)
+        if binding is None:
+            return
+        key = self._workspace_lesson_key(workspace, binding)
+        current = self._read_workspace_checksum_lesson(connection, owner, key)
+        if current is None:
+            lesson = WorkspaceChecksumLesson(lesson_id=uuid4(), revision=1, workspace_id=workspace,
+                                             workspace_binding=binding, sources=(source,))
+        elif current.status == "validated" and source not in current.sources and len(current.sources) < 16:
+            lesson = current.model_copy(update={"revision": current.revision + 1, "sources": current.sources + (source,)})
+        else:
+            return
+        self._write_workspace_checksum_lesson(connection, owner, key, lesson)
+
+    async def load_project_test_receipts(
+        self, principal_id: str, workspace_id: str, task_ids: list[UUID],
+    ) -> tuple[ProjectTestReceipt, ...]:
+        query = ProjectReceiptQuery(workspace_id=workspace_id, task_ids=task_ids)
+        await self.initialize()
+        return await asyncio.to_thread(self._load_project_test_receipts, self._owner_key(principal_id), query)
+
+    def _load_project_test_receipts(
+        self, owner: str, query: ProjectReceiptQuery,
+    ) -> tuple[ProjectTestReceipt, ...]:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            tasks = self._load_report_candidate_tasks(connection, owner, query)
+            return tuple(receipt for task in tasks for receipt in project_test_receipts(task))
+
+    def _load_report_candidate_tasks(
+        self, connection: sqlite3.Connection, owner: str, query: ProjectReceiptQuery,
+    ) -> tuple[TaskSnapshot, ...]:
+        tasks = []
+        for task_id in dict.fromkeys(query.task_ids):
+            key = self._resource_key("agent_task", str(task_id), 36)
+            task = self._read_agent_task(connection, owner, key)
+            if task is not None and task.goal.workspace_id == query.workspace_id:
+                tasks.append(task)
+        return tuple(tasks)
+
+    def _decode_project_report_review(
+        self, owner: str, key: str, recorded_at: int, nonce: bytes, ciphertext: bytes,
+    ) -> ProjectReportReview:
+        review = ProjectReportReview.model_validate_json(
+            self._decrypt(nonce, ciphertext, self._aad("project_report_review", owner, key, str(recorded_at)))
+        )
+        if (
+            review.recorded_at_ms != recorded_at
+            or self._resource_key("project_report_review", str(review.review_id), 36) != key
+            or review.review_id != report_review_id(
+                owner, review.request, review.sources, policy=review.selection_policy, lesson=review.lesson,
+            )
+        ):
+            raise LilaStoreIntegrityError("Project report review lookup metadata is inconsistent")
+        return review
+
+    async def record_project_report_review(
+        self, principal_id: str, request: ProjectReportReviewRequest,
+    ) -> ProjectReportReview:
+        await self.initialize()
+        return await asyncio.to_thread(self._record_project_report_review, self._owner_key(principal_id), request)
+
+    def _read_project_report_review(
+        self, connection: sqlite3.Connection, owner: str, key: str,
+    ) -> ProjectReportReview | None:
+        row = connection.execute(
+            "SELECT recorded_at_ms, nonce, ciphertext FROM lila_project_report_reviews "
+            "WHERE owner_key=? AND review_key=?", (owner, key),
+        ).fetchone()
+        return self._decode_project_report_review(owner, key, *row) if row is not None else None
+
+    def _record_project_report_review(self, owner: str, request: ProjectReportReviewRequest) -> ProjectReportReview:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                tasks = self._load_report_candidate_tasks(connection, owner, request)
+                review = self._store_project_report_review(connection, owner, request, tasks)
+                if (
+                    supports_project_report_lesson(review) and self._project_learning_available(connection)
+                    and self._read_project_report_lesson(connection, owner, request.workspace_id) is None
+                ):
+                    self._write_project_report_lesson(connection, owner, ProjectReportLesson(
+                        lesson_id=project_report_lesson_id(owner, request.workspace_id), revision=1,
+                        workspace_id=request.workspace_id, status="validated", source_review_id=review.review_id,
+                        recorded_at_ms=time.time_ns() // 1_000_000,
+                    ))
+                return review
+
+    def _store_project_report_review(
+        self, connection: sqlite3.Connection, owner: str, request: ProjectReportReviewRequest,
+        tasks: tuple[TaskSnapshot, ...], *, policy: ReportSelectionPolicy = "reported",
+        lesson: ProjectLessonRef | None = None,
+    ) -> ProjectReportReview:
+        sources = tuple(ReportSourceRevision(task_id=task.task_id, revision=task.revision) for task in tasks)
+        identifier = report_review_id(owner, request, sources, policy=policy, lesson=lesson)
+        key = self._resource_key("project_report_review", str(identifier), 36)
+        existing = self._read_project_report_review(connection, owner, key)
+        if existing is not None:
+            return existing
+        now = time.time_ns() // 1_000_000
+        review = assess_project_report(identifier, request, tasks, now, policy=policy, lesson=lesson)
+        nonce, ciphertext = self._encrypt(
+            review.model_dump_json().encode(), self._aad("project_report_review", owner, key, str(now)),
+        )
+        connection.execute(
+            "INSERT INTO lila_project_report_reviews VALUES (?, ?, ?, ?, ?)", (owner, key, now, nonce, ciphertext),
+        )
+        return review
+
+    def _decode_project_report_lesson(
+        self, owner: str, key: str, revision: int, nonce: bytes, ciphertext: bytes,
+    ) -> ProjectReportLesson:
+        lesson = ProjectReportLesson.model_validate_json(
+            self._decrypt(nonce, ciphertext, self._aad("project_report_lesson", owner, key, str(revision)))
+        )
+        if (
+            self._resource_key("project_report_lesson", lesson.workspace_id, 96) != key
+            or project_report_lesson_id(owner, lesson.workspace_id) != lesson.lesson_id
+            or revision != lesson.revision
+        ):
+            raise LilaStoreIntegrityError("Project report lesson lookup metadata is inconsistent")
+        return lesson
+
+    def _read_project_report_lesson(
+        self, connection: sqlite3.Connection, owner: str, workspace: str, *, revision: int | None = None,
+    ) -> ProjectReportLesson | None:
+        key = self._resource_key("project_report_lesson", workspace, 96)
+        row = connection.execute(
+            "SELECT revision, nonce, ciphertext FROM lila_project_report_lessons "
+            "WHERE owner_key=? AND lesson_key=? AND revision<=? ORDER BY revision DESC LIMIT 1",
+            (owner, key, revision if revision is not None else 2**63 - 1),
+        ).fetchone()
+        if row is None or (revision is not None and row[0] != revision):
+            return None
+        return self._decode_project_report_lesson(owner, key, *row)
+
+    def _write_project_report_lesson(
+        self, connection: sqlite3.Connection, owner: str, lesson: ProjectReportLesson,
+    ) -> None:
+        key = self._resource_key("project_report_lesson", lesson.workspace_id, 96)
+        nonce, ciphertext = self._encrypt(
+            lesson.model_dump_json().encode(), self._aad("project_report_lesson", owner, key, str(lesson.revision)),
+        )
+        connection.execute(
+            "INSERT INTO lila_project_report_lessons VALUES (?, ?, ?, ?, ?)",
+            (owner, key, lesson.revision, nonce, ciphertext),
+        )
+
+    def _active_project_report_lesson(
+        self, connection: sqlite3.Connection, owner: str, workspace: str,
+        retained: RevocationVerification | None = None,
+    ) -> ProjectLessonRef | None:
+        lesson = self._read_project_report_lesson(connection, owner, workspace)
+        if lesson is None or lesson.status != "validated" or not self._lesson_is_available(
+            connection, retained, "project-report", lesson.lesson_id,
+        ):
+            return None
+        source_key = self._resource_key("project_report_review", str(lesson.source_review_id), 36)
+        source = self._read_project_report_review(connection, owner, source_key)
+        if source is None or source.request.workspace_id != workspace or not supports_project_report_lesson(source):
+            raise LilaStoreIntegrityError("Project report lesson lost its validating evidence")
+        return ProjectLessonRef(lesson_id=lesson.lesson_id, revision=lesson.revision)
+
+    async def project_report_planning_lesson(self, principal_id: str, goal: AgentGoal) -> ProjectLessonRef | None:
+        if goal.autonomy != "A2" or goal.project_git_commit is None or goal.workspace_id is None:
+            return None
+        await self.initialize()
+        return await asyncio.to_thread(self._load_active_project_report_lesson, self._owner_key(principal_id), goal)
+
+    def _load_active_project_report_lesson(self, owner: str, goal: AgentGoal) -> ProjectLessonRef | None:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            return self._active_project_report_lesson(connection, owner, goal.workspace_id, retained)
+
+    async def agent_planning_lesson(
+        self, principal_id: str, goal: AgentGoal, binding: str | None,
+    ) -> PlanningLessonRef | None:
+        if binding is None or checksum_requirement(goal) is None:
+            return await self.project_report_planning_lesson(principal_id, goal)
+        await self.initialize()
+        return await asyncio.to_thread(self._load_active_workspace_lesson, self._owner_key(principal_id), goal, binding)
+
+    def _load_active_workspace_lesson(self, owner: str, goal: AgentGoal, binding: str) -> WorkspaceLessonRef | None:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            return self._active_workspace_lesson(connection, owner, goal, binding, retained)
+
+    def _active_workspace_lesson(
+        self, connection: sqlite3.Connection, owner: str, goal: AgentGoal, binding: str,
+        retained: RevocationVerification | None = None,
+    ) -> WorkspaceLessonRef | None:
+        if checksum_requirement(goal) is None:
+            return None
+        key = self._workspace_lesson_key(goal.workspace_id, binding)
+        lesson = self._read_workspace_checksum_lesson(connection, owner, key)
+        if lesson is None or lesson.status != "validated" or not self._lesson_is_available(
+            connection, retained, "workspace-checksum", lesson.lesson_id,
+        ):
+            return None
+        if any(self._workspace_source_binding(connection, owner, goal.workspace_id, source) != binding for source in lesson.sources):
+            return None
+        return WorkspaceLessonRef(lesson_id=lesson.lesson_id, revision=lesson.revision, workspace_binding=binding)
+
+    def _agent_plan_lesson_is_current(
+        self, connection: sqlite3.Connection, owner: str, task: TaskSnapshot, retained: RevocationVerification | None,
+    ) -> bool:
+        if task.plan is None or task.plan.planning_lesson is None:
+            return True
+        if task.plan.recovery_generation != self._read_recovery_generation(connection):
+            return False
+        reference = task.plan.planning_lesson
+        if isinstance(reference, WorkspaceLessonRef):
+            return (task.grant is not None and task.grant.workspace_binding == reference.workspace_binding
+                    and self._active_workspace_lesson(connection, owner, task.goal, reference.workspace_binding, retained) == reference)
+        workspace = task.goal.workspace_id
+        return (
+            workspace is not None and task.goal.project_git_commit is not None
+            and self._active_project_report_lesson(connection, owner, workspace, retained) == task.plan.planning_lesson
+        )
+
+    async def choose_project_report(
+        self, principal_id: str, selection: ProjectReportSelection, *, apply_lessons: bool = True,
+    ) -> ProjectReportReview:
+        await self.initialize()
+        return await asyncio.to_thread(self._choose_project_report, self._owner_key(principal_id), selection, apply_lessons)
+
+    def _choose_project_report(
+        self, owner: str, selection: ProjectReportSelection, apply_lessons: bool,
+    ) -> ProjectReportReview:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                tasks = self._load_report_candidate_tasks(connection, owner, selection)
+                reference = (
+                    self._active_project_report_lesson(connection, owner, selection.workspace_id, retained)
+                    if apply_lessons else None
+                )
+                selected = choose_report(tasks, selection.requested_commit, apply_lesson=reference is not None)
+                request = ProjectReportReviewRequest(**selection.model_dump(), selected=selected)
+                return self._store_project_report_review(
+                    connection, owner, request, tasks, policy="lesson" if reference else "baseline", lesson=reference,
+                )
+
+    async def get_project_report_lesson(self, principal_id: str, workspace: str) -> ProjectReportLessonView | None:
+        await self.initialize()
+        return await asyncio.to_thread(self._get_project_report_lesson, self._owner_key(principal_id), workspace)
+
+    def _get_project_report_lesson(self, owner: str, workspace: str) -> ProjectReportLessonView | None:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            lesson = self._read_project_report_lesson(connection, owner, workspace)
+            if lesson is None:
+                return None
+            active = self._active_project_report_lesson(connection, owner, workspace, retained)
+            return ProjectReportLessonView(**lesson.model_dump(), available_for_use=active is not None)
+
+    async def deactivate_project_report_lesson(
+        self, principal_id: str, workspace: str, expected_revision: int,
+    ) -> ProjectReportLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._deactivate_project_report_lesson, self._owner_key(principal_id), workspace, expected_revision,
+        )
+
+    def _deactivate_project_report_lesson(self, owner: str, workspace: str, expected_revision: int) -> ProjectReportLesson | None:
+        def change(connection):
+            current = self._read_project_report_lesson(connection, owner, workspace)
+            if current is None:
+                return None, False
+            if current.revision != expected_revision:
+                raise TaskConflict("Report lesson revision has changed")
+            if current.status == "deactivated":
+                return current, False
+            stopped = current.model_copy(update={
+                "revision": current.revision + 1, "status": "deactivated", "recorded_at_ms": time.time_ns() // 1_000_000,
+            })
+            self._write_project_report_lesson(connection, owner, stopped)
+            return stopped, True
+
+        return self._write_lesson_change(owner, "project-report", change)
+
+    async def get_project_report_review(self, principal_id: str, review_id: UUID) -> ProjectReportReview | None:
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("project_report_review", str(review_id), 36)
+        return await asyncio.to_thread(self._get_project_report_review, owner, key)
+
+    def _get_project_report_review(self, owner: str, key: str) -> ProjectReportReview | None:
+        with closing(self._connect()) as connection:
+            return self._read_project_report_review(connection, owner, key)
+
+    async def get_project_report_context(self, principal_id: str, review_id: UUID) -> ProjectReportContext | None:
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("project_report_review", str(review_id), 36)
+        return await asyncio.to_thread(self._get_project_report_context, owner, key)
+
+    def _get_project_report_context(self, owner: str, key: str) -> ProjectReportContext | None:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            review = self._read_project_report_review(connection, owner, key)
+            if review is None:
+                return None
+            return ProjectReportContext(
+                review_id=review.review_id, requested_commit=review.request.requested_commit,
+                observed_commit=review.observed_commit, assessment=review.assessment,
+                active_lesson=self._active_project_report_lesson(connection, owner, review.request.workspace_id, retained),
+            )
+
+    async def project_report_outcomes(
+        self, principal_id: str, workspace: str, *, limit: int = 100,
+    ) -> ProjectReportOutcomes:
+        if not 1 <= limit <= 100:
+            raise ValueError("Report outcome page size must be between 1 and 100")
+        await self.initialize()
+        return await asyncio.to_thread(self._project_report_outcomes, self._owner_key(principal_id), workspace, limit)
+
+    def _project_report_outcomes(self, owner: str, workspace: str, limit: int) -> ProjectReportOutcomes:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT review_key, recorded_at_ms, nonce, ciphertext FROM lila_project_report_reviews "
+                "WHERE owner_key=? ORDER BY recorded_at_ms DESC, review_key LIMIT ?", (owner, limit),
+            ).fetchall()
+        counts = {}
+        references = {}
+        matched = 0
+        for row in rows:
+            review = self._decode_project_report_review(owner, *row)
+            if review.request.workspace_id != workspace:
+                continue
+            matched += 1
+            mode = counts.setdefault(review.selection_policy, {})
+            mode[review.assessment] = mode.get(review.assessment, 0) + 1
+            if review.lesson is not None:
+                references[(review.lesson.lesson_id, review.lesson.revision)] = review.lesson
+        return ProjectReportOutcomes(
+            workspace_id=workspace, owner_reviews_scanned=len(rows), review_count=matched,
+            mode_counts=counts, lesson_revisions=tuple(references.values()),
+        )
+
     async def get_agent_task(self, principal_id: str, task_id: UUID) -> TaskSnapshot | None:
         owner = self._owner_key(principal_id)
         key = self._resource_key("agent_task", str(task_id), 36)
@@ -3177,7 +4498,522 @@ class SqliteLilaStore:
                 self._append_agent_task(connection, owner, updated)
                 if updated.state != record.state:
                     self._record_agent_continuity(connection, owner, updated)
+                    if updated.state in AGENT_EXPERIENCE_STATES:
+                        self._write_task_experience(connection, owner, task_experience(updated))
                 return updated
+
+    def _write_task_experience(
+        self, connection: sqlite3.Connection, owner: str, experience: TaskExperience,
+    ) -> None:
+        key = self._resource_key("task_experience", str(experience.experience_id), 36)
+        nonce, ciphertext = self._encrypt(
+            experience.model_dump_json().encode(),
+            self._aad("task_experience", owner, key, str(experience.recorded_at_ms)),
+        )
+        connection.execute(
+            "INSERT INTO lila_task_experiences VALUES (?, ?, ?, ?, ?)",
+            (owner, key, experience.recorded_at_ms, nonce, ciphertext),
+        )
+        connection.execute(
+            "INSERT INTO lila_task_reflections(owner_key, experience_key, queued_at_ms) VALUES (?, ?, ?)",
+            (owner, key, experience.recorded_at_ms),
+        )
+
+    def _decode_task_experience(
+        self, owner: str, key: str, recorded_at: int, nonce: bytes, ciphertext: bytes,
+    ) -> TaskExperience:
+        plaintext = self._decrypt(nonce, ciphertext, self._aad("task_experience", owner, key, str(recorded_at)))
+        experience = TaskExperience.model_validate_json(plaintext)
+        if (
+            self._resource_key("task_experience", str(experience.experience_id), 36) != key
+            or experience.recorded_at_ms != recorded_at
+        ):
+            raise LilaStoreIntegrityError("Task experience lookup metadata is inconsistent")
+        return experience
+
+    async def list_experiences(self, principal_id: str, *, limit: int = 20) -> tuple[TaskExperience, ...]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Experience page size must be between 1 and 100")
+        return await asyncio.to_thread(self._list_task_experiences, self._owner_key(principal_id), limit)
+
+    def _list_task_experiences(self, owner: str, limit: int) -> tuple[TaskExperience, ...]:
+        self._ensure_initialized_sync()
+        with closing(self._connect()) as connection:
+            records = connection.execute(
+                "SELECT experience_key, recorded_at_ms, nonce, ciphertext FROM lila_task_experiences "
+                "WHERE owner_key=? ORDER BY recorded_at_ms DESC, experience_key LIMIT ?",
+                (owner, limit),
+            )
+            return tuple(self._decode_task_experience(owner, *row) for row in records)
+
+    @staticmethod
+    def _chat_feedback_source_rows(
+        connection: sqlite3.Connection, owner: str, conversation: str, feedback: ChatFeedback,
+    ) -> list[sqlite3.Row]:
+        sources = {feedback.assistant_sequence - 1: "user", feedback.assistant_sequence: "assistant"}
+        if feedback.correction_sequence is not None:
+            sources[feedback.correction_sequence] = "user"
+        cursor = connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        rows = cursor.execute(
+            "SELECT sequence, role FROM lila_messages WHERE owner_key=? AND conversation_key=? "
+            "AND sequence IN (?, ?, ?)",
+            (owner, conversation, feedback.assistant_sequence - 1, feedback.assistant_sequence,
+             feedback.correction_sequence),
+        ).fetchall()
+        return rows if {row["sequence"]: row["role"] for row in rows} == sources else []
+
+    def _chat_feedback_sources_are_available(
+        self, connection: sqlite3.Connection, owner: str, conversation: str, feedback: ChatFeedback,
+        retained: RevocationVerification | None = None,
+    ) -> bool:
+        rows = self._chat_feedback_source_rows(connection, owner, conversation, feedback)
+        if not rows:
+            return False
+        sequences = (feedback.assistant_sequence - 1, feedback.assistant_sequence, feedback.correction_sequence)
+        if retained is not None and any(RevocationTarget(
+            kind="source", namespace="chat-turn", identifier=f"{conversation}:{sequence}",
+        ) in retained.revoked for sequence in sequences if sequence is not None):
+            return False
+        excluded = connection.execute(
+            "SELECT 1 FROM lila_memory_source_exclusions WHERE owner_key=? AND conversation_key=? "
+            "AND sequence IN (?, ?, ?) LIMIT 1",
+            (owner, conversation, *sequences),
+        ).fetchone()
+        return excluded is None and not self._find_deleted_memory_replays(connection, owner, conversation, rows, retained)
+
+    def _decode_chat_experience(
+        self, owner: str, key: str, recorded_at: int, nonce: bytes, ciphertext: bytes,
+    ) -> ChatExperience:
+        record = ChatExperience.model_validate_json(
+            self._decrypt(nonce, ciphertext, self._aad("chat_experience", owner, key, str(recorded_at)))
+        )
+        if (
+            self._resource_key("chat_experience", str(record.experience_id), 36) != key
+            or record.experience_id != chat_experience_id(owner, record)
+            or record.recorded_at_ms != recorded_at
+        ):
+            raise LilaStoreIntegrityError("Chat experience lookup metadata is inconsistent")
+        return record
+
+    async def record_chat_feedback(self, principal_id: str, feedback: ChatFeedback) -> ChatExperience | None:
+        await self.initialize()
+        return await asyncio.to_thread(self._record_chat_feedback, self._owner_key(principal_id), feedback)
+
+    def _record_chat_feedback(self, owner: str, feedback: ChatFeedback) -> ChatExperience | None:
+        conversation = self._resource_key("conversation", feedback.conversation_id, 128)
+        identifier = chat_experience_id(owner, feedback)
+        key = self._resource_key("chat_experience", str(identifier), 36)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            available = self._chat_feedback_sources_are_available(connection, owner, conversation, feedback)
+        if not available:
+            return None
+        self._get_identity_sync(owner, None)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                # Recheck after opening the write transaction so a concurrent
+                # exclusion cannot race an authorized feedback write.
+                if not self._chat_feedback_sources_are_available(connection, owner, conversation, feedback):
+                    return None
+                current = connection.execute(
+                    "SELECT recorded_at_ms, nonce, ciphertext FROM lila_chat_experiences "
+                    "WHERE owner_key=? AND experience_key=?", (owner, key),
+                ).fetchone()
+                if current is not None:
+                    return self._decode_chat_experience(owner, key, *current)
+                identity = self._read_identity(connection, owner)
+                if identity is None:
+                    raise LilaStoreIntegrityError("Initialized identity is missing")
+                now = time.time_ns() // 1_000_000
+                record = ChatExperience(
+                    **feedback.model_dump(), experience_id=identifier, identity_id=identity.identity_id,
+                    feedback_identity_revision=identity.revision, recorded_at_ms=now,
+                )
+                nonce, ciphertext = self._encrypt(
+                    record.model_dump_json().encode(), self._aad("chat_experience", owner, key, str(now)),
+                )
+                connection.execute(
+                    "INSERT INTO lila_chat_experiences VALUES (?, ?, ?, ?, ?)", (owner, key, now, nonce, ciphertext),
+                )
+                return record
+
+    async def list_chat_feedback(self, principal_id: str, *, limit: int = 20) -> tuple[ChatExperience, ...]:
+        if not 1 <= limit <= 100:
+            raise ValueError("Chat feedback page size must be between 1 and 100")
+        await self.initialize()
+        return await asyncio.to_thread(self._list_chat_feedback, self._owner_key(principal_id), limit)
+
+    def _list_chat_feedback(self, owner: str, limit: int) -> tuple[ChatExperience, ...]:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            records = connection.execute(
+                "SELECT experience_key, recorded_at_ms, nonce, ciphertext FROM lila_chat_experiences "
+                "WHERE owner_key=? ORDER BY recorded_at_ms DESC, experience_key LIMIT ?", (owner, limit),
+            )
+            available = []
+            for row in records:
+                record = self._decode_chat_experience(owner, *row)
+                conversation = self._resource_key("conversation", record.conversation_id, 128)
+                if self._chat_feedback_sources_are_available(connection, owner, conversation, record):
+                    available.append(record)
+            return tuple(available)
+
+    def _chat_lesson_evidence(
+        self, connection: sqlite3.Connection, owner: str, proposal: ChatLessonProposal, *, require_available: bool,
+        retained: RevocationVerification | None = None,
+    ) -> bool:
+        key = self._resource_key("chat_experience", str(proposal.experience_id), 36)
+        row = connection.execute(
+            "SELECT recorded_at_ms, nonce, ciphertext FROM lila_chat_experiences "
+            "WHERE owner_key=? AND experience_key=?", (owner, key),
+        ).fetchone()
+        if row is None:
+            return False
+        feedback = self._decode_chat_experience(owner, key, *row)
+        if feedback.verdict != "correction":
+            return False
+        conversation = self._resource_key("conversation", feedback.conversation_id, 128)
+        if require_available and not self._chat_feedback_sources_are_available(connection, owner, conversation, feedback, retained):
+            return False
+        message = connection.execute(
+            "SELECT nonce, ciphertext FROM lila_messages WHERE owner_key=? AND conversation_key=? "
+            "AND sequence=? AND role='assistant'", (owner, conversation, feedback.assistant_sequence),
+        ).fetchone()
+        if message is None:
+            return False
+        text = self._decrypt(
+            *message, self._aad("message", owner, conversation, f"{feedback.assistant_sequence}:assistant"),
+        ).decode("utf-8")
+        return not matches_response_format(text, proposal.response_format)
+
+    def _chat_lesson_sources_available(
+        self, connection: sqlite3.Connection, owner: str, lesson: ChatLesson, retained: RevocationVerification | None = None,
+    ) -> bool:
+        return all(
+            self._chat_lesson_evidence(connection, owner, item, require_available=True, retained=retained) for item in lesson.evidence
+        )
+
+    def _decode_chat_lesson(
+        self, owner: str, key: str, revision: int, nonce: bytes, ciphertext: bytes,
+    ) -> ChatLesson:
+        lesson = ChatLesson.model_validate_json(
+            self._decrypt(nonce, ciphertext, self._aad("chat_lesson", owner, key, str(revision)))
+        )
+        if (
+            self._resource_key("chat_lesson", lesson.scope, 96) != key
+            or chat_lesson_id(owner, lesson.scope) != lesson.lesson_id or lesson.revision != revision
+        ):
+            raise LilaStoreIntegrityError("Chat lesson lookup metadata is inconsistent")
+        return lesson
+
+    def _read_chat_lesson(
+        self, connection: sqlite3.Connection, owner: str, key: str, *, revision: int | None = None,
+    ) -> ChatLesson | None:
+        row = connection.execute(
+            "SELECT revision, nonce, ciphertext FROM lila_chat_lesson_revisions "
+            "WHERE owner_key=? AND lesson_key=? AND revision<=? ORDER BY revision DESC LIMIT 1",
+            (owner, key, revision if revision is not None else 2**63 - 1),
+        ).fetchone()
+        if row is None or (revision is not None and row[0] != revision):
+            return None
+        return self._decode_chat_lesson(owner, key, *row)
+
+    def _write_chat_lesson(
+        self, connection: sqlite3.Connection, owner: str, key: str, lesson: ChatLesson, source_key: str | None = None,
+    ) -> None:
+        nonce, ciphertext = self._encrypt(
+            lesson.model_dump_json().encode(), self._aad("chat_lesson", owner, key, str(lesson.revision)),
+        )
+        connection.execute(
+            "INSERT INTO lila_chat_lesson_revisions VALUES (?, ?, ?, ?, ?, ?)",
+            (owner, key, lesson.revision, nonce, ciphertext, source_key),
+        )
+
+    def _validate_chat_lessons_backup(self, connection: sqlite3.Connection) -> None:
+        previous_key = None
+        previous = None
+        for owner, key, revision, nonce, ciphertext, source_key in connection.execute(
+            "SELECT owner_key, lesson_key, revision, nonce, ciphertext, source_key FROM lila_chat_lesson_revisions "
+            "ORDER BY owner_key, lesson_key, revision"
+        ):
+            lesson = self._decode_chat_lesson(owner, key, revision, nonce, ciphertext)
+            if source_key is not None:
+                proposal = lesson.evidence[-1]
+                if source_key != self._resource_key("chat_lesson_evidence", str(proposal.experience_id), 36) or (
+                    not self._chat_lesson_evidence(connection, owner, proposal, require_available=False)
+                ):
+                    raise LilaStoreIntegrityError("Snapshot chat lesson has invalid evidence")
+            if (owner, key) != previous_key:
+                if revision != 1 or lesson.status != "candidate" or source_key is None or len(lesson.evidence) != 1:
+                    raise LilaStoreIntegrityError("Snapshot chat lesson has an invalid first revision")
+            elif previous is None or revision != previous.revision + 1 or previous.status == "deactivated":
+                raise LilaStoreIntegrityError("Snapshot chat lesson sequence is invalid")
+            elif source_key is not None:
+                try:
+                    expected = add_chat_lesson_evidence(previous, lesson.evidence[-1], lesson.recorded_at_ms)
+                except ChatLessonConflict:
+                    raise LilaStoreIntegrityError("Snapshot chat lesson evidence conflicts with its sequence") from None
+                if expected != lesson:
+                    raise LilaStoreIntegrityError("Snapshot chat lesson consolidation is inconsistent")
+            elif lesson.evidence != previous.evidence or lesson.status not in {"validated", "deactivated"}:
+                raise LilaStoreIntegrityError("Snapshot chat lesson owner review is inconsistent")
+            previous_key, previous = (owner, key), lesson
+
+    async def propose_chat_lesson(
+        self, principal_id: str, scope: str, proposal: ChatLessonProposal,
+    ) -> ChatLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(self._propose_chat_lesson, self._owner_key(principal_id), scope, proposal)
+
+    def _propose_chat_lesson(self, owner: str, scope: str, proposal: ChatLessonProposal) -> ChatLesson | None:
+        key = self._resource_key("chat_lesson", scope, 96)
+        source_key = self._resource_key("chat_lesson_evidence", str(proposal.experience_id), 36)
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                if not self._chat_lesson_evidence(connection, owner, proposal, require_available=True):
+                    return None
+                current = self._read_chat_lesson(connection, owner, key)
+                old = connection.execute(
+                    "SELECT revision, nonce, ciphertext FROM lila_chat_lesson_revisions "
+                    "WHERE owner_key=? AND lesson_key=? AND source_key=?", (owner, key, source_key),
+                ).fetchone()
+                if old is not None:
+                    previous = self._decode_chat_lesson(owner, key, *old)
+                    if previous.evidence[-1] != proposal:
+                        raise ChatLessonConflict("One correction cannot support two proposed formats")
+                    return current
+                now = time.time_ns() // 1_000_000
+                lesson = add_chat_lesson_evidence(current, proposal, now) if current is not None else ChatLesson(
+                    lesson_id=chat_lesson_id(owner, scope), scope=scope, revision=1, status="candidate",
+                    evidence=(proposal,), recorded_at_ms=now,
+                )
+                self._write_chat_lesson(connection, owner, key, lesson, source_key)
+                return lesson
+
+    async def confirm_chat_lesson(
+        self, principal_id: str, scope: str, expected_revision: int, response_format: ResponseFormat,
+    ) -> ChatLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._review_chat_lesson, self._owner_key(principal_id), scope, expected_revision, response_format,
+        )
+
+    async def deactivate_chat_lesson(self, principal_id: str, scope: str, expected_revision: int) -> ChatLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(
+            self._review_chat_lesson, self._owner_key(principal_id), scope, expected_revision, None,
+        )
+
+    def _review_chat_lesson(
+        self, owner: str, scope: str, expected_revision: int, response_format: ResponseFormat | None,
+    ) -> ChatLesson | None:
+        key = self._resource_key("chat_lesson", scope, 96)
+
+        def change(connection):
+            current = self._read_chat_lesson(connection, owner, key)
+            if current is None:
+                return None, False
+            if current.revision != expected_revision or current.status == "deactivated":
+                raise ChatLessonConflict("The lesson revision or status has changed")
+            if response_format is not None and (
+                not self._project_learning_available(connection)
+                or not self._chat_lesson_sources_available(connection, owner, current)
+                or not any(item.response_format == response_format for item in current.evidence)
+            ):
+                raise ChatLessonConflict("The chosen format has no available supporting correction")
+            updated = ChatLesson(
+                lesson_id=current.lesson_id, scope=scope, revision=current.revision + 1,
+                status="validated" if response_format is not None else "deactivated",
+                approved_format=response_format, evidence=current.evidence, recorded_at_ms=time.time_ns() // 1_000_000,
+            )
+            self._write_chat_lesson(connection, owner, key, updated)
+            return updated, True
+
+        return self._write_lesson_change(owner, "chat", change, revoke=response_format is None)
+
+    async def get_chat_lesson(self, principal_id: str, scope: str) -> ChatLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(self._get_chat_lesson, self._owner_key(principal_id), scope, False)
+
+    async def get_active_chat_lesson(self, principal_id: str, scope: str) -> ChatLesson | None:
+        await self.initialize()
+        return await asyncio.to_thread(self._get_chat_lesson, self._owner_key(principal_id), scope, True)
+
+    def _get_chat_lesson(self, owner: str, scope: str, active_only: bool) -> ChatLesson | None:
+        key = self._resource_key("chat_lesson", scope, 96)
+        verification = self._retained_revocation_view(owner) if active_only else nullcontext()
+        with verification as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            lesson = self._read_chat_lesson(connection, owner, key)
+            if active_only and (
+                lesson is None or lesson.status != "validated"
+                or not self._lesson_is_available(connection, retained, "chat", lesson.lesson_id)
+                or not self._chat_lesson_sources_available(connection, owner, lesson, retained)
+            ):
+                return None
+            return lesson
+
+    def _observation_chat_lesson(
+        self, connection: sqlite3.Connection, owner: str, observation: ChatLessonObservation,
+    ) -> ChatLesson:
+        key = self._resource_key("chat_lesson", observation.scope, 96)
+        lesson = self._read_chat_lesson(connection, owner, key, revision=observation.revision)
+        if (
+            lesson is None or lesson.status != "validated" or lesson.lesson_id != observation.lesson_id
+            or lesson.approved_format != observation.response_format
+        ):
+            raise LilaStoreIntegrityError("Chat observation does not reference an approved lesson")
+        return lesson
+
+    def _write_chat_lesson_observation(
+        self, connection: sqlite3.Connection, owner: str, conversation: str, sequence: int,
+        observation: ChatLessonObservation, assistant_text: str,
+    ) -> None:
+        self._observation_chat_lesson(connection, owner, observation)
+        if observation.observed_matches_format != matches_response_format(assistant_text, observation.response_format):
+            raise LilaStoreIntegrityError("Chat observation does not match the recorded reply")
+        nonce, ciphertext = self._encrypt(
+            observation.model_dump_json().encode(), self._aad("chat_lesson_observation", owner, conversation, str(sequence)),
+        )
+        connection.execute(
+            "INSERT INTO lila_chat_lesson_observations VALUES (?, ?, ?, ?, ?)",
+            (owner, conversation, sequence, nonce, ciphertext),
+        )
+
+    def _decode_chat_lesson_observation(
+        self, owner: str, conversation: str, sequence: int, nonce: bytes, ciphertext: bytes,
+    ) -> ChatLessonObservation:
+        return ChatLessonObservation.model_validate_json(self._decrypt(
+            nonce, ciphertext, self._aad("chat_lesson_observation", owner, conversation, str(sequence)),
+        ))
+
+    def _validate_chat_observations_backup(self, connection: sqlite3.Connection) -> None:
+        for owner, conversation, sequence, nonce, ciphertext, message_nonce, message_ciphertext, role in connection.execute(
+            "SELECT o.owner_key, o.conversation_key, o.assistant_sequence, o.nonce, o.ciphertext, "
+            "m.nonce, m.ciphertext, m.role FROM lila_chat_lesson_observations o JOIN lila_messages m "
+            "ON m.owner_key=o.owner_key AND m.conversation_key=o.conversation_key AND m.sequence=o.assistant_sequence"
+        ):
+            if role != "assistant":
+                raise LilaStoreIntegrityError("Snapshot chat observation is not linked to an assistant reply")
+            observation = self._decode_chat_lesson_observation(owner, conversation, sequence, nonce, ciphertext)
+            self._observation_chat_lesson(connection, owner, observation)
+            text = self._decrypt(
+                message_nonce, message_ciphertext, self._aad("message", owner, conversation, f"{sequence}:assistant"),
+            ).decode("utf-8")
+            if observation.observed_matches_format != matches_response_format(text, observation.response_format):
+                raise LilaStoreIntegrityError("Snapshot chat observation does not match its reply")
+
+    async def get_chat_lesson_observation(
+        self, principal_id: str, conversation_id: str, sequence: int,
+    ) -> ChatLessonObservation | None:
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        conversation = self._resource_key("conversation", conversation_id, 128)
+        return await asyncio.to_thread(self._get_chat_lesson_observation, owner, conversation, sequence)
+
+    def _get_chat_lesson_observation(
+        self, owner: str, conversation: str, sequence: int,
+    ) -> ChatLessonObservation | None:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            return self._read_chat_lesson_observation(connection, owner, conversation, sequence)
+
+    def _read_chat_lesson_observation(
+        self, connection: sqlite3.Connection, owner: str, conversation: str, sequence: int,
+    ) -> ChatLessonObservation | None:
+        row = connection.execute(
+            "SELECT o.nonce, o.ciphertext FROM lila_chat_lesson_observations o "
+            "WHERE o.owner_key=? AND o.conversation_key=? AND o.assistant_sequence=? "
+            "AND NOT EXISTS (SELECT 1 FROM lila_memory_source_exclusions x WHERE x.owner_key=o.owner_key "
+            "AND x.conversation_key=o.conversation_key AND x.sequence=o.assistant_sequence)",
+            (owner, conversation, sequence),
+        ).fetchone()
+        if row is None:
+            return None
+        message = connection.execute(
+            "SELECT sequence, role FROM lila_messages WHERE owner_key=? AND conversation_key=? AND sequence=?",
+            (owner, conversation, sequence),
+        ).fetchone()
+        if message is None or self._find_deleted_memory_replays(connection, owner, conversation, [message]):
+            return None
+        observation = self._decode_chat_lesson_observation(owner, conversation, sequence, *row)
+        lesson = self._observation_chat_lesson(connection, owner, observation)
+        return observation if self._chat_lesson_sources_available(connection, owner, lesson) else None
+
+    def _decode_task_reflection(self, owner: str, key: str, nonce: bytes, ciphertext: bytes) -> TaskReflection:
+        result = TaskReflection.model_validate_json(
+            self._decrypt(nonce, ciphertext, self._aad("task_reflection", owner, key))
+        )
+        if self._resource_key("task_experience", str(result.experience_id), 36) != key:
+            raise LilaStoreIntegrityError("Task reflection lookup metadata is inconsistent")
+        return result
+
+    async def get_reflection(self, principal_id: str, experience_id: UUID) -> TaskReflection | None:
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("task_experience", str(experience_id), 36)
+        return await asyncio.to_thread(self._get_task_reflection, owner, key)
+
+    def _get_task_reflection(self, owner: str, key: str) -> TaskReflection | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT nonce, ciphertext FROM lila_task_reflections "
+                "WHERE owner_key=? AND experience_key=? AND nonce IS NOT NULL", (owner, key),
+            ).fetchone()
+            return self._decode_task_reflection(owner, key, *row) if row is not None else None
+
+    async def reflect_next(self) -> bool:
+        await self.initialize()
+        return await asyncio.to_thread(self._reflect_next_task)
+
+    async def resolve_task_reflection(
+        self, principal_id: str, experience_id: UUID, *, cancel: bool = False,
+    ) -> TaskReflection | None:
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("task_experience", str(experience_id), 36)
+        return await asyncio.to_thread(self._resolve_task_reflection, owner, key, cancel)
+
+    def _resolve_task_reflection(self, owner: str, key: str, cancel: bool) -> TaskReflection | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT e.owner_key, e.experience_key, e.recorded_at_ms, e.nonce, e.ciphertext "
+                "FROM lila_task_experiences e JOIN lila_task_reflections r USING(owner_key, experience_key) "
+                "WHERE e.owner_key=? AND e.experience_key=? AND r.nonce IS NULL",
+                (owner, key),
+            ).fetchone()
+            result = self._finish_task_reflection(connection, row, cancel=cancel) if row is not None else None
+        return result or self._get_task_reflection(owner, key)
+
+    def _reflect_next_task(self) -> bool:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT e.owner_key, e.experience_key, e.recorded_at_ms, e.nonce, e.ciphertext "
+                "FROM lila_task_reflections r JOIN lila_task_experiences e USING(owner_key, experience_key) "
+                "WHERE r.nonce IS NULL ORDER BY r.queued_at_ms, r.owner_key, r.experience_key LIMIT 1"
+            ).fetchone()
+            return row is not None and self._finish_task_reflection(connection, row) is not None
+
+    def _finish_task_reflection(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, *, cancel: bool = False,
+    ) -> TaskReflection | None:
+        owner, key, *_ = row
+        experience = self._decode_task_experience(*row)
+        result = reflect_task(experience, time.time_ns() // 1_000_000, cancel=cancel)
+        nonce, ciphertext = self._encrypt(result.model_dump_json().encode(), self._aad("task_reflection", owner, key))
+        connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            cursor = connection.execute(
+                "UPDATE lila_task_reflections SET nonce=?, ciphertext=? "
+                "WHERE owner_key=? AND experience_key=? AND nonce IS NULL",
+                (nonce, ciphertext, owner, key),
+            )
+            if cursor.rowcount == 1 and not cancel:
+                self._learn_workspace_checksum(connection, owner, experience)
+        return result if cursor.rowcount == 1 else None
 
     def _record_agent_continuity(
         self, connection: sqlite3.Connection, owner: str, task: TaskSnapshot,
@@ -3252,9 +5088,13 @@ class SqliteLilaStore:
         """Check a live journal claim from the thread carrying out an authorized tool."""
         owner = self._owner_key(principal_id)
         key = self._resource_key("agent_task", str(task_id), 36)
-        with closing(self._connect()) as connection:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
+            connection.execute("BEGIN")
             current = self._read_agent_task(connection, owner, key)
-        return self._matches_agent_claim(current, revision, lease_id)
+            return (
+                current is not None and self._matches_agent_claim(current, revision, lease_id)
+                and self._agent_plan_lesson_is_current(connection, owner, current, retained)
+            )
 
     @staticmethod
     def _matches_agent_claim(current: TaskSnapshot | None, revision: int, lease_id: UUID) -> bool:
@@ -3268,11 +5108,14 @@ class SqliteLilaStore:
         """Order a short local effect against concurrent cancellation or revocation."""
         owner = self._owner_key(principal_id)
         key = self._resource_key("agent_task", str(task_id), 36)
-        with closing(self._connect()) as connection:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             with connection:
                 current = self._read_agent_task(connection, owner, key)
-                yield self._matches_agent_claim(current, revision, lease_id)
+                yield (
+                    current is not None and self._matches_agent_claim(current, revision, lease_id)
+                    and self._agent_plan_lesson_is_current(connection, owner, current, retained)
+                )
 
     async def cancel_agent_task(self, principal_id: str, task_id: UUID, expected_revision: int) -> TaskSnapshot:
         return await self.mutate_agent_task(
@@ -3383,7 +5226,7 @@ class SqliteLilaStore:
         return self._continuity_context_key(owner, record.value.kind)
 
     def _read_inference_records(
-        self, connection: sqlite3.Connection, owner: str,
+        self, connection: sqlite3.Connection, owner: str, retained: RevocationVerification | None,
     ) -> tuple[ContinuityRevision, ...]:
         records = []
         for kind, limit in (("checkpoint", 1), ("goal", 16), ("decision", 16), ("self_model_fact", 16)):
@@ -3402,7 +5245,7 @@ class SqliteLilaStore:
                 record = self._decode_continuity_revision(owner, *row)
                 fact = record.value
                 if isinstance(fact, SelfModelFact) and fact.status == "evidence_backed":
-                    if not self._has_procedural_support(connection, owner, fact):
+                    if not self._has_procedural_support(connection, owner, fact, retained):
                         record = record.model_copy(update={"value": fact.model_copy(update={"status": "unknown"})})
                 records.append(record)
         return tuple(records)
@@ -3415,7 +5258,7 @@ class SqliteLilaStore:
 
     def _load_self_model_sync(self, owner: str, runtime: RuntimeSelfModel) -> SelfModelSnapshot:
         self._get_identity_sync(owner, None)
-        with closing(self._connect()) as connection:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
             connection.execute("BEGIN")
             identity = self._read_identity(connection, owner)
             if identity is None:
@@ -3427,7 +5270,7 @@ class SqliteLilaStore:
             return SelfModelSnapshot(
                 identity=identity,
                 character_profile=self._decode_character_profile(owner, *row) if row else LilaCharacterProfile(),
-                records=self._read_inference_records(connection, owner),
+                records=self._read_inference_records(connection, owner, retained),
                 runtime=runtime,
             )
 
@@ -3490,7 +5333,7 @@ class SqliteLilaStore:
     ) -> tuple[ContinuityRevision, ...]:
         records = []
         recorded_at_ms = time.time_ns() // 1_000_000
-        with closing(self._connect()) as connection:
+        with self._retained_revocation_view(owner) as retained, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             with connection:
                 previous = {
@@ -3530,7 +5373,7 @@ class SqliteLilaStore:
                     )
                     self._write_continuity_revision(connection, owner, record)
                     records.append(record)
-                self._validate_continuity_links(connection, owner, records)
+                self._validate_continuity_links(connection, owner, records, retained)
         return tuple(records)
 
     def _write_continuity_revision(
@@ -3625,12 +5468,14 @@ class SqliteLilaStore:
                 raise ContinuityConflict("Continuity evidence must reference this owner's committed history")
 
     def _has_procedural_support(
-        self, connection: sqlite3.Connection, owner: str, fact: SelfModelFact,
+        self, connection: sqlite3.Connection, owner: str, fact: SelfModelFact, retained: RevocationVerification | None,
     ) -> bool:
         # A low-risk promotion corroborates a procedural statement already present
         # in active long-term memory. It grants no permissions or runtime abilities.
         if fact.domain not in ("procedure", "skill") or not fact.evidence:
             return False
+        if fact.chat_lesson is not None:
+            return self._has_chat_lesson_procedural_support(connection, owner, fact, retained)
         now = time.time_ns() // 1_000_000
         for memory_id in fact.memory_ids:
             key = self._resource_key("memory", memory_id, 128)
@@ -3650,8 +5495,36 @@ class SqliteLilaStore:
                 return True
         return False
 
+    def _has_chat_lesson_procedural_support(
+        self, connection: sqlite3.Connection, owner: str, fact: SelfModelFact, retained: RevocationVerification | None,
+    ) -> bool:
+        reference = fact.chat_lesson
+        if (
+            reference is None or fact.domain != "procedure" or fact.statement != CHAT_FORMAT_PROCEDURE_STATEMENT
+            or fact.memory_ids or not self._lesson_is_available(connection, retained, "chat", reference.lesson_id)
+        ):
+            return False
+        lesson_key = self._resource_key("chat_lesson", reference.scope, 96)
+        lesson = self._read_chat_lesson(connection, owner, lesson_key)
+        if (
+            lesson is None or lesson.status != "validated" or lesson.revision != reference.revision
+            or lesson.lesson_id != reference.lesson_id
+            or not self._chat_lesson_sources_available(connection, owner, lesson, retained)
+        ):
+            return False
+        for evidence in fact.evidence:
+            conversation = self._resource_key("conversation", evidence.conversation_id, 128)
+            observation = self._read_chat_lesson_observation(connection, owner, conversation, evidence.sequence)
+            if (
+                observation is None or not observation.observed_matches_format
+                or observation.lesson_id != reference.lesson_id or observation.revision != reference.revision
+            ):
+                return False
+        return True
+
     def _validate_continuity_links(
         self, connection: sqlite3.Connection, owner: str, records: Sequence[ContinuityRevision],
+        retained: RevocationVerification | None,
     ) -> None:
         if not self._checkpoint_links_are_active(connection, owner):
             raise ContinuityConflict("Checkpoint refers to a goal that is not active")
@@ -3659,7 +5532,7 @@ class SqliteLilaStore:
             if isinstance(record.value, (Decision, SelfModelFact)):
                 self._validate_continuity_evidence(connection, owner, record.value.evidence)
             if isinstance(record.value, SelfModelFact) and record.value.status == "evidence_backed":
-                if not self._has_procedural_support(connection, owner, record.value):
+                if not self._has_procedural_support(connection, owner, record.value, retained):
                     raise ContinuityConflict("Self-model procedure requires matching active evidence")
             if isinstance(record.value, Goal):
                 references = record.value.dependencies

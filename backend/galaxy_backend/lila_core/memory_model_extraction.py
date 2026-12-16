@@ -27,9 +27,15 @@ class _QuotedObservation(BaseModel):
 
 
 class LocalModelMemoryExtractor:
-    def __init__(self, client: httpx.AsyncClient, config: OpenAICompatibleConfig) -> None:
+    def __init__(self, client: httpx.AsyncClient, config: OpenAICompatibleConfig, *, structured_output: bool = False) -> None:
         if not config.permits_retrieved_memory:
             raise ValueError("Lila memory extraction requires a loopback endpoint")
+        self._response_schema = {
+            "type": "object",
+            "properties": {"quote": {"type": ["string", "null"]}},
+            "required": ["quote"],
+            "additionalProperties": False,
+        } if structured_output else None
         self._adapter = OpenAICompatibleModelAdapter(
             client, replace(config, system_prompt=_EXTRACTION_PROMPT),
         )
@@ -40,6 +46,7 @@ class LocalModelMemoryExtractor:
             return None
         response = await self._adapter.generate_non_streaming(AssembledContext(
             conversation_id="memory-extraction",
+            task_response_schema=self._response_schema,
             messages=(ConversationMessage(role="user", content=bounded),),
         ))
         try:

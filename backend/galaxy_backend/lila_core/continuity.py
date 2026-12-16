@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .chat_lessons import ChatLessonReference
 from .contracts import LilaCharacterProfile
 from .identity import IdentityAttributes, IdentityRevision
 from .memory import MemoryEvidence, MemoryId
@@ -24,6 +25,7 @@ class SelfModelFact(ContinuityValue):
     status: Literal["owner_reported", "hypothesis", "evidence_backed", "unknown"]
     memory_ids: tuple[MemoryId, ...] = Field(default=(), max_length=8)
     evidence: tuple[MemoryEvidence, ...] = Field(default=(), max_length=8)
+    chat_lesson: ChatLessonReference | None = None
 
 
 class Goal(ContinuityValue):

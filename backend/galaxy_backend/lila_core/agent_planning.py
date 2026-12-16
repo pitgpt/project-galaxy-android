@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator
 
-from .agent_tasks import AgentContract, AgentGoal, TaskKey, TaskText
+from .agent_tasks import AgentContract, AgentGoal, PlanningLessonRef, TaskKey, TaskText
 
 
 class PlanRejected(ValueError):
@@ -74,6 +74,8 @@ class AgentPlan(AgentPlanProposal):
     plan_id: UUID
     revision: int = Field(ge=1, le=3)
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    planning_lesson: PlanningLessonRef | None = None
+    recovery_generation: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -107,9 +109,19 @@ TOOL_CONTRACTS = MappingProxyType({
 
 
 def _digest(goal: AgentGoal, plan: AgentPlan) -> str:
+    goal_data = goal.model_dump(mode="json")
+    for requirement in goal_data["evidence"]:
+        # Preserve digest compatibility for existing plans and grants.
+        if requirement["expected_git_commit"] is None:
+            del requirement["expected_git_commit"]
+    plan_data = plan.model_dump(mode="json", exclude={"digest"})
+    if plan.planning_lesson is None:
+        del plan_data["planning_lesson"]
+    if plan.recovery_generation is None:
+        del plan_data["recovery_generation"]
     payload = {
-        "goal": goal.model_dump(mode="json"),
-        "plan": plan.model_dump(mode="json", exclude={"digest"}),
+        "goal": goal_data,
+        "plan": plan_data,
     }
     return hashlib.sha256(json.dumps(
         payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False,
@@ -118,6 +130,8 @@ def _digest(goal: AgentGoal, plan: AgentPlan) -> str:
 
 def validate_plan(
     goal: AgentGoal, proposal: AgentPlanProposal, *, revision: int, plan_id: UUID | None = None,
+    planning_lesson: PlanningLessonRef | None = None,
+    recovery_generation: UUID | None = None,
 ) -> AgentPlan:
     if not 1 <= revision <= 3 or len(proposal.steps) > goal.budget.steps:
         raise PlanRejected("Plan exceeds its step or revision budget")
@@ -164,7 +178,7 @@ def validate_plan(
         raise PlanRejected("Plan exceeds the owner's time or output budget")
     plan = AgentPlan(
         plan_id=plan_id or uuid4(), revision=revision, steps=proposal.steps,
-        digest="0" * 64,
+        digest="0" * 64, planning_lesson=planning_lesson, recovery_generation=recovery_generation,
     )
     return plan.model_copy(update={"digest": _digest(goal, plan)}, deep=True)
 
@@ -197,6 +211,9 @@ class PolicyGate:
 
     def stop(self) -> None:
         self._stopped.set()
+
+    def workspace_binding(self, owner: str, workspace: str | None) -> str | None:
+        return self._owner_workspaces.get(owner, {}).get(workspace) if workspace is not None else None
 
     def is_stopped(self) -> bool:
         if self._stopped.is_set() or self._stop_file is None:

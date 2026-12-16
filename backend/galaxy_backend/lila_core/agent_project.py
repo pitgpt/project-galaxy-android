@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from io import BytesIO
 from pathlib import Path
 from threading import Thread
@@ -16,6 +17,7 @@ from zipfile import ZipFile, ZipInfo
 
 from pydantic import ValidationError
 
+from .agent_git import verify_project_revision
 from .agent_planning import WorkspacePath
 from .agent_workspace import ToolNotApplied, ToolRejected, WorkspaceObservation, _posix_target, _windows_target
 
@@ -80,7 +82,9 @@ else:
 """
 
 
-def project_snapshot(root: Path, stop_requested: Callable[[], bool] | None = None) -> bytes:
+def project_snapshot(
+    root: Path, stop_requested: Callable[[], bool] | None = None, *, expected_git_commit: str | None = None,
+) -> bytes:
     """Build a bounded, reproducible archive using workspace confinement on every read."""
     if not root.is_absolute() or len(root.parts) < 2 or ".." in root.parts:
         raise ToolRejected("A bounded local project root is required")
@@ -121,6 +125,8 @@ def project_snapshot(root: Path, stop_requested: Callable[[], bool] | None = Non
         raise ToolRejected("Project cannot be copied safely") from None
     if not files:
         raise ToolRejected("Project snapshot is empty")
+    if expected_git_commit is not None:
+        verify_project_revision(root, expected_git_commit, files)
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         for name, data in sorted(files.items()):
@@ -137,6 +143,7 @@ class DockerProjectRunner:
 
     def run(
         self, tool: str, snapshot: bytes, *, timeout: float, stop_requested: Callable[[], bool] | None = None,
+        dispatch_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> WorkspaceObservation:
         if tool not in _TOOLS or not self._binary.is_file() or len(snapshot) > 2200000:
             raise ToolNotApplied("Isolated project tool is unavailable")
@@ -151,16 +158,24 @@ class DockerProjectRunner:
             def control(*args, cleanup=False):
                 duration = max(0.01, min(5, deadline - time.monotonic())) if not cleanup else 5
                 try:
-                    proc = subprocess.run(
-                        [*cli, *args], env=env, cwd=config, timeout=duration, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
+                    with ExitStack() as stack:
+                        guard = dispatch_guard if args[0] == "create" and not cleanup else nullcontext
+                        with guard():
+                            proc = stack.enter_context(subprocess.Popen(
+                                [*cli, *args], env=env, cwd=config, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                            ))
+                        try:
+                            stdout, _ = proc.communicate(timeout=duration)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
                 except (OSError, subprocess.TimeoutExpired):
                     raise ToolRejected("Local project isolation service did not respond") from None
-                if proc.returncode or len(proc.stdout) > 1024:
+                if proc.returncode or len(stdout) > 1024:
                     raise ToolRejected("Local project isolation service refused the request")
                 try:
-                    return proc.stdout.decode("ascii").strip()
+                    return stdout.decode("ascii").strip()
                 except UnicodeError:
                     raise ToolRejected("Local project isolation returned an invalid receipt") from None
 
@@ -190,7 +205,7 @@ class DockerProjectRunner:
                 if scope not in {f"none|true|65534:65534|false|{mount}|{self.image_id}"
                                  for mount in ("", "tmpfs:/scratch;")}:
                     raise ToolRejected("Container failed isolation verification")
-                _attach(cli, env, config, container, snapshot, deadline, stop_requested)
+                _attach(cli, env, config, container, snapshot, deadline, stop_requested, dispatch_guard)
                 result = control(
                     "container", "inspect", "--format",
                     "{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{if .State.Error}}error{{end}}",
@@ -225,16 +240,18 @@ class DockerProjectRunner:
         )
 
 
-def _attach(cli, env, cwd, container, snapshot, deadline, stop_requested):
+def _attach(cli, env, cwd, container, snapshot, deadline, stop_requested, dispatch_guard):
     if stop_requested and stop_requested():
         raise ToolNotApplied("Project operation stopped")
     failed_input = []
     try:
-        with subprocess.Popen(
-            [*cli, "start", "--attach", "--interactive", container], env=env, cwd=cwd,
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        ) as process:
+        with ExitStack() as stack:
+            with dispatch_guard():
+                process = stack.enter_context(subprocess.Popen(
+                    [*cli, "start", "--attach", "--interactive", container], env=env, cwd=cwd,
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ))
             def feed():
                 try:
                     with process.stdin as stream:

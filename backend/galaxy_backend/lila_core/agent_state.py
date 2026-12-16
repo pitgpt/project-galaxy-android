@@ -6,13 +6,32 @@ from uuid import UUID
 from pydantic import Field
 
 from .agent_planning import AgentPlan, StepGrant
-from .agent_tasks import AgentContract, AgentGoal, TASK_TRANSITIONS, TaskConflict, TaskKey, TaskState
-from .agent_workspace import WorkspaceObservation
+from .agent_tasks import (
+    AgentContract, AgentGoal, PROJECT_CHECKS, TASK_TRANSITIONS, TaskConflict, TaskEvidenceRequirement, TaskKey,
+    TaskState,
+)
+from .agent_workspace import GitInfo, WorkspaceObservation
 
 
 class StepCheckpoint(AgentContract):
     step_id: TaskKey
     observation: WorkspaceObservation
+
+
+def observation_matches_requirement(requirement: TaskEvidenceRequirement, observation: WorkspaceObservation) -> bool:
+    if requirement.check in PROJECT_CHECKS:
+        return observation.exit_code == 0 and (
+            requirement.expected_git_commit is None or observation.project_git_commit == requirement.expected_git_commit
+        )
+    if requirement.check == "exit_zero":
+        return observation.exit_code == 0
+    if requirement.check == "created_empty_file":
+        return observation.created
+    if requirement.check == "sha256" and requirement.expected_sha256 is not None:
+        return observation.sha256 == requirement.expected_sha256
+    if requirement.expected_git_commit is not None:
+        return isinstance(observation.git, GitInfo) and observation.git.head == requirement.expected_git_commit
+    return True
 
 
 class TaskView(AgentContract):
@@ -60,13 +79,7 @@ class TaskSnapshot(TaskView):
         for requirement in self.goal.evidence:
             if not any(
                 requirement.path == step.arguments.path and requirement.check == step.verification
-                and (requirement.check not in {"exit_zero", "project_build", "project_tests"}
-                     or checkpoint.observation.exit_code == 0)
-                and (requirement.check != "created_empty_file" or checkpoint.observation.created)
-                and (
-                    requirement.check != "sha256" or requirement.expected_sha256 is None
-                    or requirement.expected_sha256 == checkpoint.observation.sha256
-                )
+                and observation_matches_requirement(requirement, checkpoint.observation)
                 for step, checkpoint in zip(self.plan.steps, self.checkpoints, strict=True)
             ):
                 return False

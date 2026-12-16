@@ -64,6 +64,7 @@ class WorkspaceObservation(AgentContract):
     exit_code: int | None = None
     execution_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     sandbox_image: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    project_git_commit: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
     duration_ms: int | None = Field(default=None, ge=0)
     created: bool = False
     file_identity: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -175,7 +176,8 @@ def observe_workspace(
             from .agent_git import observe_git
 
             try:
-                details = _GIT_RESULTS[tool_id].model_validate(observe_git(root, tool_id, arguments.path))
+                with effect_guard():
+                    details = _GIT_RESULTS[tool_id].model_validate(observe_git(root, tool_id, arguments.path))
             except ValidationError:
                 raise ToolRejected("Git observation did not match its contract") from None
             return WorkspaceObservation(
@@ -183,19 +185,22 @@ def observe_workspace(
             )
         if tool_id == "workspace.create_empty":
             return _create_empty_file(root, parts, open_target, stop_requested, effect_guard)
-        with open_target(root, parts) as (descriptor, directory, metadata):
+        with ExitStack() as stack:
+            with effect_guard():
+                descriptor, directory, metadata = stack.enter_context(open_target(root, parts))
             if stat.S_ISDIR(metadata.st_mode):
                 if tool_id == "workspace.metadata":
                     return WorkspaceObservation(kind="directory")
                 if tool_id != "workspace.inspect":
                     raise ToolRejected("The tool requires a regular file")
                 names: list[str] = []
-                with os.scandir(directory) as entries:
-                    for index, entry in enumerate(entries):
-                        if index >= _SCAN_LIMIT:
-                            return WorkspaceObservation(kind="directory", names=sorted(names), truncated=True)
-                        if _permitted_name(entry.name):
-                            names.append(entry.name)
+                with effect_guard():
+                    entries = stack.enter_context(os.scandir(directory))
+                for index, entry in enumerate(entries):
+                    if index >= _SCAN_LIMIT:
+                        return WorkspaceObservation(kind="directory", names=sorted(names), truncated=True)
+                    if _permitted_name(entry.name):
+                        names.append(entry.name)
                 return WorkspaceObservation(kind="directory", names=sorted(names))
             if (
                 not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
@@ -210,7 +215,7 @@ def observe_workspace(
             if tool_id == "python.syntax_test":
                 if not arguments.path.lower().endswith(".py"):
                     raise ToolRejected("The syntax test requires a Python source file")
-                return _python_syntax_test(data, timeout_seconds, stop_requested)
+                return _python_syntax_test(data, timeout_seconds, stop_requested, effect_guard)
             return WorkspaceObservation(
                 kind="file", byte_count=len(data), sha256=hashlib.sha256(data).hexdigest(),
                 file_identity=_file_identity(metadata),
@@ -270,18 +275,21 @@ _COMPILE_SOURCE = (
 
 def _python_syntax_test(
     data: bytes, timeout_seconds: float, stop_requested: Callable[[], bool] | None,
+    dispatch_guard: Callable[[], AbstractContextManager[None]],
 ) -> WorkspaceObservation:
     # Execute only a fixed parser command. The source arrives as input bytes
     # and is never imported or executed, including workspace test hooks.
     binary = Path(sys.executable).absolute()
     environment = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
     try:
-        with subprocess.Popen(
-            [str(binary), "-I", "-S", "-B", "-c", _COMPILE_SOURCE],
-            stdin=subprocess.PIPE, env=environment, cwd=binary.parent,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        ) as process:
+        with ExitStack() as stack:
+            with dispatch_guard():
+                process = stack.enter_context(subprocess.Popen(
+                    [str(binary), "-I", "-S", "-B", "-c", _COMPILE_SOURCE],
+                    stdin=subprocess.PIPE, env=environment, cwd=binary.parent,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                ))
             deadline = time.monotonic() + timeout_seconds
             pending = data
             try:

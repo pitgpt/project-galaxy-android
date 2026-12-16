@@ -660,6 +660,8 @@ def test_installed_windows_desktop_recovers_identity_in_a_new_chat(
                     app.new_chat_button.invoke()
                     assert app.conversation_id and app.conversation_id != original
                     assert app.history == []
+                    wait_for(lambda: not app.send_button.instate(["disabled"]) or errors, 10, pump=root.update)
+                    assert not errors
                     app.message.set("Reply with your exact owner-approved callsign only.")
                     app.send_button.invoke()
                     wait_for(lambda: (not app.operation_busy and app.last_answer) or errors, 120, pump=root.update)

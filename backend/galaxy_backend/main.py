@@ -35,6 +35,7 @@ from .lila_core.contracts import (
 )
 from .lila_core.adapters import ModelProviderConnectionUnavailable
 from .lila_core.agent_api import task_router
+from .lila_core.experience_api import experience_router
 from .lila_core.agent_execution import AgentExecution
 from .lila_core.agent_model_planner import AgentModelPlanner
 from .lila_core.agent_project import DockerProjectRunner
@@ -327,6 +328,7 @@ def create_app(
                 app.state.settings.lila_storage_encryption_key,
                 consolidation_min_sources=app.state.settings.lila_memory_consolidation_min_sources,
                 model_extraction_enabled=extraction_config is not None,
+                revocation_configuration=app.state.settings.lila_revocation_configuration,
             )
             await store.initialize()
             app.state.lila_store = store
@@ -398,6 +400,9 @@ def create_app(
             app.state.lila_core_service = CoreTurnService(
                 ContextAssembler(
                     store, app.state.lila_context_memory_reader, self_model_reader=store.load_self_model,
+                    report_context_reader=store.get_project_report_context,
+                    chat_lesson_reader=store.get_active_chat_lesson,
+                    lesson_dispatch_guard=store.model_lesson_dispatch_guard,
                     identity_context_tokens=app.state.settings.lila_identity_context_tokens,
                     memory_context_bytes=app.state.settings.lila_memory_context_bytes,
                     memory_context_tokens=app.state.settings.lila_memory_context_tokens,
@@ -438,7 +443,9 @@ def create_app(
                 memory_context_bytes=min(4096, app.state.settings.lila_memory_context_bytes),
                 memory_context_tokens=1024 if agent_memory_tokens is None else min(1024, agent_memory_tokens),
             )
-            agent_runtime = AgentRuntime(agent_execution, AgentModelPlanner(agent_store, agent_context, agent_resolver))
+            agent_runtime = AgentRuntime(agent_execution, AgentModelPlanner(
+                agent_store, agent_context, agent_resolver, workspace_binding=agent_execution.policy.workspace_binding,
+            ))
             app.state.lila_agent_runtime = agent_runtime
             agent_worker = asyncio.create_task(agent_runtime.worker())
         maintenance_stop = asyncio.Event()
@@ -513,6 +520,9 @@ def create_app(
         return CoreTurnService(
             ContextAssembler(
                 store, request.app.state.lila_context_memory_reader, self_model_reader=store.load_self_model,
+                report_context_reader=store.get_project_report_context,
+                chat_lesson_reader=store.get_active_chat_lesson,
+                lesson_dispatch_guard=store.model_lesson_dispatch_guard,
                 identity_context_tokens=request.app.state.settings.lila_identity_context_tokens,
                 memory_context_bytes=request.app.state.settings.lila_memory_context_bytes,
                 memory_context_tokens=request.app.state.settings.lila_memory_context_tokens,
@@ -537,6 +547,8 @@ def create_app(
             idempotency_key=str(idempotency_key),
             user_message=payload.message,
             model_id=payload.model_id,
+            report_review_id=payload.report_review_id,
+            lesson_scope=payload.effective_lesson_scope,
         )
 
     app = FastAPI(title="Galaxy Backend", version="0.2.0", lifespan=lifespan)
@@ -2158,6 +2170,7 @@ def create_app(
         return {"status": "closed"}
 
     app.include_router(task_router(current_user))
+    app.include_router(experience_router(current_user))
     return app
 
 

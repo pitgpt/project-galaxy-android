@@ -355,7 +355,9 @@ def _head_entry(objects: _Objects, tree: bytes | None, parts: list[str]) -> tupl
     return None
 
 
-def _head_paths(objects: _Objects, tree: bytes | None) -> tuple[dict[str, tuple[int, bytes]], bool]:
+def _head_paths(
+    objects: _Objects, tree: bytes | None, *, require_all: bool = False,
+) -> tuple[dict[str, tuple[int, bytes]], bool]:
     if tree is None:
         return {}, False
     result: dict[str, tuple[int, bytes]] = {}
@@ -369,6 +371,7 @@ def _head_paths(objects: _Objects, tree: bytes | None) -> tuple[dict[str, tuple[
                 return result, True
             path = prefix + name
             if not _allowed_path(path):
+                _require(not require_all)
                 continue
             if mode == 0o40000:
                 pending.append((path + "/", child))
@@ -543,3 +546,26 @@ def observe_git(root: Path, tool_id: str, relative_path: str) -> dict:
             return result
     except (OSError, UnicodeError, IndexError, struct.error, zlib.error):
         raise ToolRejected("Git data could not be inspected within the workspace bounds") from None
+
+
+def verify_project_revision(root: Path, commit: str, files: dict[str, bytes]) -> None:
+    """Bind the captured input bytes to the complete supported tree of the current commit."""
+    _require(_SHA1.fullmatch(commit.encode("ascii")) is not None)
+    reader = _Reader(root)
+    try:
+        with reader.target(_GIT) as (_, _, metadata):
+            _require(stat.S_ISDIR(metadata.st_mode))
+            head, _ = _head(reader)
+            if head != bytes.fromhex(commit):
+                raise ToolRejected("Current Git HEAD does not match the requested project commit")
+            objects = _Objects(reader)
+            paths, incomplete = _head_paths(objects, _tree(objects, head), require_all=True)
+            if incomplete or paths.keys() != files.keys() or any(
+                mode not in _REGULAR_MODES or objects.read(blob, b"blob") != files[path]
+                for path, (mode, blob) in paths.items()
+            ):
+                raise ToolRejected("Captured project inputs do not match the requested Git commit")
+            if _head(reader)[0] != head:
+                raise ToolRejected("Git HEAD changed while verifying project inputs")
+    except (OSError, UnicodeError, IndexError, struct.error, zlib.error):
+        raise ToolRejected("Project revision could not be verified within the workspace bounds") from None

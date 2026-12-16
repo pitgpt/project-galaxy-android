@@ -39,8 +39,57 @@ async def test_successful_read_with_wrong_owner_digest_cannot_complete(tmp_path)
     assert task.state is TaskState.VERIFYING
     result = await executor.run_next("owner", task.task_id)
     assert result.state is TaskState.FAILED and result.error_code == "verification"
+    reopened = SqliteLilaStore(tmp_path / "store.sqlite3", b"v" * 32)
+    experiences = await reopened.list_experiences("owner")
+    assert len(experiences) == 1
+    experience = experiences[0]
+    assert experience.source_id == result.task_id
+    assert experience.source_revision == result.revision
+    assert experience.identity_id == result.identity_id
+    assert experience.assessment == "discrepancy"
+    assert experience.checks[0].expected_sha256 == "0" * 64
+    assert experience.checks[0].observed_sha256 == result.checkpoints[0].observation.sha256
+    assert experience.checks[0].assessment == "mismatch"
+    assert not await reopened.list_experiences("another-owner")
+    backup = tmp_path / "backup.sqlite3"
+    await reopened.backup_to(backup)
+    assert await SqliteLilaStore(backup, b"v" * 32).list_experiences("owner") == experiences
 
 KEY = b"\x31" * 32
+
+
+def test_experience_api_exposes_only_authenticated_owner_outcomes(tmp_path):
+    store = SqliteLilaStore(tmp_path / "core.sqlite3", KEY)
+
+    async def record():
+        goal = AgentGoal(objective="Review a fixture", deliverables=["Review"], acceptance=["Review returned"])
+        task = await store.create_agent_task("user-a", "review", goal)
+        return await store.cancel_agent_task("user-a", task.task_id, task.revision)
+
+    outcome = asyncio.run(record())
+    app = create_app(
+        settings=make_settings(), authenticator=FakeAuthenticator(),
+        http_client=FakeHttpClient(), lila_store=store,
+    )
+    with TestClient(app) as client:
+        path = "/v1/lila/experiences"
+        assert client.get(path).status_code == 401
+        response = client.get(path, headers={"Authorization": "Bearer user-a-token"})
+        assert response.status_code == 200
+        assert [(item["source_id"], item["assessment"]) for item in response.json()] == [
+            (str(outcome.task_id), "inconclusive"),
+        ]
+        other = client.get(path, headers={"Authorization": "Bearer user-b-token"})
+        assert other.status_code == 200
+        assert other.json() == []
+        reflection = f"{path}/{response.json()[0]['experience_id']}/reflection"
+        assert client.get(reflection, headers={"Authorization": "Bearer user-a-token"}).status_code == 404
+        assert client.post(reflection, headers={"Authorization": "Bearer user-b-token"}).status_code == 404
+        first = client.post(reflection, headers={"Authorization": "Bearer user-a-token"})
+        assert first.status_code == 200
+        assert first.json()["findings"] == ["missing_verification", "cause_unconfirmed"]
+        second = client.post(reflection, headers={"Authorization": "Bearer user-a-token"})
+        assert second.json() == first.json()
 
 
 def test_goal_forbids_client_owned_identity_and_permissions():
@@ -88,7 +137,7 @@ async def test_task_revisions_survive_backup_and_are_owner_scoped(tmp_path):
     assert current.goal == goal
     assert await store.list_agent_tasks("owner") == (current,)
     assert await store.list_agent_task_events("owner", a.task_id, after=1) == (current,)
-    assert await asyncio.to_thread(store.backup_existing_to, backup) == 18
+    assert await asyncio.to_thread(store.backup_existing_to, backup) == SqliteLilaStore._SCHEMA_VERSION
     assert await SqliteLilaStore(backup, KEY).get_agent_task("owner", a.task_id) == current
     with closing(sqlite3.connect(backup)) as connection:
         rows = connection.execute("SELECT ciphertext FROM lila_agent_task_revisions").fetchall()

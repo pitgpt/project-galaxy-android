@@ -171,6 +171,9 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(json.loads(request.data), {"conversation_id": conversation_id, "message": "Hi"})
         self.assertEqual(deltas, ["Hello ", "world"])
         self.assertEqual(result["text"], "Hello world")
+        client.stream_turn(conversation_id, "Hi", key, deltas.append, report_review_id=key, lesson_scope="updates")
+        self.assertEqual(json.loads(captured["request"].data)["report_review_id"], key)
+        self.assertEqual(json.loads(captured["request"].data)["lesson_scope"], "updates")
 
     def test_sse_rejects_malformed_json_and_oversized_lines(self):
         with self.assertRaises(LilaApiError):

@@ -1,5 +1,6 @@
 """Windows Desktop acceptance against a disposable authenticated Core server."""
 
+import asyncio
 import gc
 import hashlib
 import json
@@ -16,8 +17,10 @@ import pytest
 import uvicorn
 
 from galaxy_backend.local_auth import LocalTokenStore
+from galaxy_backend.lila_core.sqlite_store import SqliteLilaStore
 from galaxy_backend.main import create_app
 from test_lila_core_api import make_settings
+from test_lila_core_configured_local_provider_e2e import loopback_only
 
 
 MODEL = os.getenv("LILA_AGENT_LIVE_MODEL")
@@ -34,7 +37,7 @@ def _wait(predicate, seconds, *, pump=lambda: None, description):
 
 
 @pytest.mark.skipif(os.name != "nt" or not MODEL, reason="Requires Windows Tk and a real loopback Lila model")
-def test_windows_desktop_reviews_and_verifies_a_real_task(tmp_path, monkeypatch):
+def test_windows_desktop_reviews_and_verifies_a_real_task(tmp_path, monkeypatch, loopback_only):
     import tkinter as tk
 
     source = Path(__file__).resolve().parents[2] / "desktop" / "lila_windows"
@@ -126,17 +129,91 @@ def test_windows_desktop_reviews_and_verifies_a_real_task(tmp_path, monkeypatch)
                   pump=root.update, description="task restored after reopening Desktop panel")
             assert at("completed")
 
-            app.message.set("Reply with a short greeting.")
+            tasks.reports_button.invoke()
+            review_window = tasks.report_dialog
+            expected_commit = "1234567890abcdef1234567890abcdef12345678"
+            review_window.commit.set(expected_commit)
+            review_window._select()
+            _wait(lambda: review_window.review is not None, 10, pump=root.update,
+                  description="report review in Desktop")
+            assert review_window.review["assessment"] == "no_eligible"
+            assert "Подходящего проверенного отчёта нет" in review_window.details.get("1.0", "end")
+            review_window.attach_button.invoke()
+            assert app.report_review_id == review_window.review["review_id"]
+            app.message.set("Using only the historical test report review, reply with the exact requested commit hash.")
             app.send_button.invoke()
             _wait(lambda: (not app.operation_busy and app.last_answer) or errors, 45,
                   pump=root.update, description="ordinary Desktop chat")
-            assert not errors and app.last_answer
+            assert not errors and expected_commit in app.last_answer
             history = app.client.get_history(app.conversation_id)
             assert history[-1]["role"] == "assistant" and history[-1]["content"] == app.last_answer
+
+            store = SqliteLilaStore(tmp_path / "core.sqlite3", b"m" * 32)
+            for prompt, answer in (
+                ("Fixture progress?", "First line.\nSecond line."),
+                ("Please use one line in this scope.", "Understood."),
+            ):
+                asyncio.run(store.append_turn(
+                    principal_id="desktop-fixture", conversation_id=app.conversation_id,
+                    user_message=prompt, assistant_message=answer,
+                ))
+            lessons_history = app.client.get_history(app.conversation_id)
+            first_answer, correction = lessons_history[-3]["sequence"], lessons_history[-2]["sequence"]
+            tasks.chat_lessons_button.invoke()
+            lessons = tasks.chat_lesson_dialog
+            _wait(lambda: lessons.answers and not tasks._busy, 10, pump=root.update,
+                  description="chat corrections in staged Desktop")
+            lessons.scope.set("fixture-updates")
+            lessons.answer_box.set(next(label for label, sequence in lessons.answers.items() if sequence == first_answer))
+            lessons.correction_box.set(next(
+                label for label, sequence in lessons.corrections.items() if sequence == correction
+            ))
+            lessons.create_button.invoke()
+            _wait(lambda: lessons.lesson and lessons.lesson["status"] == "candidate", 10,
+                  pump=root.update, description="recorded lesson candidate")
+            lessons.confirm_button.invoke()
+            _wait(lambda: lessons.lesson["status"] == "validated", 10, pump=root.update,
+                  description="owner-approved chat lesson")
+            lessons.attach_button.invoke()
+            assert app.lesson_scope == "fixture-updates"
+            app.message.set("Reply with a short greeting.")
+            app.send_button.invoke()
+            _wait(lambda: (not app.operation_busy and "урок, ревизия" in app.status.get()) or errors, 45,
+                  pump=root.update, description="persisted chat lesson observation")
+            assert not errors
+            last_sequence = app.client.get_history(app.conversation_id)[-1]["sequence"]
+            observation = asyncio.run(store.get_chat_lesson_observation(
+                "desktop-fixture", app.conversation_id, last_sequence,
+            ))
+            assert observation and observation.revision == lessons.lesson["revision"]
+            second_model = os.getenv("LILA_AGENT_LIVE_SECOND_MODEL")
+            if second_model:
+                assert second_model != MODEL
+                assert app.client.get_history(app.conversation_id)[-1]["model_id"] == MODEL
+                provider = next(item for item in app.providers if item["model_id"] == second_model)
+                app.model_choice.set(desktop._provider_label(provider))
+                app._select_model()
+                lessons.attach_button.invoke()
+                assert app.lesson_scope == "fixture-updates"
+                app.message.set("Reply with a short farewell.")
+                app.send_button.invoke()
+                _wait(lambda: (not app.operation_busy and "урок, ревизия" in app.status.get()) or errors, 90,
+                      pump=root.update, description="same lesson after switching the Desktop model")
+                assert not errors
+                second_reply = app.client.get_history(app.conversation_id)[-1]
+                assert second_reply["sequence"] > last_sequence and second_reply["model_id"] == second_model
+                switched = asyncio.run(store.get_chat_lesson_observation(
+                    "desktop-fixture", app.conversation_id, second_reply["sequence"],
+                ))
+                assert switched and (switched.lesson_id, switched.revision) == (observation.lesson_id, observation.revision)
+            lessons.revoke_button.invoke()
+            _wait(lambda: lessons.lesson["status"] == "deactivated", 10, pump=root.update,
+                  description="revoked Desktop chat lesson")
+            assert str(lessons.attach_button["state"]) == "disabled"
         finally:
             if root is not None:
                 root.destroy()
-                app = tasks = dialog = windows = root = None
+                app = tasks = dialog = windows = review_window = lessons = root = None
                 gc.collect()
             server.should_exit = True
             thread.join(timeout=10)

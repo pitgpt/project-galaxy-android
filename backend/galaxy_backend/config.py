@@ -11,6 +11,7 @@ from .lila_core.context import (
     MAX_IDENTITY_CONTEXT_TOKENS,
 )
 from .lila_core.openai_compatible import DEFAULT_LILA_SYSTEM_PROMPT
+from .lila_core.revocation_service_state import RevocationServiceConfiguration
 
 
 def _read_secret_setting(name: str, *, max_bytes: int) -> tuple[str | None, bool]:
@@ -56,6 +57,16 @@ def read_lila_storage_key() -> tuple[bytes | None, bool]:
     return key, file_requested
 
 
+def read_lila_revocation_configuration() -> RevocationServiceConfiguration | None:
+    directory = os.getenv("LILA_REVOCATION_STATE_DIR")
+    installation_id = os.getenv("LILA_REVOCATION_INSTALLATION_ID")
+    if not directory and not installation_id:
+        return None
+    if not directory or not installation_id:
+        raise RuntimeError("Set both LILA_REVOCATION_STATE_DIR and LILA_REVOCATION_INSTALLATION_ID")
+    return RevocationServiceConfiguration(Path(directory), installation_id)
+
+
 @dataclass(frozen=True)
 class Settings:
     # Realtime/voice credentials are optional so a local-only Lila deployment
@@ -87,6 +98,7 @@ class Settings:
     lila_agent_container_image_id: str | None = None
     lila_database_path: str | None = None
     lila_storage_encryption_key: bytes | None = field(default=None, repr=False)
+    lila_revocation_configuration: RevocationServiceConfiguration | None = None
     lila_system_prompt: str = DEFAULT_LILA_SYSTEM_PROMPT
     lila_local_auth_database_path: str | None = None
     lila_local_reasoning_off_model_id: str | None = None
@@ -327,6 +339,7 @@ class Settings:
             lila_agent_container_image_id=os.getenv("LILA_AGENT_CONTAINER_IMAGE_ID") or None,
             lila_database_path=lila_database_path,
             lila_storage_encryption_key=lila_storage_encryption_key,
+            lila_revocation_configuration=read_lila_revocation_configuration(),
             lila_system_prompt=lila_system_prompt,
             lila_memory_context_bytes=memory_context_bytes,
             lila_memory_context_tokens=memory_token_budget,

@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_serializer, model_validator
+
+from .chat_lessons import ChatLessonObservation, ResponseFormat
 
 
 Emotion = Literal[
@@ -43,6 +45,16 @@ class CoreTurnRequest(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=12_000)
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    report_review_id: UUID | None = None
+    lesson_scope: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]{1,96}$")
+    explicit_response_format: ResponseFormat | None = Field(
+        default=None,
+        description="Format already specified in this turn's message. Suppresses response-format lessons.",
+    )
+
+    @property
+    def effective_lesson_scope(self) -> str | None:
+        return self.lesson_scope if self.explicit_response_format is None else None
 
     @field_validator("message")
     @classmethod
@@ -101,6 +113,14 @@ class CoreTurnResponse(BaseModel):
     avatar_events: list[AvatarEvent] = Field(default_factory=list)
     provider_id: str | None = Field(default=None, min_length=1, max_length=64)
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    chat_lesson_observation: ChatLessonObservation | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_missing_observation(self, serialize):
+        response = serialize(self)
+        if self.chat_lesson_observation is None:
+            response.pop("chat_lesson_observation", None)
+        return response
 
 
 

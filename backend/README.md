@@ -121,6 +121,20 @@ are removed from the copy, and queued extraction cannot recreate the same
 excluded record. With a schema-11 or newer exclusion ledger, recovery also
 carries forward the exclusions for the associated conversation turns.
 
+### REF-01 lesson recovery on the enrolled Windows installation
+
+Set `LILA_REVOCATION_STATE_DIR` to an existing protected service directory outside the Core database and backup directories. Set `LILA_REVOCATION_INSTALLATION_ID` to the stable ID of that installation. Use the same values for Core and its maintenance commands. Keep this directory and the installation configuration outside the restore set.
+
+During a maintenance window with Core stopped, enroll each owner from the verified live database. Use the authenticated Core owner ID. The `recover` subcommand replays a durable revocation intent after an interrupted write.
+
+```powershell
+python -m galaxy_backend.lila_core.ref01_maintenance enroll "C:\LilaData\lila.sqlite3" OWNER_ID
+python -m galaxy_backend.lila_core.create_backup "C:\LilaData\lila.sqlite3" "C:\LilaBackups\lila.sqlite3" --ref01-owner OWNER_ID
+python -m galaxy_backend.lila_core.verify_backup "C:\LilaBackups\lila.sqlite3" --restore-to "C:\LilaRecovery\lila.sqlite3" --ref01-owner OWNER_ID
+```
+
+Keep the `.ref01.json` binding alongside the backup file. Request owner activation only on the enrolled installation with continuously retained service state. A missing or mismatched binding or authority leaves the staged lessons quarantined. For a known move or full-machine rollback, stage the restore without `--ref01-owner`. That copy remains quarantined while ordinary history stays available.
+
 Deleting a memory excludes its recorded source turns from future model context,
 including the paired replies and references preserved in revisions. Original
 messages remain visible in the owner's conversation history. Both the inference

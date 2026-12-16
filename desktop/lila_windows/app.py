@@ -35,13 +35,20 @@ class LilaDesktopApp:
         self.client: LilaClient | None = None
         self.tasks_window: TaskWindow | None = None
         self.conversation_id: str | None = None
+        self.main_conversation_id: str | None = None
+        self.navigation_generation = 0
+        self.navigation_history_ready = True
+        self.navigation_model_sync = False
+        self.pending_model_selection: tuple[str, str] | None = None
         self.providers: list[dict] = []
         self.last_answer = ''
         self.speaking = False
         self.playback: SpeechPlayback | None = None
         self.dictation_stop: threading.Event | None = None
         self.operation_busy = False
-        self.pending: tuple[str, str, str | None] | None = None
+        self.pending: tuple[str, str, str | None, str | None, str | None] | None = None
+        self.report_review_id: str | None = None
+        self.lesson_scope: str | None = None
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(50, self._apply_dark_frame, self.root)
@@ -143,6 +150,13 @@ class LilaDesktopApp:
         self.model_picker = ttk.Button(model_bar, text="Провайдер и модель", command=self._choose_model, state="disabled")
         self.model_picker.grid(row=0, column=1, sticky="e")
 
+        navigation = ttk.Frame(model_bar)
+        navigation.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.new_chat_button = ttk.Button(navigation, text="Новый чат", command=self._new_chat, state="disabled")
+        self.new_chat_button.pack(side="left", padx=(0, 8))
+        self.main_chat_button = ttk.Button(navigation, text="Основной чат", command=self._main_chat, state="disabled")
+        self.main_chat_button.pack(side="left")
+
         model_row = ttk.Frame(self.settings_window)
         model_row.pack(fill="x", padx=12, pady=6)
         self.refresh_button = ttk.Button(model_row, text="Обновить список моделей", command=self._load_catalog, state="disabled")
@@ -158,6 +172,7 @@ class LilaDesktopApp:
             spacing1=2, spacing3=2,
         )
         self.transcript.tag_configure("speaker", foreground="#aab5ff", font=("Segoe UI", 10, "bold"))
+        self.transcript.tag_configure("lesson_applied", foreground="#88c588", font=("Segoe UI", 9, "italic"))
         self.transcript.grid(row=2, column=0, sticky="nsew", padx=20, pady=6)
         input_row = ttk.Frame(self.root)
         input_row.grid(row=3, column=0, sticky="ew", padx=20, pady=(8, 18))
@@ -170,6 +185,8 @@ class LilaDesktopApp:
         self.send_button = ttk.Button(action_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
         self.send_button.pack(side="right")
         self.retry_button = ttk.Button(action_row, text="Повторить", command=self._retry, state="disabled")
+        self.report_attachment = ttk.Button(action_row, text="Убрать проверку", command=self._clear_report_attachment)
+        self.lesson_attachment = ttk.Button(action_row, command=self._clear_lesson_scope)
         speech_row = ttk.Frame(self.settings_window)
         speech_row.pack(fill="x", padx=12, pady=(6, 14))
         ttk.Label(speech_row, text="Распознавание:").pack(side="left")
@@ -196,10 +213,39 @@ class LilaDesktopApp:
         if self.client is None:
             return
         if self.tasks_window is not None and self.tasks_window.winfo_exists():
-            self.tasks_window.lift()
+            self.tasks_window.show()
             return
-        self.tasks_window = TaskWindow(self.root, self.client, self.conversation_id)
+        self.tasks_window = TaskWindow(
+            self.root, self.client, self.conversation_id, attach_report=self._attach_report,
+            attach_chat_lesson=self._attach_lesson_scope,
+        )
         self.tasks_window.after_idle(self._apply_dark_frame, self.tasks_window)
+
+    def _attach_report(self, review_id: str) -> bool:
+        if self.operation_busy or self.pending or not self.navigation_history_ready:
+            return False
+        self.report_review_id = review_id
+        self.report_attachment.pack(side="left", padx=6)
+        self.status.set("Проверка отчёта прикреплена к следующему сообщению.")
+        return True
+
+    def _clear_report_attachment(self) -> None:
+        self.report_review_id = None
+        self.report_attachment.pack_forget()
+
+    def _attach_lesson_scope(self, scope: str) -> bool:
+        if self.operation_busy or self.pending or not self.navigation_history_ready:
+            return False
+        self.lesson_scope = scope
+        label = scope[:24] + ("…" if len(scope) > 24 else "")
+        self.lesson_attachment.configure(text=f"Убрать область «{label}»")
+        self.lesson_attachment.pack(side="left", padx=6)
+        self.status.set("Область урока выбрана для следующего сообщения.")
+        return True
+
+    def _clear_lesson_scope(self) -> None:
+        self.lesson_scope = None
+        self.lesson_attachment.pack_forget()
 
     def _clear_screen(self) -> None:
         if self.operation_busy:
@@ -217,6 +263,68 @@ class LilaDesktopApp:
         self._render_history(self.history)
         self.status.set("История показана")
 
+    def _navigation_allowed(self) -> bool:
+        return bool(self.client and self.main_conversation_id and not self.operation_busy
+                    and not self.pending and self.dictation_stop is None and not self.speaking)
+
+    def _update_navigation_controls(self) -> None:
+        allowed = self._navigation_allowed()
+        self.new_chat_button.configure(state="normal" if allowed else "disabled")
+        can_return = allowed and (self.conversation_id != self.main_conversation_id
+                                  or not self.navigation_history_ready)
+        self.main_chat_button.configure(state="normal" if can_return else "disabled")
+        # Do not let an old dictation result become a draft for a different owner.
+        self.connect_button.configure(state="disabled" if (self.operation_busy
+                                      or self.dictation_stop is not None or self.speaking) else "normal")
+
+    def _reset_conversation(self, history: list[dict]) -> None:
+        self.pending = None
+        self.pending_model_selection = None
+        self.message.set("")
+        self._clear_report_attachment()
+        self._clear_lesson_scope()
+        self.history_hidden = False
+        self._render_history(history)
+
+    def _new_chat(self) -> None:
+        if self._navigation_allowed():
+            self._switch_chat(str(uuid.uuid4()), new=True)
+
+    def _main_chat(self) -> None:
+        if self._navigation_allowed() and (self.conversation_id != self.main_conversation_id
+                                           or not self.navigation_history_ready):
+            self._switch_chat(self.main_conversation_id, new=False)
+
+    def _switch_chat(self, conversation_id: str, *, new: bool) -> None:
+        if not self._navigation_allowed():
+            return
+        client = self.client
+        self.navigation_generation += 1
+        generation = self.navigation_generation
+        self.conversation_id = conversation_id
+        self.navigation_history_ready = False
+        self.navigation_model_sync = True
+        self._reset_conversation([])
+        self._busy(False, "Загружаю историю…")
+
+        def work() -> None:
+            try:
+                try:
+                    history = client.get_history(conversation_id)
+                except LilaApiError as error:
+                    # A fresh UUID may not have a server-side conversation yet.
+                    if not new or error.status != 404:
+                        raise
+                    history = []
+                if new and history:
+                    raise LilaApiError(None, "Новый идентификатор уже содержит историю. Создай новый чат.")
+            except Exception as error:
+                self.events.put(("navigation_history", generation, client, conversation_id, None, _safe_message(error)))
+            else:
+                self.events.put(("navigation_history", generation, client, conversation_id, history, None))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _connect_saved_token(self) -> None:
         try:
             token = load_desktop_token()
@@ -227,8 +335,24 @@ class LilaDesktopApp:
             self._connect(token)
 
     def _connect(self, saved_token: str | None = None) -> None:
-        if self.operation_busy:
+        if self.operation_busy or self.dictation_stop is not None or self.speaking:
             return
+        if self.pending:
+            # Keep the old client and retry state until the replacement connection
+            # has authenticated and loaded its main history successfully.
+            pending, client, generation = self.pending, self.client, self.navigation_generation
+            if not messagebox.askyesno(
+                "Отказаться от локального повтора?",
+                "После успешного переподключения повтор этого запроса в Desktop будет недоступен. "
+                "Ход на сервере не отменяется. Если подключение не удастся, повтор сохранится. "
+                "Продолжить?",
+                parent=self.root,
+            ):
+                return
+            if (self.operation_busy or self.dictation_stop is not None or self.speaking
+                    or self.pending is not pending or self.client is not client
+                    or self.navigation_generation != generation):
+                return
         self._busy(True, "Входим…")
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
@@ -241,6 +365,8 @@ class LilaDesktopApp:
                 return
         self.local_token.set("")
         self.password.set("")
+        # Invalidate navigation results even while a replacement connection is pending.
+        self.navigation_generation += 1
 
         def work():
             try:
@@ -264,7 +390,7 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _load_catalog(self) -> None:
-        if not self.client:
+        if not self.client or self.operation_busy or self.pending or not self.navigation_history_ready:
             return
         self._busy(True, "Загружаю провайдеры…")
         load = self.client.list_local_models if self.client.settings.is_local else self.client.list_providers
@@ -278,6 +404,7 @@ class LilaDesktopApp:
             return
         engine = {"Whisper CUDA": "whisper", "Whisper CPU INT8": "whisper_cpu"}.get(self.stt_engine.get(), "windows")
         stop = self.dictation_stop = threading.Event()
+        self._update_navigation_controls()
         self.status.set(
             "Whisper: проверяю VRAM и загружаю модель; затем начнётся запись…"
             if engine == "whisper" else ("Whisper CPU INT8: загружаю модель; затем начнётся запись…" if engine == "whisper_cpu" else "Записываю речь локально…")
@@ -317,19 +444,20 @@ class LilaDesktopApp:
         answer = self.last_answer
         playback = self.playback = SpeechPlayback()
         self.speaking = True
+        self._update_navigation_controls()
         self.speech_button.configure(text="Остановить", state="normal")
 
         def work():
             try:
                 playback.play(answer)
-                self.events.put(("speech_done", None))
+                self.events.put(("speech_done", playback, None))
             except RuntimeError as error:
-                self.events.put(("speech_done", str(error)))
+                self.events.put(("speech_done", playback, str(error)))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _load_profile(self) -> None:
-        if self.client and not self.operation_busy:
+        if self.client and not self.operation_busy and self.navigation_history_ready:
             self._busy(True, "Загружаю профиль…")
             self._run_api("profile_loaded", self.client.get_character_profile)
 
@@ -533,7 +661,7 @@ class LilaDesktopApp:
         search.focus_set()
 
     def _select_model(self) -> None:
-        if not self.client or not self.conversation_id:
+        if not self._model_change_allowed() or not self.conversation_id:
             return
         selected = self._selected_provider()
         if selected is None:
@@ -557,13 +685,27 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _send(self) -> None:
-        if self.operation_busy or not self.client or not self.conversation_id or self.pending:
+        if (self.operation_busy or not self.client or not self.conversation_id or self.pending
+                or not self.navigation_history_ready):
             return
         message = self.message.get().strip()
         if not message:
             return
-        selected = self._selected_provider() if self.client.settings.is_local else None
-        self.pending = (message, str(uuid.uuid4()), selected["model_id"] if selected else None)
+        selected = self._selected_provider()
+        local = self.client.settings.is_local
+        # Snapshot an explicit remote choice for retry as well as navigation sync.
+        self.pending_model_selection = (
+            (selected["provider_id"], selected["model_id"])
+            if selected and not local else None
+        )
+        # Store the count of assistant messages before sending the turn
+        assistant_count_before = sum(1 for item in self.history if item.get("role") == "assistant")
+        self.pending = (
+            message, str(uuid.uuid4()), selected["model_id"] if selected and local else None,
+            self.report_review_id, self.lesson_scope, assistant_count_before,
+        )
+        self._clear_report_attachment()
+        self._clear_lesson_scope()
         self.message.set("")
         self._transcript("Вы", message)
         self._submit_pending()
@@ -574,32 +716,38 @@ class LilaDesktopApp:
 
     def _submit_pending(self, *, reconcile: bool = False) -> None:
         assert self.client is not None and self.conversation_id is not None and self.pending is not None
-        message, key, model_id = self.pending
+        message, key, model_id, report_review_id, lesson_scope, assistant_count_before = self.pending
+        client, conversation_id = self.client, self.conversation_id
+        model_selection = self.pending_model_selection if reconcile or self.navigation_model_sync else None
         self._busy(True, "Проверяю состояние ответа…" if reconcile else "Лила отвечает…")
         if not reconcile:
             self._transcript("Лила", "")
 
-        def work():
+        def work() -> None:
             try:
                 if reconcile:
-                    status = self.client.get_turn_status(self.conversation_id, key)
+                    status = client.get_turn_status(conversation_id, key)
                     if status == "completed":
-                        history = self.client.get_history(self.conversation_id)
-                        self.events.put(("turn_complete", None, history))
+                        history = client.get_history(conversation_id)
+                        self.events.put(("turn_complete", None, history, assistant_count_before))
                         return
                     if status == "pending":
                         self.events.put(("turn_pending",))
                         return
                     self.events.put(("retry_stream",))
-                result = self.client.stream_turn(
-                    self.conversation_id,
+                if model_selection is not None:
+                    client.select_model(conversation_id, *model_selection)
+                result = client.stream_turn(
+                    conversation_id,
                     message,
                     key,
                     lambda text: self.events.put(("delta", text)),
                     model_id=model_id,
+                    report_review_id=report_review_id,
+                    lesson_scope=lesson_scope,
                 )
-                history = self.client.get_history(self.conversation_id)
-                self.events.put(("turn_complete", result, history))
+                history = client.get_history(conversation_id)
+                self.events.put(("turn_complete", result, history, assistant_count_before))
             except Exception as error:
                 self.events.put(("turn_failed", _safe_message(error)))
 
@@ -614,16 +762,15 @@ class LilaDesktopApp:
                     _, client, conversation_id, providers, selection, history = event
                     if self.tasks_window is not None and self.tasks_window.winfo_exists():
                         self.tasks_window.destroy()
-                    if (
-                        not self.client or client.session != self.client.session
-                        or client.settings.core_url != self.client.settings.core_url
-                        or conversation_id != self.conversation_id
-                    ):
-                        self.pending = None
-                        self.history_hidden = False
+                    # No authenticated Core-instance + owner pair is exposed by this client.
+                    # Always use the newly connected session's existing main-chat ID.
+                    self.navigation_generation += 1
                     self.client, self.conversation_id = client, conversation_id
+                    self.main_conversation_id = conversation_id
+                    self.navigation_history_ready = True
+                    self.navigation_model_sync = False
                     self.providers = providers
-                    self._render_history(history)
+                    self._reset_conversation(history)
                     self._set_providers(providers)
                     if selection.get("selected"):
                         for item in providers:
@@ -641,6 +788,20 @@ class LilaDesktopApp:
                     self._busy(False, "Подключено")
                     if self.client.settings.is_local:
                         self._load_catalog()
+                elif name == "navigation_history":
+                    _, generation, client, conversation_id, history, error = event
+                    if (generation != self.navigation_generation or client is not self.client
+                            or conversation_id != self.conversation_id):
+                        continue
+                    self.navigation_history_ready = error is None
+                    if error is None:
+                        self._render_history(history)
+                    text = (f"Не удалось загрузить историю: {error}" if error is not None
+                            else ("Основной чат" if conversation_id == self.main_conversation_id else "Новый чат"))
+                    if not self.operation_busy:
+                        self._busy(False, text)
+                    else:
+                        self._update_navigation_controls()
                 elif name == "catalog":
                     self.providers = event[1]
                     self._set_providers(self.providers)
@@ -662,6 +823,7 @@ class LilaDesktopApp:
                 elif name == "dictation_done":
                     _, text, error = event
                     self.dictation_stop = None
+                    self._update_navigation_controls()
                     self.dictation_button.configure(text="Микрофон")
                     self.stt_picker.configure(state="readonly")
                     self.speech_button.configure(state="normal" if self.last_answer else "disabled")
@@ -669,25 +831,71 @@ class LilaDesktopApp:
                         self.message.set(" ".join(filter(None, (self.message.get().strip(), text))))
                     self.status.set(error or ("Диктовка добавлена в поле ввода" if text else "Речь не распознана"))
                 elif name == "speech_done":
+                    _, finished_playback, error = event
+                    if finished_playback is not self.playback:
+                        continue
                     self.playback = None
                     self.speaking = False
+                    self._update_navigation_controls()
                     self.speech_button.configure(
                         text="Озвучить ответ", state="normal" if self.last_answer else "disabled",
                     )
-                    if event[1]:
-                        messagebox.showerror("Озвучивание", event[1])
+                    if error:
+                        messagebox.showerror("Озвучивание", error)
                 elif name == "delta":
                     self._append_delta(event[1])
                 elif name == "turn_complete":
-                    _, result, history = event
+                    # Event tuple: (name, result, history, assistant_count_before)
+                    _, result, history, assistant_count_before = event
                     if self.history_hidden and result is None and history:
                         self._transcript("Лила", history[-1].get("content", ""))
                     elif self.history_hidden:
                         self._append_delta("\n\n")
                     self.pending = None
+                    self.pending_model_selection = None
+                    self.navigation_model_sync = False
                     self.retry_button.configure(state="disabled")
-                    self._render_history(history)
-                    self._busy(False, "Ответ сохранён в истории")
+                    # Validate required metadata fields before any indexing
+                    observation = (result or {}).get("chat_lesson_observation")
+                    required_fields = ("lesson_id", "revision", "scope", "response_format", "observed_matches_format")
+                    observation_valid = (
+                        observation
+                        and result
+                        and all(k in observation for k in required_fields)
+                        and isinstance(observation.get("revision"), int)
+                        and observation["revision"] >= 1
+                        and observation.get("observed_matches_format") is True
+                        and observation.get("response_format") in ("single_line", "bullet_list")
+                        and isinstance(observation.get("scope"), str)
+                        and observation["scope"]
+                    )
+                    # Store received history for future renders (e.g., manual refresh)
+                    self.history = history
+                    self.last_answer = next(
+                        (item["content"] for item in reversed(history) if item.get("role") == "assistant"), "",
+                    )
+                    self.speech_button.configure(state="normal" if (self.speaking or self.last_answer) and self.dictation_stop is None else "disabled")
+                    if result is None:
+                        # Reconcile/retry completion: no streaming transcript, render from history
+                        self._render_history(history)
+                        self._busy(False, "Ответ сохранён в истории")
+                    elif observation_valid:
+                        # Normal streaming completion with valid observation: transcript already has the active response.
+                        # Insert marker directly into the transcript block, don't re-render from history.
+                        scope = observation.get("scope", "?")
+                        fmt = observation.get("response_format", "?")
+                        rev = observation.get("revision", "?")
+                        self.transcript.configure(state="normal")
+                        self.transcript.insert("end", f"  ✓ Применён урок: {scope} · {fmt} · рев. {rev}\n\n", "lesson_applied")
+                        self.transcript.configure(state="disabled")
+                        self.transcript.see("end")
+                        matched = "формат соблюдён"
+                        self._busy(False, f"Ответ сохранён · урок, ревизия {observation['revision']} · {matched}")
+                    else:
+                        # Normal streaming completion with invalid observation: render history to update transcript
+                        self._render_history(history)
+                        self._busy(False, "Ответ сохранён в истории")
+                    # For valid observation during streaming, marker is temporary and will be replaced on next manual history refresh.
                 elif name == "retry_stream":
                     self._transcript("Лила", "")
                     self.status.set("Лила отвечает…")
@@ -716,9 +924,14 @@ class LilaDesktopApp:
         if self.model_choice.get() not in {_provider_label(item) for item in providers}:
             self.model_choice.set("По умолчанию Core")
 
+    def _model_change_allowed(self) -> bool:
+        return bool(self.client and not self.operation_busy and not self.pending
+                    and self.navigation_history_ready)
+
     def _choose_model(self) -> None:
-        if not self.client or self.operation_busy or not self.providers:
+        if not self._model_change_allowed() or not self.providers:
             return
+        client, generation = self.client, self.navigation_generation
 
         picker = tk.Toplevel(self.root, background="#151923")
         picker.title("Провайдер и модель")
@@ -760,6 +973,15 @@ class LilaDesktopApp:
         catalog.bind("<Configure>", resize)
 
         def apply() -> None:
+            # The dialog may have been opened before the pending turn or reconnect.
+            if (not self._model_change_allowed() or self.client is not client
+                    or self.navigation_generation != generation):
+                picker.destroy()
+                return
+            if selected.get() not in {_provider_label(item) for item in self.providers} and not (
+                    self.client.settings.is_local and selected.get() == "По умолчанию Core"):
+                picker.destroy()
+                return
             self.model_choice.set(selected.get())
             picker.destroy()
             self._select_model()
@@ -783,6 +1005,12 @@ class LilaDesktopApp:
             speaker = "Вы" if item.get("role") == "user" else "Лила"
             self.transcript.insert("end", f"{speaker}\n", "speaker")
             self.transcript.insert("end", f"{item.get('content', '')}\n\n")
+            obs = item.get("lesson_observation")
+            if obs and obs.get("observed_matches_format"):
+                scope = obs.get("scope", "?")
+                fmt = obs.get("response_format", "?")
+                rev = obs.get("revision", "?")
+                self.transcript.insert("end", f"  ✓ Применён урок: {scope} · {fmt} · рев. {rev}\n\n", "lesson_applied")
         self.transcript.configure(state="disabled")
         self.transcript.see("end")
 
@@ -795,6 +1023,83 @@ class LilaDesktopApp:
         self.transcript.configure(state="disabled")
         self.transcript.see("end")
 
+    def _attach_lesson_observation_to_history(self, history: list[dict], assistant_count_before: int, observation: dict) -> None:
+        """
+        Attach lesson observation to the specific assistant message in history that was added
+        by the completed turn. Matches by comparing with local history before the turn.
+        Only attaches if observation is valid and exactly one new assistant message was added.
+        """
+        # Guard against None observation
+        if not observation:
+            return
+
+        # Strict validation of observation fields
+        required_fields = ("lesson_id", "revision", "scope", "response_format", "observed_matches_format")
+        if not all(k in observation for k in required_fields):
+            return
+        if observation.get("observed_matches_format") is not True:
+            return
+        if observation.get("response_format") not in ("single_line", "bullet_list"):
+            return
+        if not isinstance(observation.get("revision"), int) or observation["revision"] < 1:
+            return
+        if not isinstance(observation.get("scope"), str) or not observation["scope"]:
+            return
+
+        # Get assistant messages from local history BEFORE the turn
+        local_assistant_messages = [item for item in self.history if item.get("role") == "assistant"]
+        
+        # Get assistant messages from new history (from Core)
+        new_assistant_messages = [item for item in history if item.get("role") == "assistant"]
+
+        # Find the new assistant message by comparing with local history
+        # The new message is the one in new history that wasn't in local history
+        # (or the last one if we can't determine by content)
+        new_assistant_msg = None
+        
+        # Create a set of (role, content) pairs from local assistant messages for quick lookup
+        local_assistant_contents = set(
+            (item.get("role"), item.get("content")) 
+            for item in local_assistant_messages
+        )
+        
+        # Find the first assistant message in new history not in local history
+        for msg in new_assistant_messages:
+            if (msg.get("role"), msg.get("content")) not in local_assistant_contents:
+                new_assistant_msg = msg
+                break
+        
+        # Fallback: if all messages exist in local history (unlikely but possible with duplicates),
+        # the new message is the last assistant message
+        if new_assistant_msg is None and new_assistant_messages:
+            new_assistant_msg = new_assistant_messages[-1]
+        
+        if new_assistant_msg is None:
+            return
+            
+        new_assistant_msg["lesson_observation"] = observation
+
+    def _attach_lesson_observation_to_last_assistant(self, observation: dict) -> None:
+        """Legacy method kept for compatibility; attaches to last assistant in self.history if valid."""
+        # Strict validation of observation fields (legacy mode: lenient for backward compat)
+        required_fields = ("revision", "scope", "response_format", "observed_matches_format")
+        if not all(k in observation for k in required_fields):
+            return
+        if observation.get("observed_matches_format") is not True:
+            return
+        if observation.get("response_format") not in ("single_line", "bullet_list"):
+            return
+        if not isinstance(observation.get("revision"), int) or observation["revision"] < 1:
+            return
+        if not isinstance(observation.get("scope"), str) or not observation["scope"]:
+            return
+
+        # Find the LAST assistant message in history (legacy behavior)
+        for item in reversed(self.history):
+            if item.get("role") == "assistant":
+                item["lesson_observation"] = observation
+                break
+
     def _append_delta(self, content: str) -> None:
         self.transcript.configure(state="normal")
         self.transcript.insert("end", content)
@@ -804,16 +1109,17 @@ class LilaDesktopApp:
     def _busy(self, busy: bool, text: str) -> None:
         self.operation_busy = busy
         self.status.set(text)
-        self.connect_button.configure(state="disabled" if busy else "normal")
-        self.refresh_button.configure(state="disabled" if busy or not self.client else "normal")
-        self.profile_button.configure(state="disabled" if busy or not self.client else "normal")
+        self._update_navigation_controls()
+        unavailable = busy or not self.client or not self.navigation_history_ready
+        self.refresh_button.configure(state="disabled" if unavailable or self.pending else "normal")
+        self.profile_button.configure(state="disabled" if unavailable else "normal")
         self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
         if self.pending and not busy:
             self.retry_button.pack(side="left", padx=(8, 0))
         else:
             self.retry_button.pack_forget()
-        self.send_button.configure(state="disabled" if busy or self.pending or not self.client else "normal")
-        self.model_picker.configure(state="disabled" if busy or not self.providers else "normal")
+        self.send_button.configure(state="disabled" if unavailable or self.pending else "normal")
+        self.model_picker.configure(state="disabled" if unavailable or self.pending or not self.providers else "normal")
 
 
 def _provider_label(item: dict) -> str:

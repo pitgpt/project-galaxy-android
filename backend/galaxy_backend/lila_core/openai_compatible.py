@@ -20,6 +20,7 @@ import httpx
 
 from .context import AssembledContext
 from .contracts import CoreTurnResponse
+from .model_dispatch_guard import stream_model_request
 from .adapters import (
     ModelAdapterContractError,
     ModelProviderRejected,
@@ -44,6 +45,19 @@ DEFAULT_LILA_SYSTEM_PROMPT = (
     "does not establish the fact, say you do not know it and honor the user's requested "
     "format for an unknown answer."
 )
+
+
+class EmptyAssistantResponse(ModelAdapterContractError):
+    """The provider completed the response without visible assistant text."""
+
+    def __init__(self, finish_reason: object = None) -> None:
+        self.finish_reason = (
+            finish_reason
+            if isinstance(finish_reason, str)
+            and finish_reason in {"stop", "length", "content_filter", "tool_calls", "function_call"}
+            else None
+        )
+        super().__init__("The configured Lila model provider returned no assistant text")
 
 
 class ModelProviderUnavailable(RuntimeError):
@@ -393,8 +407,9 @@ class OpenAICompatibleModelAdapter:
         try:
             async with (
                 asyncio.timeout(timeout),
-                self._http_client.stream(
-                    "POST", self._endpoint, json=body, headers=headers, timeout=timeout, follow_redirects=False,
+                stream_model_request(
+                    self._http_client, self._endpoint, body, headers, timeout,
+                    context.model_dispatch_guard if self._config.permits_retrieved_memory else None,
                 ) as response,
             ):
                 response.raise_for_status()
@@ -474,12 +489,15 @@ class OpenAICompatibleModelAdapter:
         try:
             payload = json.loads(response_body)
             choices = payload["choices"]
-            message = choices[0]["message"]
+            choice = choices[0]
+            message = choice["message"]
             content = message["content"]
         except (KeyError, IndexError, TypeError, ValueError):
             raise ModelAdapterContractError(
                 "The configured Lila model provider returned an unsupported response"
             ) from None
+        if content is None or (isinstance(content, str) and not content.strip()):
+            raise EmptyAssistantResponse(choice.get("finish_reason"))
         if not isinstance(content, str):
             raise ModelAdapterContractError(
                 "The configured Lila model provider returned no assistant text"
@@ -499,9 +517,10 @@ class OpenAICompatibleModelAdapter:
         received_bytes = 0
         received_chars = 0
         completed = False
+        finish_reason = None
 
         async def accept_event() -> None:
-            nonlocal completed, received_chars
+            nonlocal completed, finish_reason, received_chars
             if not event_data or completed:
                 event_data.clear()
                 return
@@ -524,12 +543,16 @@ class OpenAICompatibleModelAdapter:
             if not choices:
                 return
             try:
-                delta = choices[0].get("delta", {})
+                choice = choices[0]
+                delta = choice.get("delta", {})
                 fragment = delta.get("content")
             except (AttributeError, IndexError, TypeError):
                 raise ModelAdapterContractError(
                     "The configured Lila model provider returned an unsupported stream event"
                 ) from None
+            reason = choice.get("finish_reason")
+            if reason is not None:
+                finish_reason = reason
             if fragment is None:
                 return
             if not isinstance(fragment, str):
@@ -584,7 +607,5 @@ class OpenAICompatibleModelAdapter:
             )
         content = "".join(output)
         if not content.strip():
-            raise ModelAdapterContractError(
-                "The configured Lila model provider returned no assistant text"
-            )
+            raise EmptyAssistantResponse(finish_reason)
         return content

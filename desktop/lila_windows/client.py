@@ -18,6 +18,7 @@ MAX_JSON_BYTES = 1_048_576
 MAX_SSE_LINE_BYTES = 262_144
 CHARACTER_ID = "galaxy.default"
 TASKS_ROUTE = "/v1/lila/tasks"
+REPORTS_ROUTE = "/v1/lila/experiences/test-receipts"
 TASK_PAGE_SIZE = 20
 
 
@@ -298,6 +299,88 @@ class LilaClient:
         request = self._api_request("POST", f"{_task_path(task_id)}/{action}", {"revision": revision})
         return _task_snapshot(self._read_json(request), task_id)
 
+    def select_project_report(self, workspace: str, task_ids: list[str], commit: str) -> dict:
+        _report_workspace(workspace)
+        if not 1 <= len(task_ids) <= 16 or not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise ValueError("Укажи от 1 до 16 задач и полный хеш Git-коммита.")
+        request = self._api_request("POST", f"{REPORTS_ROUTE}/select", {
+            "workspace_id": workspace, "task_ids": [str(uuid.UUID(value)) for value in task_ids],
+            "requested_commit": commit,
+        })
+        review = _report_review(self._read_json(request))
+        if review["request"]["workspace_id"] != workspace or review["request"]["requested_commit"] != commit:
+            raise LilaApiError(None, "Core вернул проверку для другого коммита или области.")
+        return review
+
+    def get_project_report_review(self, review_id: str) -> dict:
+        identity = str(uuid.UUID(review_id))
+        review = _report_review(self._read_json(self._api_request("GET", f"{REPORTS_ROUTE}/reviews/{identity}")))
+        if review["review_id"] != identity:
+            raise LilaApiError(None, "Core вернул другую проверку.")
+        return review
+
+    def record_project_report_review(self, request: dict) -> dict:
+        review = self._read_json(self._api_request("POST", f"{REPORTS_ROUTE}/reviews", request))
+        return _report_review(review)
+
+    def get_project_report_lesson(self, workspace: str) -> dict:
+        path = f"{REPORTS_ROUTE}/lessons/{_report_workspace(workspace)}"
+        return _report_lesson(self._read_json(self._api_request("GET", path)), workspace)
+
+    def get_project_report_outcomes(self, workspace: str) -> dict:
+        path = f"{REPORTS_ROUTE}/outcomes/{_report_workspace(workspace)}"
+        result = self._read_json(self._api_request("GET", path))
+        if result.get("workspace_id") != workspace or not isinstance(result.get("mode_counts"), dict):
+            raise LilaApiError(None, "Core вернул некорректную сводку проверок.")
+        return result
+
+    def deactivate_project_report_lesson(self, workspace: str, revision: int) -> dict:
+        if type(revision) is not int or revision < 1:
+            raise ValueError("Обнови проверку перед отзывом урока.")
+        query = urllib.parse.urlencode({"revision": revision})
+        path = f"{REPORTS_ROUTE}/lessons/{_report_workspace(workspace)}/deactivate?{query}"
+        lesson = _report_lesson(self._read_json(self._api_request("POST", path)), workspace)
+        if lesson["status"] != "deactivated":
+            raise LilaApiError(None, "Core не подтвердил отзыв урока.")
+        return lesson
+
+    def get_chat_lesson(self, scope: str) -> dict:
+        return _chat_lesson(self._read_json(self._api_request("GET", _chat_lesson_path(scope))), scope)
+
+    def propose_chat_lesson_from_correction(
+        self, conversation_id: str, assistant_sequence: int, correction_sequence: int, scope: str, response_format: str,
+    ) -> dict:
+        path = _chat_lesson_path(scope)
+        if response_format not in {"single_line", "bullet_list"} or not 1 < assistant_sequence < correction_sequence:
+            raise ValueError("Выбери ответ Лилы, следующее исправление и формат урока.")
+        feedback = self._read_json(self._api_request("POST", "/v1/lila/experiences/chat-feedback", {
+            "conversation_id": conversation_id, "assistant_sequence": assistant_sequence,
+            "correction_sequence": correction_sequence, "verdict": "correction",
+        }))
+        try:
+            evidence = str(uuid.UUID(feedback["experience_id"]))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise LilaApiError(None, "Core вернул некорректный номер исправления.") from None
+        result = self._read_json(self._api_request("POST", f"{path}/evidence", {
+            "experience_id": evidence, "response_format": response_format,
+        }))
+        return _chat_lesson(result, scope)
+
+    def confirm_chat_lesson(self, scope: str, revision: int, response_format: str) -> dict:
+        if type(revision) is not int or revision < 1 or response_format not in {"single_line", "bullet_list"}:
+            raise ValueError("Выбери проверенный источник и формат.")
+        result = self._read_json(self._api_request("POST", f"{_chat_lesson_path(scope)}/confirm", {
+            "revision": revision, "response_format": response_format,
+        }))
+        return _chat_lesson(result, scope)
+
+    def deactivate_chat_lesson(self, scope: str, revision: int) -> dict:
+        if type(revision) is not int or revision < 1:
+            raise ValueError("Обнови урок перед отзывом.")
+        query = urllib.parse.urlencode({"revision": revision})
+        path = f"{_chat_lesson_path(scope)}/deactivate?{query}"
+        return _chat_lesson(self._read_json(self._api_request("POST", path)), scope)
+
     def list_providers(self) -> list[dict]:
         value = self._read_json(self._api_request("GET", "/v1/lila/providers"))
         providers = value.get("providers")
@@ -433,6 +516,8 @@ class LilaClient:
         on_delta: Callable[[str], None],
         *,
         model_id: str | None = None,
+        report_review_id: str | None = None,
+        lesson_scope: str | None = None,
     ) -> dict:
         try:
             parsed_key = uuid.UUID(idempotency_key)
@@ -443,6 +528,11 @@ class LilaClient:
         payload = {"conversation_id": conversation_id, "message": message}
         if model_id is not None:
             payload["model_id"] = model_id
+        if report_review_id is not None:
+            payload["report_review_id"] = str(uuid.UUID(report_review_id))
+        if lesson_scope is not None:
+            _chat_lesson_path(lesson_scope)
+            payload["lesson_scope"] = lesson_scope
         request = self._api_request("POST", "/v1/lila/turns/stream", payload)
         request.add_header("Accept", "text/event-stream")
         request.add_header("Idempotency-Key", idempotency_key)
@@ -475,6 +565,53 @@ class LilaClient:
 
 def _task_path(task_id: str) -> str:
     return f"{TASKS_ROUTE}/{uuid.UUID(task_id)}"
+
+
+def _report_workspace(workspace: str) -> str:
+    if not isinstance(workspace, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", workspace):
+        raise ValueError("Выбери рабочую область Core.")
+    return workspace
+
+
+def _chat_lesson_path(scope: str) -> str:
+    if not isinstance(scope, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", scope):
+        raise ValueError("Укажи название области латиницей, например project-notes.")
+    return f"/v1/lila/experiences/chat-lessons/{scope}"
+
+
+def _chat_lesson(value: dict, scope: str) -> dict:
+    revision = value.get("revision")
+    if (
+        value.get("scope") != scope or type(revision) is not int or revision < 1
+        or value.get("status") not in {"candidate", "validated", "disputed", "deactivated"}
+    ):
+        raise LilaApiError(None, "Core вернул некорректный статус урока чата.")
+    return value
+
+
+def _report_review(value: dict) -> dict:
+    request = value.get("request")
+    try:
+        uuid.UUID(value["review_id"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise LilaApiError(None, "Core вернул некорректный номер проверки.") from None
+    if (
+        not isinstance(request, dict) or not isinstance(request.get("workspace_id"), str)
+        or not isinstance(request.get("requested_commit"), str)
+        or not isinstance(value.get("assessment"), str)
+    ):
+        raise LilaApiError(None, "Core вернул некорректную проверку отчёта.")
+    return value
+
+
+def _report_lesson(value: dict, workspace: str) -> dict:
+    revision = value.get("revision")
+    if (
+        value.get("workspace_id") != workspace or type(revision) is not int or revision < 1
+        or value.get("status") not in {"validated", "deactivated"}
+    ):
+        raise LilaApiError(None, "Core вернул некорректный статус урока.")
+    return value
 
 
 def _task_snapshot(value, task_id: str | None = None) -> dict:

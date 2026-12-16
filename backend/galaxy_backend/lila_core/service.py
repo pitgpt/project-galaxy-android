@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from .adapters import ModelAdapter, ModelAdapterContractError, ModelProviderRejected
+from .chat_lessons import ChatLessonObservation, matches_response_format
 from .context import AssembledContext, ContextAssembler
 from .contracts import CoreTurnRequest, CoreTurnResponse
 from .continuity import RuntimeSelfModel
@@ -58,15 +59,23 @@ class CoreTurnService:
                 assistant_message=response.text,
                 provider_id=response.provider_id,
                 model_id=response.model_id,
+                **({"chat_lesson_observation": response.chat_lesson_observation}
+                   if response.chat_lesson_observation is not None else {}),
             )
             return response
 
+        lesson_binding = {
+            field: value for field, value in (
+                ("report_review_id", request.report_review_id), ("lesson_scope", request.effective_lesson_scope),
+            ) if value is not None
+        }
         cached_response = await self._history_writer.reserve_idempotent_turn(
             principal_id=principal_id,
             conversation_id=request.conversation_id,
             idempotency_key=idempotency_key,
             user_message=request.message,
             model_id=request.model_id,
+            **lesson_binding,
         )
         if cached_response is not None:
             if emit_delta is not None:
@@ -87,6 +96,7 @@ class CoreTurnService:
                     idempotency_key=idempotency_key,
                     user_message=request.message,
                     model_id=request.model_id,
+                    **lesson_binding,
                 )
             except Exception:
                 pass
@@ -105,6 +115,7 @@ class CoreTurnService:
                     idempotency_key=idempotency_key,
                     user_message=request.message,
                     model_id=request.model_id,
+                    **lesson_binding,
                 )
             except Exception:
                 pass
@@ -122,6 +133,7 @@ class CoreTurnService:
                     idempotency_key=idempotency_key,
                     user_message=request.message,
                     model_id=request.model_id,
+                    **lesson_binding,
                 )
             except Exception:
                 pass
@@ -134,6 +146,7 @@ class CoreTurnService:
             model_id=request.model_id,
             assistant_message=response.text,
             response=response,
+            **lesson_binding,
         )
         return response
 
@@ -179,6 +192,14 @@ class CoreTurnService:
             )
         if claims:
             response = response.model_copy(update={"text": render_verified_claims(response.text, claims)})
+        guide = context.chat_lesson_guide
+        observation = None
+        if guide is not None and getattr(adapter, "permits_local_task_planning", False):
+            observation = ChatLessonObservation(
+                **guide.model_dump(), observed_matches_format=matches_response_format(response.text, guide.response_format),
+            )
+        if observation is not None or response.chat_lesson_observation is not None:
+            response = response.model_copy(update={"chat_lesson_observation": observation})
         if emit_delta is not None and (claims or not callable(stream)):
             await emit_delta(response.text)
         return response

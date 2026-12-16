@@ -19,6 +19,7 @@ from .adapters import (
 )
 from .context import AssembledContext
 from .contracts import CoreTurnResponse
+from .model_dispatch_guard import stream_model_request
 from .openai_compatible import (
     MAX_DISCOVERED_MODELS,
     MAX_PROVIDER_MODEL_LIST_BYTES,
@@ -169,9 +170,9 @@ class OllamaModelAdapter:
         try:
             async with (
                 asyncio.timeout(timeout),
-                self._http_client.stream(
-                    "POST", self._chat_endpoint, json=body, headers=headers,
-                    timeout=timeout, follow_redirects=False,
+                stream_model_request(
+                    self._http_client, self._chat_endpoint, body, headers, timeout,
+                    context.model_dispatch_guard if self._config.permits_retrieved_memory else None,
                 ) as response,
             ):
                 response.raise_for_status()
