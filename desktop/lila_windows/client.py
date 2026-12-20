@@ -63,6 +63,14 @@ class LilaApiError(Exception):
         self.detail = detail
 
 
+class LilaRouteUnsupported(LilaApiError):
+    """This invocation made no turn request; no recognized capability was advertised."""
+
+
+class LilaRouteMismatch(LilaApiError):
+    """The pilot Core rejected the exact route before generation."""
+
+
 def _validate_url(value: str, label: str, *, allow_path: bool) -> str:
     candidate = value.strip().rstrip("/")
     parsed = urlsplit(candidate)
@@ -264,13 +272,23 @@ class LilaClient:
     def create_task(self, goal: dict, idempotency_key: str) -> dict:
         request = self._api_request("POST", TASKS_ROUTE, goal)
         request.add_header("Idempotency-Key", str(uuid.UUID(idempotency_key)))
-        return _task_snapshot(self._read_json(request))
+        task = _task_snapshot(self._read_json(request))
+        chosen = task.get("goal")
+        if (not isinstance(chosen, dict) or any(
+                chosen.get(field) != goal.get(field) for field in ("conversation_id", "workspace_id")
+        )):
+            raise LilaApiError(None, "Core не подтвердил чат и рабочую область задачи. Проверь исходный ключ перед повтором.")
+        return task
 
     def list_tasks(self, *, cursor: str | None = None) -> list[dict]:
         query = {"limit": TASK_PAGE_SIZE}
         if cursor is not None:
             query["cursor"] = str(uuid.UUID(cursor))
-        return self._task_page(f"{TASKS_ROUTE}?{urllib.parse.urlencode(query)}")
+        page = self._task_page(f"{TASKS_ROUTE}?{urllib.parse.urlencode(query)}")
+        ids = {row["task_id"] for row in page}
+        if len(ids) != len(page) or query.get("cursor") in ids:
+            raise LilaApiError(None, "Core вернул повтор задачи или указателя страницы.")
+        return page
 
     def get_task(self, task_id: str) -> dict:
         path = _task_path(task_id)
@@ -419,7 +437,7 @@ class LilaClient:
             "PUT", "/v1/lila/character-profile", {"display_name": display_name, "tone": tone},
         ))
 
-    def get_turn_status(self, conversation_id: str, idempotency_key: str) -> str:
+    def _read_turn_status(self, conversation_id: str, idempotency_key: str) -> dict:
         conversation = urllib.parse.quote(conversation_id, safe="")
         key = urllib.parse.quote(idempotency_key, safe="")
         try:
@@ -428,11 +446,66 @@ class LilaClient:
             ))
         except LilaApiError as error:
             if error.status == 404:
-                return "missing"
+                return {"status": "missing"}
             raise
-        if result.get("conversation_id") != conversation_id or result.get("status") not in {"pending", "completed"}:
+        if result.get("conversation_id") != conversation_id or result.get("status") not in ("pending", "completed"):
             raise LilaApiError(None, "Core вернул некорректное состояние ответа.")
-        return result["status"]
+        return result
+
+    def get_turn_status(self, conversation_id: str, idempotency_key: str) -> str:
+        return self._read_turn_status(conversation_id, idempotency_key)["status"]
+
+    def get_turn_receipt(self, conversation_id: str, idempotency_key: str) -> tuple[str, dict | None]:
+        result = self._read_turn_status(conversation_id, idempotency_key)
+        status, response = result["status"], result.get("response")
+        if status != "completed":
+            if response is not None:
+                raise LilaApiError(None, "Core вернул ответ для незавершённого запроса.")
+            return status, None
+        if not isinstance(response, dict) or response.get("conversation_id") != conversation_id:
+            raise LilaApiError(None, "Core не подтвердил точный ответ этого диалога.")
+        message = response.get("text")
+        if not isinstance(message, str) or not 1 <= len(message) <= 12000:
+            raise LilaApiError(None, "Core не подтвердил текст сохранённого ответа.")
+        return status, response
+
+    def get_scoped_recovery_context(self, conversation_id: str) -> dict | None:
+        """Read the offered operator scope; never infer it from the GUI selection."""
+        result = self._get_scoped_core_json(conversation_id, "recovery-context")
+        if result is not None and result.get("chat") != conversation_id:
+            raise LilaApiError(None, "Core не подтвердил контекст этого диалога.")
+        return result
+
+    def _get_scoped_core_json(self, conversation_id: str, suffix: str) -> dict | None:
+        if not self.settings.is_local:
+            return None
+        if not isinstance(conversation_id, str) or not conversation_id.strip() or len(conversation_id) > 128:
+            raise ValueError("Некорректный идентификатор диалога.")
+        conversation = urllib.parse.quote(conversation_id, safe="")
+        try:
+            result = self._read_json(self._api_request(
+                "GET", f"/v1/lila/conversations/{conversation}/{suffix}",
+            ))
+        except LilaApiError as error:
+            if error.status in (404, 503):
+                return None
+            raise
+        return result
+
+    def get_scoped_recovery_receipt(self, conversation_id: str, idempotency_key: str) -> dict | None:
+        """Read only the opted-in, scoped receipt; never substitute the old endpoint."""
+        if not self.settings.is_local:
+            return None
+        key = str(uuid.UUID(idempotency_key))
+        if key != idempotency_key:
+            raise ValueError("Некорректный идентификатор попытки.")
+        result = self._get_scoped_core_json(conversation_id, f"recovery/{key}")
+        if result is None:
+            return None
+        if (result.get("conversation_id") != conversation_id or result.get("idempotency_key") != key
+                or result.get("status") not in ("pending", "completed") or not isinstance(result.get("scope"), dict)):
+            raise LilaApiError(None, "Core не подтвердил точный исход сохранённой попытки.")
+        return result
 
     def search_memories(self, query: str, limit: int = 8, *, state: str | None = None) -> list[dict]:
         value = query.strip()
@@ -496,6 +569,38 @@ class LilaClient:
         if data.get("memory_id") != memory_id or data.get("state") != state:
             raise LilaApiError(None, "Core не подтвердил изменение состояния.")
 
+    def get_memory_edit_state(self, memory_id: str) -> tuple[str, str]:
+        try:
+            data = self._read_json(self._api_request("GET", self._memory_path(memory_id) + "/edit"))
+        except LilaApiError as error:
+            if error.status in (404, 405, 501):
+                raise LilaApiError(error.status, "Запись не найдена или Core не поддерживает безопасное редактирование.") from None
+            raise
+        memory, marker = data.get("memory"), data.get("edit_token")
+        if (not isinstance(memory, dict) or memory.get("memory_id") != memory_id
+                or not isinstance(memory.get("content"), str)
+                or not isinstance(marker, str) or re.fullmatch(r"[a-f0-9]{64}", marker) is None):
+            raise LilaApiError(None, "Core не подтвердил версию воспоминания.")
+        return memory["content"], marker
+
+    def save_guarded_memory_content(self, memory_id: str, content: str, marker: str) -> str:
+        if not content.strip() or len(content) > 4000:
+            raise ValueError("Воспоминание должно содержать от 1 до 4000 символов.")
+        if not isinstance(marker, str) or re.fullmatch(r"[a-f0-9]{64}", marker) is None:
+            raise ValueError("Нет подтверждённой версии воспоминания.")
+        payload = {"content": content, "edit_token": marker}
+        try:
+            data = self._read_json(self._api_request("PUT", self._memory_path(memory_id) + "/edit", payload))
+        except LilaApiError as error:
+            if error.status == 409:
+                raise LilaApiError(409, "Запись уже изменилась. Скопируй черновик и открой её снова.") from None
+            raise
+        new_marker = data.get("edit_token")
+        if (data.get("memory_id") != memory_id or not isinstance(new_marker, str)
+                or re.fullmatch(r"[a-f0-9]{64}", new_marker) is None):
+            raise LilaApiError(None, "Core не подтвердил сохранение новой версии.")
+        return new_marker
+
     def save_memory_content(self, memory_id: str, content: str) -> None:
         if not content.strip() or len(content) > 4000:
             raise ValueError("Воспоминание должно содержать от 1 до 4000 символов.")
@@ -508,6 +613,39 @@ class LilaClient:
         payload = self._read_json(self._api_request("DELETE", self._memory_path(memory_id)))
         return payload.get("memory_id") == memory_id and payload.get("deleted") is True
 
+    def supports_expected_owner_route(self) -> bool:
+        try:
+            capability = self._read_json(self._api_request("GET", "/v1/lila/turn-route-capabilities"))
+        except LilaApiError as e:
+            if e.status == 404:
+                return False
+            raise
+        return capability.get("expected_owner_route") == "v1"
+
+    def stream_turn_expected_route(
+        self,
+        conversation_id: str,
+        message: str,
+        idempotency_key: str,
+        expected_route: tuple[str, str],
+        on_delta: Callable[[str], None],
+        *,
+        report_review_id: str | None = None,
+        lesson_scope: str | None = None,
+    ) -> dict:
+        if (not isinstance(expected_route, tuple) or len(expected_route) != 2
+                or any(not isinstance(value, str) or not value.isprintable()
+                       or not 1 <= len(value) <= limit
+                       for value, limit in zip(expected_route, (64, 256)))):
+            raise ValueError("Invalid expected owner route")
+        if not self.supports_expected_owner_route():
+            raise LilaRouteUnsupported(None, "Core не поддерживает проверку точной пары провайдер/модель. Запрос не отправлен.")
+        return self.stream_turn(
+            conversation_id, message, idempotency_key, on_delta,
+            report_review_id=report_review_id, lesson_scope=lesson_scope,
+            _expected_route=expected_route,
+        )
+
     def stream_turn(
         self,
         conversation_id: str,
@@ -518,6 +656,7 @@ class LilaClient:
         model_id: str | None = None,
         report_review_id: str | None = None,
         lesson_scope: str | None = None,
+        _expected_route: tuple[str, str] | None = None,
     ) -> dict:
         try:
             parsed_key = uuid.UUID(idempotency_key)
@@ -526,6 +665,8 @@ class LilaClient:
         if parsed_key is None or str(parsed_key) != idempotency_key.lower():
             raise ValueError("Idempotency key must be a UUID")
         payload = {"conversation_id": conversation_id, "message": message}
+        if _expected_route is not None:
+            payload["expected_route"] = {"provider_id": _expected_route[0], "model_id": _expected_route[1]}
         if model_id is not None:
             payload["model_id"] = model_id
         if report_review_id is not None:
@@ -542,14 +683,19 @@ class LilaClient:
             raise LilaApiError(error.code, _error_detail(error)) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise LilaApiError(None, "Соединение оборвалось. Повтори отправку тем же ключом.") from None
+        received_delta = False
         with response:
             for event, payload in iter_sse_events(response):
                 if event == "delta":
+                    received_delta = True
                     delta = payload.get("text")
                     if isinstance(delta, str):
                         on_delta(delta)
                 elif event == "error":
                     detail = payload.get("detail")
+                    if (_expected_route is not None and not received_delta
+                            and payload.get("status") == 409 and payload.get("reason") == "route_mismatch"):
+                        raise LilaRouteMismatch(409, "Выбор провайдера или модели изменился или недоступен. Запрос не отправлен модели.")
                     raise LilaApiError(payload.get("status"), detail if isinstance(detail, str) else "Core не смог обработать сообщение.")
                 elif event == "completed":
                     result = payload.get("response")
@@ -559,6 +705,9 @@ class LilaClient:
                         or not isinstance(result.get("text"), str)
                     ):
                         raise LilaApiError(None, "Core вернул некорректный результат диалога.")
+                    if (_expected_route is not None
+                            and (result.get("provider_id"), result.get("model_id")) != _expected_route):
+                        raise LilaApiError(None, "Core не подтвердил точный маршрут ответа. Проверь исходный ключ запроса.")
                     return result
         raise LilaApiError(None, "Поток завершился до подтверждения сохранённого ответа. Повтори отправку тем же ключом.")
 
@@ -614,6 +763,56 @@ def _report_lesson(value: dict, workspace: str) -> dict:
     return value
 
 
+def _task_display_shape(value: dict) -> bool:
+    # Validate exactly the nested fields used by TaskWindow, before any widget
+    # or pagination state can change. Other fields remain forward compatible.
+    def strings(values):
+        return isinstance(values, list) and all(isinstance(item, str) for item in values)
+
+    if any(value.get(name) is not None and not isinstance(value[name], str)
+           for name in ("active_step", "error_code")):
+        return False
+
+    goal = value.get("goal", {})
+    if not isinstance(goal, dict):
+        return False
+    if ("objective" in goal and not isinstance(goal["objective"], str)) or any(
+        goal.get(name) is not None and not isinstance(goal[name], str) for name in ("workspace_id", "autonomy")
+    ):
+        return False
+    if any(not strings(goal.get(name, [])) for name in ("deliverables", "acceptance", "constraints")):
+        return False
+    evidence = goal.get("evidence", [])
+    if not isinstance(evidence, list):
+        return False
+    for requirement in evidence:
+        if not isinstance(requirement, dict) or not isinstance(requirement.get("path"), str):
+            return False
+        for name in ("expected_git_commit", "expected_sha256"):
+            if requirement.get(name) is not None and not isinstance(requirement[name], str):
+                return False
+
+    plan = value.get("plan")
+    if plan is not None:
+        if (not isinstance(plan, dict) or type(plan.get("revision")) is not int or plan["revision"] < 1
+                or not isinstance(plan.get("digest"), str) or not re.fullmatch(r"[a-f0-9]{64}", plan["digest"])
+                or not isinstance(plan.get("steps"), list)):
+            return False
+        for step in plan["steps"]:
+            if (not isinstance(step, dict) or any(not isinstance(step.get(name), str)
+                                                 for name in ("id", "tool_id", "verification"))
+                    or not isinstance(step.get("arguments"), dict)
+                    or type(step.get("tool_version")) is not int or type(step.get("timeout_seconds")) is not int
+                    or type(step.get("retry_limit", 0)) is not int or not strings(step.get("dependencies", []))):
+                return False
+
+    checkpoints = value.get("checkpoints", [])
+    return isinstance(checkpoints, list) and all(
+        isinstance(entry, dict) and isinstance(entry.get("step_id"), str)
+        and isinstance(entry.get("observation"), dict) for entry in checkpoints
+    )
+
+
 def _task_snapshot(value, task_id: str | None = None) -> dict:
     if isinstance(value, dict):
         identifier = value.get("task_id")
@@ -623,7 +822,8 @@ def _task_snapshot(value, task_id: str | None = None) -> dict:
         except ValueError:
             canonical = None
         if (canonical is not None and canonical == identifier and (task_id is None or canonical == task_id)
-                and type(revision) is int and revision > 0 and isinstance(value.get("state"), str)):
+                and type(revision) is int and revision > 0 and isinstance(value.get("state"), str)
+                and _task_display_shape(value)):
             return value
     raise LilaApiError(None, "Core вернул некорректную запись задачи.")
 

@@ -10,6 +10,7 @@ from .context import AssembledContext, ContextAssembler
 from .contracts import CoreTurnRequest, CoreTurnResponse
 from .continuity import RuntimeSelfModel
 from .memory import ConversationHistoryWriter
+from .provider_routing import ExpectedRouteMismatch, ProviderSelectionRequired, SelectedProviderUnavailable
 from .runtime_claims import direct_runtime_answer, render_verified_claims, requested_runtime_claims
 
 
@@ -46,11 +47,14 @@ class CoreTurnService:
         emit_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> CoreTurnResponse:
         if idempotency_key is None:
+            adapter = (await self._resolve_turn_adapter(principal_id, request)
+                       if request.expected_route is not None else None)
             context = await self._context_assembler.assemble(
                 request,
                 principal_id=principal_id,
             )
-            adapter = await self._resolve_model_adapter(principal_id, request.conversation_id)
+            if adapter is None:
+                adapter = await self._resolve_turn_adapter(principal_id, request)
             response = await self._generate_response(context, adapter, emit_delta=emit_delta)
             await self._history_writer.append_turn(
                 principal_id=principal_id,
@@ -64,9 +68,11 @@ class CoreTurnService:
             )
             return response
 
-        lesson_binding = {
+        request_binding = {
             field: value for field, value in (
-                ("report_review_id", request.report_review_id), ("lesson_scope", request.effective_lesson_scope),
+                ("report_review_id", request.report_review_id),
+                ("lesson_scope", request.effective_lesson_scope),
+                ("expected_route", request.expected_route.pair if request.expected_route is not None else None),
             ) if value is not None
         }
         cached_response = await self._history_writer.reserve_idempotent_turn(
@@ -75,7 +81,7 @@ class CoreTurnService:
             idempotency_key=idempotency_key,
             user_message=request.message,
             model_id=request.model_id,
-            **lesson_binding,
+            **request_binding,
         )
         if cached_response is not None:
             if emit_delta is not None:
@@ -83,6 +89,10 @@ class CoreTurnService:
             return cached_response
 
         try:
+            # For an explicit expectation, reject a mismatch even before any
+            # memory-context or embedding work. Legacy turns keep their order.
+            adapter = (await self._resolve_turn_adapter(principal_id, request)
+                       if request.expected_route is not None else None)
             context = await self._context_assembler.assemble(
                 request,
                 principal_id=principal_id,
@@ -96,7 +106,7 @@ class CoreTurnService:
                     idempotency_key=idempotency_key,
                     user_message=request.message,
                     model_id=request.model_id,
-                    **lesson_binding,
+                    **request_binding,
                 )
             except Exception:
                 pass
@@ -106,7 +116,8 @@ class CoreTurnService:
         # is safe to release; once generation starts, ambiguous failures retain the
         # reservation so a retry cannot trigger a second potentially billable call.
         try:
-            adapter = await self._resolve_model_adapter(principal_id, request.conversation_id)
+            if adapter is None:
+                adapter = await self._resolve_turn_adapter(principal_id, request)
         except BaseException:
             try:
                 await self._history_writer.release_idempotent_turn(
@@ -115,7 +126,7 @@ class CoreTurnService:
                     idempotency_key=idempotency_key,
                     user_message=request.message,
                     model_id=request.model_id,
-                    **lesson_binding,
+                    **request_binding,
                 )
             except Exception:
                 pass
@@ -133,7 +144,7 @@ class CoreTurnService:
                     idempotency_key=idempotency_key,
                     user_message=request.message,
                     model_id=request.model_id,
-                    **lesson_binding,
+                    **request_binding,
                 )
             except Exception:
                 pass
@@ -146,9 +157,21 @@ class CoreTurnService:
             model_id=request.model_id,
             assistant_message=response.text,
             response=response,
-            **lesson_binding,
+            **request_binding,
         )
         return response
+
+    async def _resolve_turn_adapter(self, principal_id: str, request: CoreTurnRequest) -> ModelAdapter:
+        try:
+            adapter = await self._resolve_model_adapter(principal_id, request.conversation_id)
+        except (ProviderSelectionRequired, SelectedProviderUnavailable):
+            if request.expected_route is not None:
+                raise ExpectedRouteMismatch("Conversation model selection changed or is unavailable") from None
+            raise
+        if (request.expected_route is not None
+                and getattr(adapter, "owner_selected_route", None) != request.expected_route.pair):
+            raise ExpectedRouteMismatch("Conversation model selection changed")
+        return adapter
 
     async def _resolve_model_adapter(
         self, principal_id: str, conversation_id: str

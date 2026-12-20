@@ -293,21 +293,21 @@ async def test_memory_survives_process_restart(tmp_path):
         backend_dir = os.path.dirname(os.path.dirname(__file__))  # backend dir
         result1 = subprocess.run(
             [sys.executable, "-c", _subprocess1_code(handoff_path, backend_dir)],
-            check=True, timeout=60, capture_output=True, text=True
+            check=True, timeout=60, capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"}
         )
         assert result1.returncode == 0
 
         # Process 2a: with memory block
         result2a = subprocess.run(
             [sys.executable, "-c", _subprocess2_code(handoff_path, backend_dir, True)],
-            check=True, timeout=60, capture_output=True, text=True
+            check=True, timeout=60, capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"}
         )
         reply_with_memory = result2a.stdout.strip()
 
         # Process 2b: without memory block (control)
         result2b = subprocess.run(
             [sys.executable, "-c", _subprocess2_code(handoff_path, backend_dir, False)],
-            check=True, timeout=60, capture_output=True, text=True
+            check=True, timeout=60, capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"}
         )
         reply_without_memory = result2b.stdout.strip()
 
@@ -362,7 +362,7 @@ async def test_memory_constant_response_fails(tmp_path):
         backend_dir = os.path.dirname(os.path.dirname(__file__))
         result1 = subprocess.run(
             [sys.executable, "-c", _subprocess1_code(handoff_path, backend_dir)],
-            check=True, timeout=60, capture_output=True, text=True
+            check=True, timeout=60, capture_output=True, text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"}
         )
         assert result1.returncode == 0
 

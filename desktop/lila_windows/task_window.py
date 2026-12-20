@@ -1,5 +1,6 @@
 """Task controls for the existing authenticated Core connection."""
 
+from collections import OrderedDict
 import json
 import queue
 import threading
@@ -47,6 +48,24 @@ def _label(state):
     return _STATES.get(state, state)
 
 
+_TASK_SNAPSHOT_LIMIT = 120
+
+
+def _remember_task_revision(view, item):
+    """Keep only the latest observed revision, scoped to this authenticated window."""
+    cache = getattr(view, "_latest_task_records", None)
+    if cache is None:
+        cache = view._latest_task_records = OrderedDict()
+    task_id = item["task_id"]
+    previous = cache.get(task_id)
+    latest = previous if previous is not None and previous["revision"] > item["revision"] else item
+    cache[task_id] = latest
+    cache.move_to_end(task_id)
+    if len(cache) > _TASK_SNAPSHOT_LIMIT:
+        cache.popitem(last=False)
+    return latest
+
+
 class TaskWindow(tk.Toplevel):
     def __init__(self, parent, client, conversation_id, *, attach_report=None, attach_chat_lesson=None):
         super().__init__(parent, background="#151923")
@@ -60,6 +79,7 @@ class TaskWindow(tk.Toplevel):
         self.workspaces = None
         self.check_types = []
         self.records = {}
+        self._latest_task_records = OrderedDict()
         self.cursor = None
         self.cursor_stack = []
         self.next_cursor = None
@@ -132,13 +152,18 @@ class TaskWindow(tk.Toplevel):
         self._request(self._load_initial, self._ready)
 
     def _close_window(self):
-        if not self._watches:
+        form = getattr(self, "dialog", None)
+        keep_create = isinstance(form, NewTaskDialog) and form.winfo_exists() and form._unresolved_create()
+        if not self._watches and not keep_create:
             self.destroy()
             return
-        # Keep the existing poller alive, not a second background service.
+        # Keep the existing poller and any unresolved create form alive.
         for child in self.winfo_children():
             if isinstance(child, tk.Toplevel):
-                child.destroy()
+                if keep_create and child is form:
+                    child.withdraw()
+                else:
+                    child.destroy()
         self._hidden_for_watches = True
         self.withdraw()
         self._schedule_poll()
@@ -154,6 +179,7 @@ class TaskWindow(tk.Toplevel):
     def destroy(self):
         self._closed = True
         self._watches.clear()
+        self._latest_task_records.clear()
         if self._schedule is not None:
             self.after_cancel(self._schedule)
         super().destroy()
@@ -230,7 +256,7 @@ class TaskWindow(tk.Toplevel):
             callback(result)
         else:
             if on_error:
-                on_error()
+                on_error(error)
             if isinstance(error, LilaApiError) and error.status == 409:
                 self.status.set("Состояние изменилось. Обновляю задачу, проверь план перед повтором.")
                 self.after_idle(self._poll)
@@ -330,17 +356,38 @@ class TaskWindow(tk.Toplevel):
 
     def _next(self):
         if self.next_cursor:
-            self.cursor_stack.append(self.cursor)
-            self.cursor = self.next_cursor
-            self.refresh()
+            self._move_page(self.next_cursor, [*self.cursor_stack, self.cursor])
 
     def _previous(self):
         if self.cursor_stack:
-            self.cursor = self.cursor_stack.pop()
-            self.refresh()
+            self._move_page(self.cursor_stack[-1], self.cursor_stack[:-1])
+
+    def _move_page(self, cursor, stack):
+        if self._busy or self._closed:
+            return
+        self._cancel_timer()
+
+        def apply(records):
+            self.cursor = cursor
+            self.cursor_stack = stack
+            self._render_page(records)
+
+        self._request(lambda: self.client.list_tasks(cursor=cursor), apply)
 
     def _render_page(self, records):
         self.next_cursor = records[-1]["task_id"] if len(records) == TASK_PAGE_SIZE else None
+        # Apply revision monotonicity only to rows the current page actually returned.
+        previous = dict(self.records)
+        if self.selected is not None:
+            current = previous.get(self.selected_id)
+            if current is None or self.selected["revision"] > current["revision"]:
+                previous[self.selected_id] = self.selected
+        visible = []
+        for item in records:
+            prior = previous.get(item["task_id"])
+            latest = prior if prior is not None and prior["revision"] > item["revision"] else item
+            visible.append(_remember_task_revision(self, latest))
+        records = visible
         for item in self.listing.get_children():
             self.listing.delete(item)
         self.records = {item["task_id"]: item for item in records}
@@ -371,6 +418,7 @@ class TaskWindow(tk.Toplevel):
         self.details.configure(state="disabled")
 
     def _display(self, item):
+        item = _remember_task_revision(self, item)
         if self.selected and item["task_id"] == self.selected_id and item["revision"] < self.selected["revision"]:
             return
         self._observe_notification(item)
@@ -444,6 +492,7 @@ class TaskWindow(tk.Toplevel):
         def display(result):
             records, errors = result
             for item in records:
+                item = _remember_task_revision(self, item)
                 task_id = item["task_id"]
                 if task_id == self.selected_id:
                     self._display(item)
@@ -513,6 +562,9 @@ class TaskWindow(tk.Toplevel):
 
     def _new(self):
         if self.dialog is not None and self.dialog.winfo_exists():
+            self.dialog.title("Новая задача" if self.dialog.conversation_id == self.conversation_id
+                              else "Новая задача · предыдущий чат")
+            self.dialog.deiconify()
             self.dialog.lift()
             return
         self.dialog = NewTaskDialog(self, self.workspaces, self.check_types)
@@ -525,6 +577,8 @@ class TaskWindow(tk.Toplevel):
 
     def _open_chat_lessons(self):
         if self.chat_lesson_dialog is not None and self.chat_lesson_dialog.winfo_exists():
+            self.chat_lesson_dialog.title("Уроки из исправлений" if self.chat_lesson_dialog.conversation_id == self.conversation_id
+                                          else "Уроки из исправлений · предыдущий чат")
             self.chat_lesson_dialog.lift()
             return
         self.chat_lesson_dialog = ChatLessonDialog(self)
@@ -534,7 +588,7 @@ class TaskWindow(tk.Toplevel):
 
         def created(result):
             if dialog.winfo_exists():
-                dialog.destroy()
+                dialog.created()
             self._display(result)
 
         self._request(lambda: self.client.create_task(payload, request_key), created, dialog.ready)
@@ -609,6 +663,7 @@ class ReportReviewDialog(tk.Toplevel):
         super().__init__(parent)
         self.parent = parent
         self.client = parent.client
+        self.conversation_id = parent.conversation_id
         self.title("Проверки отчётов")
         self.geometry("720x470")
         self.columnconfigure(1, weight=1)
@@ -735,6 +790,9 @@ class ReportReviewDialog(tk.Toplevel):
             self._load(lambda: self.client.record_project_report_review(request))
 
     def _attach(self):
+        if self.conversation_id != self.parent.conversation_id:
+            self.status.set("Это окно открыто из другого чата. Открой проверку из текущего диалога.")
+            return
         if self.review and self.parent.attach_report(self.review["review_id"]):
             self.status.set("Проверка прикреплена к следующему сообщению.")
 
@@ -847,6 +905,9 @@ class ChatLessonDialog(tk.Toplevel):
             ), self._show)
 
     def _attach(self):
+        if self.conversation_id != self.parent.conversation_id:
+            self.status.set("Это окно открыто из другого чата. Открой урок из текущего диалога.")
+            return
         if self.parent.attach_chat_lesson(self.lesson["scope"]):
             self.status.set("Область урока выбрана для следующего сообщения.")
         else:
@@ -857,11 +918,16 @@ class NewTaskDialog(tk.Toplevel):
     def __init__(self, parent, workspaces, available_checks):
         super().__init__(parent, background="#151923")
         self.parent = parent
+        self.conversation_id = parent.conversation_id
         self.title("Новая задача")
         self.transient(parent)
         self.resizable(True, False)
         self.draft = None
         self.request_key = None
+        self._original_editor = None
+        self._outcome_unknown = False
+        self._submitting = False
+        self.protocol("WM_DELETE_WINDOW", self._close_form)
         self.objective = tk.StringVar()
         self.deliverable = tk.StringVar()
         self.workspace = tk.StringVar(value=workspaces[0] if workspaces else "")
@@ -906,6 +972,10 @@ class NewTaskDialog(tk.Toplevel):
         ttk.Label(fields, textvariable=self.error, wraplength=560).grid(row=8, column=0, columnspan=2, sticky="w")
         self.submit_button = ttk.Button(fields, text="Создать задачу", style="Send.TButton", command=self._submit)
         self.submit_button.grid(row=9, column=1, sticky="e", pady=(8, 0))
+        self.retry_previous_button = ttk.Button(fields, text="Повторить исходную отправку",
+                                                command=self._retry_previous)
+        self.retry_previous_button.grid(row=9, column=0, sticky="w", pady=(8, 0))
+        self.retry_previous_button.grid_remove()
         self.add_check()
 
     def add_check(self):
@@ -927,10 +997,58 @@ class NewTaskDialog(tk.Toplevel):
             for widget in self.rows.pop()[3]:
                 widget.destroy()
 
-    def ready(self):
-        if self.winfo_exists():
-            self.submit_button.configure(state="normal")
-            self.error.set("Запрос не подтверждён. Повтор без правок использует тот же ключ.")
+    def _editor_signature(self):
+        return (
+            self.objective.get(), self.deliverable.get(), self.workspace.get(), self.autonomy.get(),
+            self.remember.get(), tuple((path.get(), check.get(), sha.get()) for path, check, sha, _ in self.rows),
+        )
+
+    def _unresolved_create(self) -> bool:
+        return self._submitting or self._outcome_unknown
+
+    def _close_form(self):
+        if self._unresolved_create():
+            self.withdraw()
+        else:
+            self.destroy()
+
+    def created(self):
+        self._submitting = False
+        if self._editor_signature() == self._original_editor:
+            self.destroy()
+            return
+        self.draft = self.request_key = self._original_editor = None
+        self._outcome_unknown = False
+        self.retry_previous_button.grid_remove()
+        self.submit_button.configure(state="normal")
+        self.error.set("Исходная задача создана. Новые правки остались в форме и ещё не отправлены.")
+
+    def ready(self, error):
+        if not self.winfo_exists():
+            return
+        self._submitting = False
+        self.submit_button.configure(state="normal")
+        if not self._outcome_unknown and isinstance(error, LilaApiError) and error.status == 422:
+            self.draft = self.request_key = self._original_editor = None
+            self.retry_previous_button.grid_remove()
+            self.error.set("Core отклонил параметры. Исправь форму перед новой отправкой.")
+            return
+        self._outcome_unknown = True
+        self.retry_previous_button.configure(state="normal")
+        self.retry_previous_button.grid()
+        self.error.set("Исход не подтверждён. Можно повторить исходную отправку тем же ключом.")
+
+    def _send_original(self):
+        self._submitting = True
+        self.error.set("")
+        self.submit_button.configure(state="disabled")
+        self.retry_previous_button.configure(state="disabled")
+        self.parent.submit(self, self.draft, self.request_key)
+
+    def _retry_previous(self):
+        if self.parent._busy or not self._outcome_unknown or self.draft is None or self.request_key is None:
+            return
+        self._send_original()
 
     def _submit(self):
         objective, deliverable = self.objective.get().strip(), self.deliverable.get().strip()
@@ -966,12 +1084,14 @@ class NewTaskDialog(tk.Toplevel):
             return
         payload = {
             "objective": objective, "deliverables": [deliverable], "autonomy": self.autonomy.get(),
-            "workspace_id": self.workspace.get() or None, "conversation_id": self.parent.conversation_id,
+            "workspace_id": self.workspace.get() or None, "conversation_id": self.conversation_id,
             "acceptance": acceptance or ["Core подготовил план"], "evidence": evidence,
             "remember_verified_outcome": self.remember.get(),
         }
         if payload != self.draft:
+            if self._outcome_unknown:
+                self.error.set("Новые правки сохранены. Сначала повтори исходную отправку тем же ключом.")
+                return
             self.draft, self.request_key = payload, str(uuid4())
-        self.error.set("")
-        self.submit_button.configure(state="disabled")
-        self.parent.submit(self, payload, self.request_key)
+            self._original_editor = self._editor_signature()
+        self._send_original()

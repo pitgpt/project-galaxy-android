@@ -13,7 +13,7 @@ from typing import Annotated, Any
 import anyio
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .lila_core.contracts import (
@@ -75,12 +75,14 @@ from .lila_core.provider_egress import create_provider_http_client
 from .lila_core.service import CoreTurnService, ModelAdapterContractError
 from .lila_core.semantic_retrieval import HybridMemoryReader
 from .lila_core.provider_routing import (
+    ExpectedRouteMismatch,
     OwnerScopedModelAdapterResolver,
     ProviderSelectionRequired,
     SelectedProviderUnavailable,
     create_provider_model_adapter,
 )
 from .lila_core.sqlite_store import (
+    MemoryEditConflict,
     ProviderAlreadyExists,
     ProviderDisabled,
     ProviderLimitExceeded,
@@ -144,6 +146,22 @@ class LilaMemoryContentRequest(BaseModel):
         return value
 
 
+class LilaMemoryEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1, max_length=4_000)
+    edit_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class LilaMemoryEditState(BaseModel):
+    memory: StoredMemoryRecord
+    edit_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class LilaMemoryEditResponse(BaseModel):
+    memory_id: str = Field(min_length=1, max_length=128)
+    edit_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class LilaMemoryUpsertResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -197,7 +215,11 @@ def create_app(
     lila_store: Any | None = None,
     lila_memory_reader: Any | None = None,
     lila_memory_writer: Any | None = None,
+    *,
+    recovery_installation_id: UUID | None = None,
 ) -> FastAPI:
+    if recovery_installation_id is not None and not isinstance(recovery_installation_id, UUID):
+        raise TypeError("recovery_installation_id must be a provisioned UUID")
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings or Settings.from_env()
@@ -779,6 +801,55 @@ def create_app(
             raise HTTPException(status_code=404, detail="Lila memory record was not found")
         return record
 
+    @app.get(
+        "/v1/lila/memories/{memory_id}/edit",
+        response_model=LilaMemoryEditState,
+        response_model_exclude_none=True,
+    )
+    async def get_lila_memory_edit(
+        memory_id: str, request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        writer = await require_lila_memory_component(request, user_id, writer=True)
+        load = getattr(writer, "get_memory_edit_state", None)
+        if load is None:
+            raise HTTPException(status_code=501, detail="Guarded memory edit is unavailable")
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(status_code=422, detail="Lila memory ID is invalid")
+        try:
+            result = await load(principal_id=user_id, memory_id=memory_id)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Lila memory record is temporarily unavailable") from None
+        if result is None:
+            raise HTTPException(status_code=404, detail="Lila memory record was not found")
+        memory, token = result
+        return LilaMemoryEditState(memory=memory, edit_token=token)
+
+    @app.put(
+        "/v1/lila/memories/{memory_id}/edit",
+        response_model=LilaMemoryEditResponse,
+    )
+    async def save_lila_memory_edit(
+        memory_id: str, payload: LilaMemoryEditRequest, request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        writer = await require_lila_memory_component(request, user_id, writer=True)
+        save = getattr(writer, "update_memory_if_current", None)
+        if save is None:
+            raise HTTPException(status_code=501, detail="Guarded memory edit is unavailable")
+        if not memory_id.strip() or len(memory_id) > 128:
+            raise HTTPException(status_code=422, detail="Lila memory ID is invalid")
+        try:
+            token = await save(principal_id=user_id, memory_id=memory_id, content=payload.content,
+                               expected_edit_token=payload.edit_token)
+        except MemoryEditConflict:
+            raise HTTPException(status_code=409, detail="Lila memory changed since the editor opened") from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Lila memory edit is invalid") from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="Lila memory storage is temporarily unavailable") from None
+        return LilaMemoryEditResponse(memory_id=memory_id, edit_token=token)
+
     @app.put(
         "/v1/lila/memories/{memory_id}/state",
         response_model=MemorySnippet,
@@ -887,7 +958,7 @@ def create_app(
             ) from None
         return LilaMemoryDeleteResponse(memory_id=memory_id, deleted=bool(deleted))
 
-    async def require_lila_provider_registry(request: Request, user_id: str):
+    async def require_lila_provider_registry(request: Request, user_id: str, *, read_only: bool = False):
         registry = request.app.state.lila_provider_registry
         if registry is None:
             raise HTTPException(
@@ -895,7 +966,12 @@ def create_app(
                 detail="Lila provider catalog is not configured",
             )
         try:
-            await request.app.state.lila_turn_rate_limiter.check(user_id)
+            # Catalog metadata is needed for reconnecting even when generation is exhausted.
+            limiter = (
+                request.app.state.lila_turn_result_rate_limiter
+                if read_only else request.app.state.lila_turn_rate_limiter
+            )
+            await limiter.check(user_id)
         except HTTPException:
             raise
         except Exception:
@@ -956,7 +1032,7 @@ def create_app(
         request: Request,
         user_id: Annotated[str, Depends(current_user)],
     ):
-        registry = await require_lila_provider_registry(request, user_id)
+        registry = await require_lila_provider_registry(request, user_id, read_only=True)
         try:
             records = await registry.list_providers(principal_id=user_id)
             return ProviderListResponse(
@@ -1338,7 +1414,7 @@ def create_app(
         request: Request,
         user_id: Annotated[str, Depends(current_user)],
     ):
-        await require_lila_provider_registry(request, user_id)
+        await require_lila_provider_registry(request, user_id, read_only=True)
         store = request.app.state.lila_store
         if store is None:
             raise HTTPException(
@@ -1595,6 +1671,98 @@ def create_app(
             response=response,
         )
 
+    if recovery_installation_id is not None:
+        async def recovery_budget(request: Request, user_id: str) -> None:
+            try:
+                await request.app.state.lila_turn_result_rate_limiter.check(user_id)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(status_code=503, detail="Lila turn status is temporarily unavailable") from None
+
+        @app.get("/v1/lila/conversations/{conversation_id}/recovery-context")
+        async def get_lila_recovery_context(
+            conversation_id: str,
+            request: Request,
+            user_id: Annotated[str, Depends(current_user)],
+        ):
+            """Describe only the configured loopback path, not provider availability."""
+            if not conversation_id.strip() or len(conversation_id) > 128:
+                raise HTTPException(status_code=422, detail="Conversation ID is invalid")
+            await recovery_budget(request, user_id)
+            store = request.app.state.lila_store
+            registry = request.app.state.lila_provider_registry
+            config = request.app.state.lila_provider_config
+            unavailable = "Lila recovery context is not confirmed"
+            if store is None or registry is None or config is None or not config.is_local_endpoint:
+                raise HTTPException(status_code=503, detail=unavailable)
+            try:
+                has_selection = await store.get_conversation_model(
+                    principal_id=user_id, conversation_id=conversation_id,
+                ) is not None
+                if has_selection or await registry.list_providers(principal_id=user_id):
+                    raise HTTPException(status_code=503, detail=unavailable)
+                generation = await store.read_bound_recovery_generation(recovery_installation_id)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(status_code=503, detail=unavailable) from None
+            if generation is not None and not isinstance(generation, UUID):
+                raise HTTPException(status_code=503, detail=unavailable)
+            return JSONResponse({
+                "store": str(recovery_installation_id),
+                "generation": "normal" if generation is None else str(generation),
+                "owner": user_id, "chat": conversation_id,
+                "provider": config.provider_id, "model": config.model_id,
+            }, headers={"Cache-Control": "no-store"})
+
+        @app.get("/v1/lila/conversations/{conversation_id}/recovery/{idempotency_key}")
+        async def get_bound_lila_receipt(
+            conversation_id: str,
+            idempotency_key: UUID,
+            request: Request,
+            user_id: Annotated[str, Depends(current_user)],
+        ):
+            """Opt-in receipt with the scope of the exact SQLite read snapshot."""
+            if not conversation_id.strip() or len(conversation_id) > 128:
+                raise HTTPException(status_code=422, detail="Conversation ID is invalid")
+            read_receipt = getattr(request.app.state.lila_store, "read_recovery_receipt", None)
+            if not callable(read_receipt):
+                raise HTTPException(status_code=503, detail="Lila turn status is temporarily unavailable")
+            await recovery_budget(request, user_id)
+            try:
+                generation, turn_status, response = await read_receipt(
+                    principal_id=user_id, conversation_id=conversation_id,
+                    idempotency_key=str(idempotency_key), expected_installation_id=recovery_installation_id,
+                )
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Lila turn identifier is invalid") from None
+            except Exception:
+                raise HTTPException(status_code=503, detail="Lila turn status is temporarily unavailable") from None
+            if turn_status == "not_found":
+                raise HTTPException(status_code=404, detail="Lila turn result not found")
+            if turn_status == "completed":
+                valid = (isinstance(response, CoreTurnResponse) and response.conversation_id == conversation_id
+                         and bool(response.provider_id and response.model_id))
+            else:
+                valid = turn_status == "pending" and response is None
+            if not valid or (generation is not None and not isinstance(generation, UUID)):
+                raise HTTPException(status_code=503, detail="Lila turn status is temporarily unavailable")
+            payload = {
+                "scope": {
+                    "store": str(recovery_installation_id),
+                    "generation": "normal" if generation is None else str(generation),
+                    "owner": user_id, "chat": conversation_id,
+                    "provider": response.provider_id if response else None,
+                    "model": response.model_id if response else None,
+                },
+                "idempotency_key": str(idempotency_key),
+                "conversation_id": conversation_id,
+                "status": turn_status,
+                "response": response.model_dump(mode="json") if response else None,
+            }
+            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
     async def require_lila_profile_store(request: Request, user_id: str) -> SqliteLilaStore:
         store = request.app.state.lila_store
         if store is None:
@@ -1830,6 +1998,12 @@ def create_app(
             "models": [{"id": model_id} for model_id in model_ids],
         }
 
+    @app.get("/v1/lila/turn-route-capabilities")
+    async def lila_turn_route_capabilities(
+        user_id: Annotated[str, Depends(current_user)],
+    ):
+        return {"expected_owner_route": "v1"}
+
     @app.post("/v1/lila/turns", response_model=CoreTurnResponse)
     async def create_lila_turn(
         payload: CoreTurnRequest,
@@ -1885,6 +2059,12 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Select a model provider for this conversation before sending a message.",
+            ) from None
+        except ExpectedRouteMismatch:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conversation model selection changed or is unavailable; reconfirm the intended route.",
+                headers={"X-Lila-Route-Mismatch": "true"},
             ) from None
         except SelectedProviderUnavailable:
             raise HTTPException(
@@ -2004,6 +2184,12 @@ def create_app(
                 error = {
                     "status": status.HTTP_409_CONFLICT,
                     "detail": "Select a model provider for this conversation before sending a message.",
+                }
+            except ExpectedRouteMismatch:
+                error = {
+                    "status": status.HTTP_409_CONFLICT,
+                    "detail": "Conversation model selection changed or is unavailable; reconfirm the intended route.",
+                    "reason": "route_mismatch",
                 }
             except SelectedProviderUnavailable:
                 error = {

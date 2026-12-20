@@ -56,6 +56,14 @@ class FakeCore:
         self.status_requests.append((conversation_id, key))
         return self.turn_status
 
+    def get_turn_receipt(self, conversation_id, key):
+        status = self.get_turn_status(conversation_id, key)
+        if status != "completed":
+            return status, None
+        answer = next(item["content"] for item in reversed(self.histories[conversation_id])
+                      if item["role"] == "assistant")
+        return status, {"conversation_id": conversation_id, "text": answer}
+
     def stream_turn(self, conversation_id, message, key, on_delta, **kwargs):
         self.turn_requests.append((conversation_id, message, kwargs))
         self.turn_keys.append(key)
@@ -101,7 +109,9 @@ class ChatNavigationTests(unittest.TestCase):
         self.core = FakeCore()
         self.app.events.put(("connected", self.core, MAIN, [], {}, self.core.get_history(MAIN)))
         self.app._drain_events()
-        self.run_job()  # existing local model catalog refresh
+        self.assertEqual(self.jobs, [])
+        self.app.refresh_button.invoke()
+        self.run_job()
         self.app.model_choice.set(_provider_label(PROVIDER))
         self.core.history_requests.clear()
 
@@ -220,7 +230,6 @@ class ChatNavigationTests(unittest.TestCase):
             self.assertTrue(app.operation_busy)
             self.assert_button(app.send_button, False)
             self.run_job(1)  # new connection completes before old A
-        self.run_job(1)  # catalog refresh from replacement
         status = app.status.get()
         self.run_job(0)  # old A returns with same conversation ID
         self.assertIs(app.client, replacement)
@@ -243,7 +252,8 @@ class ChatNavigationTests(unittest.TestCase):
         with patch("desktop.lila_windows.app.LilaClient", return_value=replacement):
             self.app._connect()
             self.run_job()
-        self.run_job()
+        # Reconnect restores history without automatically discovering providers.
+        self.assertEqual(self.jobs, [])
         self.assertEqual(self.app.conversation_id, MAIN)
         self.assertEqual(replacement.history_requests, [MAIN])
         self.assertNotIn(b, replacement.history_requests)
@@ -396,10 +406,20 @@ class ChatNavigationTests(unittest.TestCase):
         app.retry_button.invoke()
         self.run_job()
         self.assertEqual(core.status_requests, [(b, pending[1])])
-        self.assertEqual(core.turn_keys, [pending[1], pending[1]])
-        self.assertEqual(core.turn_requests[0], core.turn_requests[1])
-        self.assertEqual(core.model_requests, [(b, PROVIDER["provider_id"], PROVIDER["model_id"])] * 2)
+        self.assertEqual(core.turn_keys, [pending[1]])
+        self.assertEqual(core.model_requests, [(b, PROVIDER["provider_id"], PROVIDER["model_id"])])
         self.assertEqual(app.model_choice.get(), _provider_label(PROVIDER))
+        self.assertIs(app.pending, pending)
+        self.assertIn("Исход неизвестен", app.status.get())
+        self.assert_button(app.retry_button, True)
+        core.turn_status = "completed"
+        core.histories[b] = [{"role": "user", "content": "retry me"},
+                             {"role": "assistant", "content": "already saved"}]
+        app.retry_button.invoke()
+        self.run_job()
+        self.assertEqual(core.status_requests, [(b, pending[1])] * 2)
+        self.assertEqual(core.turn_keys, [pending[1]])
+        self.assertEqual(core.model_requests, [(b, PROVIDER["provider_id"], PROVIDER["model_id"])])
         self.assertIsNone(app.pending)
         self.assert_button(app.model_picker, True)
         app.main_chat_button.invoke()
@@ -429,7 +449,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertIsNone(self.app.pending)
         self.assert_button(self.app.model_picker, True)
 
-    def test_retry_remote_existing_chat_restores_explicit_model(self):
+    def test_check_remote_existing_chat_does_not_change_explicit_model(self):
         core = self.core = FakeCore(local=False)
         self.app.events.put(("connected", core, MAIN, [PROVIDER], {
             "selected": True, "provider_id": PROVIDER["provider_id"], "model_id": PROVIDER["model_id"],
@@ -441,9 +461,10 @@ class ChatNavigationTests(unittest.TestCase):
         self.app.retry_button.invoke()
         self.run_job()
         self.assertEqual(core.status_requests, [(MAIN, pending[1])])
-        self.assertEqual(core.turn_keys, [pending[1]] * 2)
-        self.assertEqual(core.model_requests, [(MAIN, PROVIDER["provider_id"], PROVIDER["model_id"])])
-        self.assertIsNone(self.app.pending)
+        self.assertEqual(core.turn_keys, [pending[1]])
+        self.assertEqual(core.model_requests, [])
+        self.assertIs(self.app.pending, pending)
+        self.assertIn("Исход неизвестен", self.app.status.get())
 
     def test_reconnect_cancel_preserves_retry_without_connecting(self):
         b = self.new_chat()
@@ -499,9 +520,9 @@ class ChatNavigationTests(unittest.TestCase):
         self.app.retry_button.invoke()
         self.run_job()
         self.assertEqual(old.status_requests, [(b, pending[1])])
-        self.assertEqual(old.turn_keys, [pending[1]] * 2)
-        self.assertEqual(old.turn_requests[0], old.turn_requests[1])
-        self.assertIsNone(self.app.pending)
+        self.assertEqual(old.turn_keys, [pending[1]])
+        self.assertIs(self.app.pending, pending)
+        self.assertIn("Исход неизвестен", self.app.status.get())
 
     def test_reconnect_success_discards_only_local_retry_after_connection(self):
         b = self.new_chat()
@@ -520,7 +541,7 @@ class ChatNavigationTests(unittest.TestCase):
             self.assertIs(self.app.pending, pending)  # Worker cannot discard it.
             self.app._drain_events()
         confirm.assert_called_once()
-        self.run_job()  # Replacement local catalog.
+        self.assertEqual(self.jobs, [])
         self.assertIs(self.app.client, replacement)
         self.assertEqual(self.app.conversation_id, MAIN)
         self.assertEqual(self.app.history, replacement_history)

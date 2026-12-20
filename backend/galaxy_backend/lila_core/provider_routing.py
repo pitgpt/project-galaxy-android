@@ -26,6 +26,10 @@ class ProviderSelectionRequired(ModelProviderRejected):
     """The conversation needs an explicit provider/model selection."""
 
 
+class ExpectedRouteMismatch(ModelProviderRejected):
+    """No provider call was made: the selected owner route does not match the turn."""
+
+
 class SelectedProviderUnavailable(ModelProviderRejected):
     """The selected owner provider was removed, disabled, or no longer supports chat."""
 
@@ -73,6 +77,10 @@ class ManagedProviderModelAdapter:
         self._timeout_seconds = timeout_seconds
         self._config = config
         self._http_client_factory = http_client_factory
+
+    @property
+    def owner_selected_route(self) -> tuple[str, str]:
+        return self.provider_id, self.model_id
 
     @property
     def provider_id(self) -> str:

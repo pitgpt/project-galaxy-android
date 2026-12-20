@@ -136,6 +136,10 @@ class LilaStoreIntegrityError(RuntimeError):
     """Stored Lila data failed authenticated decryption or validation."""
 
 
+class MemoryEditConflict(RuntimeError):
+    """The record no longer matches an existing editor's generation."""
+
+
 _WINDOWS_ADMINISTRATIVE_SIDS = {"SY", "BA", "S-1-5-18", "S-1-5-32-544"}
 _WINDOWS_OWNER_SIDS = {"CO", "OW", "S-1-3-0", "S-1-3-4"}
 
@@ -1772,6 +1776,69 @@ class SqliteLilaStore:
             raise LilaStoreIntegrityError("Lila recovery generation failed authentication")
         return generation
 
+    @staticmethod
+    def _read_recovery_installation(connection: sqlite3.Connection) -> UUID | None:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lila_recovery_installation'"
+        ).fetchone()
+        if table is None:
+            return None
+        row = connection.execute(
+            "SELECT installation_id FROM lila_recovery_installation WHERE singleton=1"
+        ).fetchone()
+        if row is None:
+            return None
+        value = row[0]
+        try:
+            installation = UUID(value) if isinstance(value, str) else None
+        except ValueError:
+            installation = None
+        if installation is None or str(installation) != value:
+            raise LilaStoreIntegrityError("Lila recovery installation metadata is invalid")
+        return installation
+
+    async def recovery_installation(self) -> UUID | None:
+        """Read a provisioned lineage marker without auto-enrolling the store."""
+        await self.initialize()
+        def read() -> UUID | None:
+            with closing(self._connect()) as connection:
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+                return self._read_recovery_installation(connection)
+        return await asyncio.to_thread(read)
+
+    async def provision_recovery_installation(self) -> UUID:
+        """Explicit opt-in setup; preserve an identity that this database already has."""
+        await self.initialize()
+        def provision() -> UUID:
+            with closing(self._connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                existing = self._read_recovery_installation(connection)
+                if existing is not None:
+                    return existing
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS lila_recovery_installation("
+                    "singleton INTEGER PRIMARY KEY CHECK(singleton=1), installation_id TEXT NOT NULL)"
+                )
+                installation = uuid4()
+                connection.execute("INSERT INTO lila_recovery_installation VALUES (1, ?)", (str(installation),))
+                return installation
+        return await asyncio.to_thread(provision)
+
+    def _require_recovery_installation(self, connection: sqlite3.Connection, expected: UUID) -> None:
+        if not isinstance(expected, UUID) or self._read_recovery_installation(connection) != expected:
+            raise LilaStoreIntegrityError("Lila recovery installation does not match")
+
+    async def read_bound_recovery_generation(self, expected: UUID) -> UUID | None:
+        await self.initialize()
+        def read() -> UUID | None:
+            with closing(self._connect()) as connection:
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+                self._require_recovery_installation(connection, expected)
+                return self._read_recovery_generation(connection)
+        return await asyncio.to_thread(read)
+
     async def agent_recovery_generation(self) -> UUID | None:
         await self.initialize()
 
@@ -2149,6 +2216,7 @@ class SqliteLilaStore:
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
     ) -> tuple[str, str, str, str]:
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a non-empty string")
@@ -2156,7 +2224,13 @@ class SqliteLilaStore:
         conversation_key = self._resource_key("conversation", conversation_id, 128)
         request_key = self._resource_key("turn", idempotency_key, 128)
         selected = model_id if model_id is not None else "<configured-default>"
-        if lesson_scope is not None:
+        if expected_route is not None:
+            body = json.dumps([
+                user_message, model_id, str(report_review_id) if report_review_id else None,
+                lesson_scope, expected_route,
+            ], ensure_ascii=False, separators=(",", ":"))
+            digest = self._sign_turn_request(owner_key, conversation_key, body, version="v4-expected-route")
+        elif lesson_scope is not None:
             body = json.dumps([
                 user_message, model_id, str(report_review_id) if report_review_id else None, lesson_scope,
             ], ensure_ascii=False, separators=(",", ":"))
@@ -2185,18 +2259,20 @@ class SqliteLilaStore:
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
     ) -> CoreTurnResponse | None:
         ConversationMessage(role="user", content=user_message)
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope, expected_route
         )
         # Older stores did not include model selection in the signed request.
         # Match those rows only for a default-model retry whose message cannot
         # be mistaken for a model suffix in the newer encoding.
         legacy_digest = (
             self._sign_turn_request(owner_key, conversation_key, user_message)
-            if model_id is None and report_review_id is None and lesson_scope is None and "\0" not in user_message
+            if model_id is None and report_review_id is None and lesson_scope is None
+            and expected_route is None and "\0" not in user_message
             else None
         )
         return await asyncio.to_thread(
@@ -2232,15 +2308,49 @@ class SqliteLilaStore:
             conversation_id,
         )
 
+    async def read_recovery_receipt(
+        self,
+        *,
+        principal_id: str,
+        conversation_id: str,
+        idempotency_key: str,
+        expected_installation_id: UUID | None = None,
+    ) -> tuple[UUID | None, str, CoreTurnResponse | None]:
+        """For an authenticated caller: generation and receipt from one read snapshot."""
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValueError("idempotency_key must be a non-empty string")
+        await self.initialize()
+        owner_key = self._owner_key(principal_id)
+        conversation_key = self._resource_key("conversation", conversation_id, 128)
+        request_key = self._resource_key("turn", idempotency_key, 128)
+
+        def read() -> tuple[UUID | None, str, CoreTurnResponse | None]:
+            with closing(self._connect()) as connection:
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+                if expected_installation_id is not None:
+                    self._require_recovery_installation(connection, expected_installation_id)
+                generation = self._read_recovery_generation(connection)
+                status, result = self._get_idempotent_turn_result_sync(
+                    owner_key, conversation_key, request_key, conversation_id, connection=connection,
+                )
+                return generation, status, result
+
+        return await asyncio.to_thread(read)
+
     def _get_idempotent_turn_result_sync(
         self,
         owner_key: str,
         conversation_key: str,
         request_key: str,
         conversation_id: str,
+        *,
+        connection: sqlite3.Connection | None = None,
     ) -> tuple[str, CoreTurnResponse | None]:
         cached: tuple[bytes, bytes] | None = None
-        connection = self._connect()
+        own_connection = connection is None
+        if connection is None:
+            connection = self._connect()
         try:
             row = connection.execute(
                 "SELECT conversation_key, state, response_nonce, response_ciphertext "
@@ -2259,7 +2369,8 @@ class SqliteLilaStore:
                 raise LilaStoreIntegrityError("Stored Lila idempotency result is invalid")
             cached = (bytes(row["response_nonce"]), bytes(row["response_ciphertext"]))
         finally:
-            connection.close()
+            if own_connection:
+                connection.close()
 
         plaintext = self._decrypt(
             cached[0],
@@ -2380,6 +2491,7 @@ class SqliteLilaStore:
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -2390,7 +2502,7 @@ class SqliteLilaStore:
             raise ValueError("idempotent response conversation does not match the request")
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope, expected_route
         )
         response_payload = bytearray(validated_response.model_dump_json().encode("utf-8"))
         try:
@@ -2509,10 +2621,11 @@ class SqliteLilaStore:
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
     ) -> None:
         await self.initialize()
         owner_key, conversation_key, request_key, digest = self._idempotency_material(
-            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope
+            principal_id, conversation_id, idempotency_key, user_message, model_id, report_review_id, lesson_scope, expected_route
         )
         await asyncio.to_thread(
             self._release_idempotent_turn_sync,
@@ -3653,6 +3766,61 @@ class SqliteLilaStore:
         return StoredMemoryRecord(
             **memory.model_dump(), created_at_ms=row["created_at_ms"], updated_at_ms=row["updated_at_ms"],
         )
+
+    def _memory_edit_token(self, owner: str, key: str, row: sqlite3.Row) -> str:
+        data = self._aad("memory-edit-v1", owner, key) + row["nonce"] + row["ciphertext"]
+        return hmac.new(self._index_key, data, hashlib.sha256).hexdigest()
+
+    async def get_memory_edit_state(
+        self, *, principal_id: str, memory_id: str,
+    ) -> tuple[StoredMemoryRecord, str] | None:
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("memory", memory_id, 128)
+        row = await asyncio.to_thread(self._get_memory_row, owner, key)
+        if row is None:
+            return None
+        memory = self._decode_memory(owner, key, row["nonce"], row["ciphertext"])
+        record = StoredMemoryRecord(
+            **memory.model_dump(), created_at_ms=row["created_at_ms"], updated_at_ms=row["updated_at_ms"],
+        )
+        return record, self._memory_edit_token(owner, key, row)
+
+    async def update_memory_if_current(
+        self, *, principal_id: str, memory_id: str, content: str, expected_edit_token: str,
+    ) -> str:
+        if (not isinstance(expected_edit_token, str) or re.fullmatch(r"[a-f0-9]{64}", expected_edit_token) is None
+                or not isinstance(content, str) or not content.strip() or len(content) > 4000):
+            raise ValueError("Invalid memory edit")
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("memory", memory_id, 128)
+        return await asyncio.to_thread(self._update_memory_if_current_sync, owner, key, content, expected_edit_token)
+
+    def _update_memory_if_current_sync(self, owner: str, key: str, content: str, expected: str) -> str:
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                query = "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?"
+                row = connection.execute(query, (owner, key)).fetchone()
+                if row is None or not hmac.compare_digest(self._memory_edit_token(owner, key, row), expected):
+                    raise MemoryEditConflict("Memory no longer matches the editor")
+                previous = self._decode_memory(owner, key, row["nonce"], row["ciphertext"])
+                if previous.memory_id.startswith("agent-outcome-") or (
+                    previous.metadata is not None and previous.metadata.origin == "core_verified_task"
+                ):
+                    raise ValueError("Verified task memories are written by the task store")
+                if previous.content == content:
+                    return expected
+                updated = MemorySnippet.model_validate({**previous.model_dump(), "content": content})
+                self._archive_memory_revision(connection, owner, key, previous)
+                self._put_indexed_memory(
+                    connection, owner, key, updated, self._term_keys(owner, content), int(time.time() * 1000),
+                )
+                saved = connection.execute(query, (owner, key)).fetchone()
+                if saved is None:
+                    raise LilaStoreIntegrityError("Memory edit was not saved")
+                return self._memory_edit_token(owner, key, saved)
 
     async def load_memory_evidence(
         self, *, principal_id: str, memory_id: str

@@ -89,7 +89,14 @@ class TaskClientTests(unittest.TestCase):
 
     def test_create_and_authorize_use_same_authenticated_core(self):
         requests = []
-        snapshot = {"task_id": TASK_ID, "revision": 2, "state": "awaiting_approval", "plan": {"digest": DIGEST}}
+        goal = {"objective": "Inspect the fixture", "workspace_id": "fixture",
+                "conversation_id": str(UUID(int=4))}
+        snapshot = {"task_id": TASK_ID, "revision": 2, "state": "awaiting_approval",
+                    "goal": dict(goal), "plan": {"digest": DIGEST, "revision": 1, "steps": [
+                        {"id": "inspect", "tool_id": "workspace.read", "tool_version": 1,
+                         "verification": "sha256", "timeout_seconds": 5,
+                         "arguments": {"path": "fixture.txt"}}
+                    ]}}
 
         def open_request(request, timeout):
             requests.append(request)
@@ -103,7 +110,7 @@ class TaskClientTests(unittest.TestCase):
         token = "lila_" + "Z" * 43
         client.connect_local(token)
         key = str(UUID(int=1))
-        client.create_task({"objective": "Inspect the fixture"}, key)
+        self.assertEqual(client.create_task(goal, key), snapshot)
         client.review_task(TASK_ID, 2, DIGEST, "approve")
         self.assertEqual(client.list_task_events(TASK_ID, after=1), [snapshot])
         self.assertEqual(requests[1].get_header("Idempotency-key"), key)
@@ -112,6 +119,27 @@ class TaskClientTests(unittest.TestCase):
             "revision": 2, "digest": DIGEST, "decision": "approve", "ttl_seconds": 120,
         })
         self.assertTrue(requests[2].selector.endswith(f"/{TASK_ID}/approvals"))
+
+    def test_create_rejects_response_for_another_chat_without_resending(self):
+        requests = []
+        goal = {"objective": "Inspect the fixture", "workspace_id": "fixture",
+                "conversation_id": str(UUID(int=4))}
+
+        def open_request(request, timeout):
+            if request.selector.endswith("/providers"):
+                return FakeResponse(b'{"providers":[]}')
+            requests.append(request)
+            reply = {"task_id": TASK_ID, "revision": 1, "state": "created",
+                     "goal": dict(goal, conversation_id=str(UUID(int=5)))}
+            return FakeResponse(json.dumps(reply).encode())
+
+        client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=open_request)
+        client.connect_local("lila_" + "Z" * 43)
+        key = str(UUID(int=1))
+        with self.assertRaises(LilaApiError):
+            client.create_task(goal, key)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].get_header("Idempotency-key"), key)
 
     def test_rejects_mismatched_response_task(self):
         def open_request(request, timeout):

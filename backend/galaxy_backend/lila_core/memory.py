@@ -207,6 +207,7 @@ class ConversationHistoryWriter(Protocol):
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
     ) -> CoreTurnResponse | None:
         """Claim a key or return its previously committed response.
 
@@ -225,6 +226,7 @@ class ConversationHistoryWriter(Protocol):
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
         assistant_message: str,
         response: CoreTurnResponse,
     ) -> None:
@@ -241,6 +243,7 @@ class ConversationHistoryWriter(Protocol):
         model_id: str | None = None,
         report_review_id: UUID | None = None,
         lesson_scope: str | None = None,
+        expected_route: tuple[str, str] | None = None,
     ) -> None:
         """Release a reservation only when provider execution has not started."""
         ...

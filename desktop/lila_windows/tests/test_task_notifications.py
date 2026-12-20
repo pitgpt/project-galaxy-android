@@ -96,8 +96,11 @@ class TaskNotificationTests(unittest.TestCase):
         self.wait(lambda: len(self.notifications) == 1)
         self.assertEqual(self.notifications, [(TITLE, "Выполнена")])
         self.assertIsNone(self.window._schedule)
-        app = SimpleNamespace(client=self.client, tasks_window=self.window)
-        LilaDesktopApp._open_tasks(app)
+        app = object.__new__(LilaDesktopApp)
+        app.client = self.client
+        app.tasks_window = self.window
+        app.conversation_id = self.window.conversation_id
+        app._open_tasks()
         self.wait(lambda: not self.window._busy)
         self.assertNotEqual(self.window.state(), "withdrawn")
         self.refresh()

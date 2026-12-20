@@ -4,36 +4,57 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from collections.abc import Callable
 from inspect import signature
+from sqlite3 import DatabaseError
 import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
+from typing import Literal
 import uuid
 
 from .voice import dictate
 from .playback import SpeechPlayback
 from .credentials import load_desktop_token
-from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
+from .client import (ConnectionSettings, LilaApiError, LilaClient, LilaRouteMismatch,
+                     LilaRouteUnsupported, stable_conversation_id)
 from .task_window import TaskWindow
+from .review_window import IdentityReviewWindow
+from .m01_backup_panel import M01BackupPanel
+from .m01_operator_composition import M01OperatorComposition, ROOT_ENV
+from .route_draft_slots import Attempt, Draft, Scope, Slots
 
 
 _HAS_STT_CHOICES = 'engine' in signature(dictate).parameters
 
 
+
 class LilaDesktopApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(
+        self, root: tk.Tk, *, m01_trusted_root: str | None = None,
+        cold_send_preflight: Callable[[LilaClient, Scope, str, tuple[str, str]], bool | Literal["occupied"]] | None = None,
+        cold_display_observer: Callable[[LilaClient, Scope, str, str], None] | None = None,
+    ):
         self.root = root
+        # Unset in the normal launcher. A test composition must independently
+        # verify the authoritative Core scope before storing these identifiers.
+        self._cold_send_preflight = cold_send_preflight
+        self._cold_display_observer = cold_display_observer
+        self._cold_attempt: tuple[LilaClient, Scope, str] | None = None
         self.root.title("Lila — Galaxy")
         self.root.geometry("860x660")
         self.root.minsize(580, 420)
         self.history: list[dict] = []
         self.history_hidden = False
         self.events: queue.Queue = queue.Queue()
+        self._m01_panel = M01BackupPanel(root, self.events)
+        self._m01_selection = M01OperatorComposition(self, m01_trusted_root)
         self.client: LilaClient | None = None
         self.tasks_window: TaskWindow | None = None
+        self.identity_review_window: IdentityReviewWindow | None = None
         self.conversation_id: str | None = None
         self.main_conversation_id: str | None = None
         self.navigation_generation = 0
@@ -46,7 +67,11 @@ class LilaDesktopApp:
         self.playback: SpeechPlayback | None = None
         self.dictation_stop: threading.Event | None = None
         self.operation_busy = False
+        self._connection_pending = False
         self.pending: tuple[str, str, str | None, str | None, str | None] | None = None
+        self._server_observed_key: str | None = None
+        self.route_slots = Slots()
+        self._strict_reselect_required: Scope | None = None
         self.report_review_id: str | None = None
         self.lesson_scope: str | None = None
         self._build()
@@ -54,6 +79,26 @@ class LilaDesktopApp:
         self.root.after(50, self._apply_dark_frame, self.root)
         self.root.after(75, self._drain_events)
         self.root.after(0, self._connect_saved_token)
+
+    def _choose_m01_snapshot(self) -> None:
+        outcome = self._m01_selection.choose(lambda: simpledialog.askstring(
+            "Выбор снимка M01",
+            "Относительное имя снимка в настроенном доверенном каталоге (через /):",
+            parent=self.root,
+        ))
+        if outcome != "SUPERSEDED":
+            self._m01_panel.open()
+
+    def bind_m01_readonly(self, authority, source, snapshot=None) -> bool:
+        """Explicit trusted local M01 composition; call only on the UI thread."""
+        return self._m01_panel.bind(authority, source, snapshot)
+
+    def set_m01_snapshot(self, snapshot) -> None:
+        """The trusted selection owner supplies the new immutable snapshot."""
+        self._m01_panel.set_snapshot(snapshot)
+
+    def unbind_m01_readonly(self) -> None:
+        self._m01_panel.unbind()
 
     def _apply_dark_frame(self, window: tk.Toplevel | tk.Tk) -> None:
         if os.name != "nt":
@@ -109,6 +154,9 @@ class LilaDesktopApp:
         menu.add_separator()
         menu.add_command(label="Очистить экран", command=self._clear_screen)
         menu.add_command(label="Показать историю", command=self._show_history)
+        menu.add_command(label="Состояние резервных копий", command=self._m01_panel.open)
+        menu.add_command(label="Выбрать снимок M01", command=self._choose_m01_snapshot)
+        menu.add_command(label="Отозвать выбор M01", command=self._m01_selection.revoke)
         settings.configure(menu=menu)
 
         self.settings_window = tk.Toplevel(self.root, background=background)
@@ -165,6 +213,8 @@ class LilaDesktopApp:
         self.memory_button.pack(side="left", padx=(8, 0))
         self.profile_button = ttk.Button(model_row, text="Профиль", command=self._load_profile, state="disabled")
         self.profile_button.pack(side="left", padx=(8, 0))
+        self.identity_review_button = ttk.Button(model_row, text="Предложения", command=self._open_identity_review, state="disabled")
+        self.identity_review_button.pack(side="left", padx=(8, 0))
         self.transcript = ScrolledText(
             self.root, wrap="word", state="disabled", font=("Segoe UI", 11),
             background=panel, foreground=text, selectbackground="#5060d0",
@@ -184,9 +234,16 @@ class LilaDesktopApp:
         self.message_entry.bind("<Return>", lambda _event: self._send())
         self.send_button = ttk.Button(action_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
         self.send_button.pack(side="right")
-        self.retry_button = ttk.Button(action_row, text="Повторить", command=self._retry, state="disabled")
+        self.retry_button = ttk.Button(action_row, text="Проверить ответ", command=self._retry, state="disabled")
         self.report_attachment = ttk.Button(action_row, text="Убрать проверку", command=self._clear_report_attachment)
         self.lesson_attachment = ttk.Button(action_row, command=self._clear_lesson_scope)
+        self.strict_route = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.settings_window, text="Проверять точную модель при удалённой отправке",
+                        variable=self.strict_route, command=self._strict_route_changed).pack(anchor="w", padx=12)
+        ttk.Button(self.settings_window, text="Подтвердить выбранную модель", command=self._select_model
+                   ).pack(anchor="w", padx=12)
+        self.restore_route_draft_button = ttk.Button(action_row, text="Вернуть черновик",
+                                                     command=self._restore_rejected_route_draft)
         speech_row = ttk.Frame(self.settings_window)
         speech_row.pack(fill="x", padx=12, pady=(6, 14))
         ttk.Label(speech_row, text="Распознавание:").pack(side="left")
@@ -209,9 +266,38 @@ class LilaDesktopApp:
         self.settings_window.lift()
         self.settings_window.after_idle(self._apply_dark_frame, self.settings_window)
 
+    def _open_identity_review(self) -> None:
+        if self.client is None or not self.client.settings.is_local or self.operation_busy:
+            return
+        existing = self.identity_review_window
+        if existing is not None and existing.winfo_exists():
+            if existing._active():
+                existing.lift()
+                return
+            existing.destroy()
+        self.identity_review_window = IdentityReviewWindow(self.root, lambda: self.client)
+
+    def _clear_identity_review(self) -> None:
+        review = self.identity_review_window
+        self.identity_review_window = None
+        if review is not None and review.winfo_exists():
+            review.destroy()
+
+    def _sync_task_window_chat(self) -> None:
+        window = getattr(self, "tasks_window", None)
+        if window is None or not window.winfo_exists():
+            return
+        if window.client is not self.client:
+            window.destroy()
+            self.tasks_window = None
+            return
+        # Defaults for future forms only. Existing forms own their captured chat.
+        window.conversation_id = self.conversation_id
+
     def _open_tasks(self) -> None:
         if self.client is None:
             return
+        self._sync_task_window_chat()
         if self.tasks_window is not None and self.tasks_window.winfo_exists():
             self.tasks_window.show()
             return
@@ -263,9 +349,46 @@ class LilaDesktopApp:
         self._render_history(self.history)
         self.status.set("История показана")
 
+    def _strict_enabled(self) -> bool:
+        option = getattr(self, "strict_route", None)
+        return bool(self.client is not None and not self.client.settings.is_local and option is not None and option.get())
+
+    def _strict_needs_reselect(self) -> bool:
+        needed = getattr(self, "_strict_reselect_required", None)
+        return bool(needed is not None and needed == Scope(self.navigation_generation, self.conversation_id))
+
+    def _strict_route_changed(self) -> None:
+        if not self.operation_busy:
+            self._busy(False, self.status.get())
+
+    def _held_route_draft(self) -> bool:
+        slots = getattr(self, "route_slots", None)
+        return slots is not None and slots.rejected is not None
+
+    def _restore_rejected_route_draft(self, *, announce: bool = True) -> bool:
+        if self.operation_busy or self.pending or not self.navigation_history_ready:
+            return False
+        editor = Draft(self.message.get(), self.report_review_id, self.lesson_scope)
+        scope = Scope(self.navigation_generation, self.conversation_id)
+        slots, restored = self.route_slots.restore_into_empty_editor(scope, editor)
+        if slots is self.route_slots:
+            if announce and self._held_route_draft():
+                self.status.set("Отклонённый текст сохранён отдельно. Чтобы вернуть его, освободите поле ввода и вложения.")
+            return False
+        self.route_slots = slots
+        self.message.set(restored.text)
+        if restored.report:
+            self._attach_report(restored.report)
+        if restored.lesson:
+            self._attach_lesson_scope(restored.lesson)
+        if announce:
+            self._busy(False, "Черновик возвращён. Подтвердите модель перед новой отправкой.")
+        return True
+
     def _navigation_allowed(self) -> bool:
         return bool(self.client and self.main_conversation_id and not self.operation_busy
-                    and not self.pending and self.dictation_stop is None and not self.speaking)
+                    and not self.pending and not self._held_route_draft()
+                    and self.dictation_stop is None and not self.speaking)
 
     def _update_navigation_controls(self) -> None:
         allowed = self._navigation_allowed()
@@ -275,10 +398,13 @@ class LilaDesktopApp:
         self.main_chat_button.configure(state="normal" if can_return else "disabled")
         # Do not let an old dictation result become a draft for a different owner.
         self.connect_button.configure(state="disabled" if (self.operation_busy
-                                      or self.dictation_stop is not None or self.speaking) else "normal")
+                                      or self._held_route_draft() or self.dictation_stop is not None or self.speaking) else "normal")
 
     def _reset_conversation(self, history: list[dict]) -> None:
         self.pending = None
+        self.route_slots = Slots()
+        self._strict_reselect_required = None
+        self._server_observed_key = None
         self.pending_model_selection = None
         self.message.set("")
         self._clear_report_attachment()
@@ -302,6 +428,7 @@ class LilaDesktopApp:
         self.navigation_generation += 1
         generation = self.navigation_generation
         self.conversation_id = conversation_id
+        self._sync_task_window_chat()
         self.navigation_history_ready = False
         self.navigation_model_sync = True
         self._reset_conversation([])
@@ -335,17 +462,25 @@ class LilaDesktopApp:
             self._connect(token)
 
     def _connect(self, saved_token: str | None = None) -> None:
-        if self.operation_busy or self.dictation_stop is not None or self.speaking:
+        if self.operation_busy or self._held_route_draft() or self.dictation_stop is not None or self.speaking:
             return
         if self.pending:
             # Keep the old client and retry state until the replacement connection
             # has authenticated and loaded its main history successfully.
             pending, client, generation = self.pending, self.client, self.navigation_generation
+            saved = getattr(self, "_cold_attempt", None)
+            retained = (saved is not None and saved[0] is client
+                        and saved[1] == Scope(generation, self.conversation_id) and saved[2] == pending[1])
+            consequence = (
+                "Запись о запросе сохранена. После переподключения сверить её можно только "
+                "в исходном чате при совпадении учётной записи и базы. "
+                if retained else
+                "После успешного переподключения проверить этот запрос в Desktop уже не получится. "
+            )
             if not messagebox.askyesno(
-                "Отказаться от локального повтора?",
-                "После успешного переподключения повтор этого запроса в Desktop будет недоступен. "
-                "Ход на сервере не отменяется. Если подключение не удастся, повтор сохранится. "
-                "Продолжить?",
+                "Переподключиться?" if retained else "Прекратить локальную проверку ответа?",
+                consequence + "Ход на сервере не отменяется. "
+                "Если подключение не удастся, проверка останется доступна. Продолжить?",
                 parent=self.root,
             ):
                 return
@@ -385,8 +520,9 @@ class LilaDesktopApp:
                     history = client.get_history(conversation_id)
                     self.events.put(("connected", client, conversation_id, providers, selection, history))
             except Exception as error:
-                self.events.put(("failure", "Не удалось подключиться", _safe_message(error)))
+                self.events.put(("connection_failure", "Не удалось подключиться", _safe_message(error)))
 
+        self._connection_pending = True
         threading.Thread(target=work, daemon=True).start()
 
     def _load_catalog(self) -> None:
@@ -400,7 +536,7 @@ class LilaDesktopApp:
         if self.dictation_stop is not None:
             self.dictation_stop.set()
             return
-        if self.speaking:
+        if self.speaking or getattr(self, "_connection_pending", False):
             return
         engine = {"Whisper CUDA": "whisper", "Whisper CPU INT8": "whisper_cpu"}.get(self.stt_engine.get(), "windows")
         stop = self.dictation_stop = threading.Event()
@@ -427,6 +563,11 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _close(self) -> None:
+        self._clear_identity_review()
+        try:
+            self._m01_selection.shutdown()
+        finally:
+            self._m01_panel.shutdown()
         if self.playback is not None:
             self.playback.stop()
         if self.dictation_stop is not None:
@@ -518,7 +659,7 @@ class LilaDesktopApp:
         ttk.Label(window, textvariable=status_text).pack(anchor="w", padx=10)
         busy = False
 
-        def request(action, completed) -> None:
+        def request(action, completed, failed=None) -> None:
             nonlocal busy
             if busy or self.client is not client or not window.winfo_exists():
                 return
@@ -532,6 +673,8 @@ class LilaDesktopApp:
                     return
                 if error is not None:
                     status_text.set(error)
+                    if failed is not None:
+                        failed(error)
                 else:
                     completed(value)
 
@@ -604,25 +747,43 @@ class LilaDesktopApp:
             item = selected_record()
             if item is None:
                 return
-            editor = tk.Toplevel(window)
-            editor.title("Исправить воспоминание")
-            editor.geometry("620x280")
-            entry = ScrolledText(editor, wrap="word")
-            entry.pack(fill="both", expand=True, padx=10, pady=10)
-            entry.insert("1.0", item["content"])
+            memory_id = item["memory_id"]
 
-            def save() -> None:
-                text = entry.get("1.0", "end-1c")
+            def open_editor(state) -> None:
+                saved_content, marker = state
+                editor = tk.Toplevel(window)
+                editor.title("Исправить воспоминание")
+                editor.geometry("620x280")
+                entry = ScrolledText(editor, wrap="word")
+                entry.pack(fill="both", expand=True, padx=10, pady=10)
+                entry.insert("1.0", saved_content)
+                editor_status = tk.StringVar()
+                ttk.Label(editor, textvariable=editor_status, wraplength=560).pack(anchor="w", padx=10)
 
-                def saved(_result) -> None:
-                    if editor.winfo_exists():
-                        editor.destroy()
-                    run_search()
+                def save() -> None:
+                    text = entry.get("1.0", "end-1c")
+                    expected = marker
 
-                request(lambda: client.save_memory_content(item["memory_id"], text), saved)
+                    def saved(new_marker) -> None:
+                        nonlocal marker
+                        marker = new_marker
+                        if editor.winfo_exists():
+                            if entry.get("1.0", "end-1c") == text:
+                                editor.destroy()
+                            else:
+                                editor_status.set("Отправленная версия сохранена. Новый черновик остался здесь.")
+                        run_search()
 
-            ttk.Button(editor, text="Сохранить", command=save).pack(anchor="e", padx=10, pady=(0, 10))
-            entry.focus_set()
+                    def failed(error) -> None:
+                        if editor.winfo_exists():
+                            editor_status.set(error)
+
+                    request(lambda: client.save_guarded_memory_content(memory_id, text, expected), saved, failed)
+
+                ttk.Button(editor, text="Сохранить", command=save).pack(anchor="e", padx=10, pady=(0, 10))
+                entry.focus_set()
+
+            request(lambda: client.get_memory_edit_state(memory_id), open_editor)
 
         def update_state(state: str) -> None:
             item = selected_record()
@@ -669,6 +830,23 @@ class LilaDesktopApp:
         if self.client.settings.is_local:
             self.status.set("Модель выбрана для следующего сообщения")
             return
+        if self._strict_enabled():
+            client = self.client
+            scope = Scope(self.navigation_generation, self.conversation_id)
+            pair = (selected["provider_id"], selected["model_id"])
+            self._strict_reselect_required = scope
+
+            def confirm_choice():
+                result = client.select_model(scope.chat, *pair)
+                if (not isinstance(result, dict) or result.get("selected") is not True
+                        or result.get("conversation_id") != scope.chat
+                        or (result.get("provider_id"), result.get("model_id")) != pair):
+                    raise LilaApiError(None, "Core не подтвердил точный выбор модели.")
+                return client, scope
+
+            self._busy(True, "Подтверждаю выбор модели…")
+            self._run_api("strict_model_selected", confirm_choice)
+            return
         self._busy(True, "Сохраняю выбор модели…")
         self._run_api(
             "model_selected",
@@ -688,12 +866,49 @@ class LilaDesktopApp:
         if (self.operation_busy or not self.client or not self.conversation_id or self.pending
                 or not self.navigation_history_ready):
             return
-        message = self.message.get().strip()
+        if self._held_route_draft():
+            self.status.set("Сначала верните сохранённый отклонённый черновик.")
+            return
+        typed_message = self.message.get()
+        message = typed_message.strip()
         if not message:
             return
         selected = self._selected_provider()
         local = self.client.settings.is_local
-        # Snapshot an explicit remote choice for retry as well as navigation sync.
+        strict = self._strict_enabled()
+        if strict and self._strict_needs_reselect():
+            self.status.set("Сначала подтвердите выбранную модель. Черновик сохранён.")
+            return
+        if strict and not selected:
+            self.status.set("Сначала выберите точную модель. Черновик сохранён.")
+            return
+        preflight = getattr(self, "_cold_send_preflight", None)
+        if preflight is not None and local and not selected:
+            self.status.set("Сначала выберите модель для восстановления запроса. Черновик сохранён.")
+            return
+        key = str(uuid.uuid4())
+        if strict or (local and preflight is not None):
+            attempt = Attempt(
+                Scope(self.navigation_generation, self.conversation_id), key,
+                (selected["provider_id"], selected["model_id"]),
+                Draft(typed_message, self.report_review_id, self.lesson_scope),
+            )
+            next_slots = self.route_slots.submitted(attempt) if strict else None
+            if preflight is not None:
+                try:
+                    recorded = preflight(self.client, attempt.scope, key, attempt.route)
+                except (DatabaseError, OSError, ValueError, RuntimeError):
+                    recorded = False
+                if recorded is not True:
+                    self.status.set(
+                        "Предыдущая попытка ещё не сверена. Черновик сохранён." if recorded == "occupied"
+                        else "Не удалось сохранить попытку. Запрос не отправлен, черновик сохранён."
+                    )
+                    return
+                self._cold_attempt = self.client, attempt.scope, key
+            if next_slots is not None:
+                self.route_slots = next_slots
+        # Snapshot an explicit remote choice for initial navigation sync.
         self.pending_model_selection = (
             (selected["provider_id"], selected["model_id"])
             if selected and not local else None
@@ -701,7 +916,7 @@ class LilaDesktopApp:
         # Store the count of assistant messages before sending the turn
         assistant_count_before = sum(1 for item in self.history if item.get("role") == "assistant")
         self.pending = (
-            message, str(uuid.uuid4()), selected["model_id"] if selected and local else None,
+            message, key, selected["model_id"] if selected and local else None,
             self.report_review_id, self.lesson_scope, assistant_count_before,
         )
         self._clear_report_attachment()
@@ -718,7 +933,27 @@ class LilaDesktopApp:
         assert self.client is not None and self.conversation_id is not None and self.pending is not None
         message, key, model_id, report_review_id, lesson_scope, assistant_count_before = self.pending
         client, conversation_id = self.client, self.conversation_id
-        model_selection = self.pending_model_selection if reconcile or self.navigation_model_sync else None
+        model_selection = self.pending_model_selection if not reconcile and self.navigation_model_sync else None
+        slots = getattr(self, "route_slots", None)
+        candidate = slots.pending if slots else None
+        strict_attempt = candidate if candidate is not None and candidate.key == key else None
+        if strict_attempt is not None:
+            model_selection = None  # never silently change the shared selection for a strict retry
+        previously_observed = getattr(self, "_server_observed_key", None) == key
+        origin = getattr(self, "_cold_attempt", None)
+        observer = getattr(self, "_cold_display_observer", None)
+        if (observer is None or origin is None or origin[0] is not client
+                or origin[1] != Scope(self.navigation_generation, conversation_id) or origin[2] != key):
+            origin = None
+
+        def complete(result, history, replay=None):
+            event = ("turn_complete", result, history, assistant_count_before)
+            if origin is not None:
+                event += (replay, origin)
+            elif replay is not None:
+                event += (replay,)
+            self.events.put(event)
+
         self._busy(True, "Проверяю состояние ответа…" if reconcile else "Лила отвечает…")
         if not reconcile:
             self._transcript("Лила", "")
@@ -726,28 +961,55 @@ class LilaDesktopApp:
         def work() -> None:
             try:
                 if reconcile:
-                    status = client.get_turn_status(conversation_id, key)
+                    status, receipt = client.get_turn_receipt(conversation_id, key)
                     if status == "completed":
-                        history = client.get_history(conversation_id)
-                        self.events.put(("turn_complete", None, history, assistant_count_before))
+                        if (strict_attempt is not None
+                                and (receipt.get("provider_id"), receipt.get("model_id")) != strict_attempt.route):
+                            self.events.put(("strict_receipt_route_unconfirmed", key))
+                            return
+                        try:
+                            history = client.get_history(conversation_id)
+                        except LilaApiError:
+                            self.events.put(("completed_history_unavailable", key))
+                            return
+                        complete(None, history, (message, receipt["text"]))
                         return
                     if status == "pending":
-                        self.events.put(("turn_pending",))
+                        self.events.put(("turn_pending", key))
                         return
-                    self.events.put(("retry_stream",))
+                    if previously_observed and status == "missing":
+                        self.events.put(("registered_turn_unconfirmed", key))
+                        return
+                    self.events.put(("turn_outcome_unknown", key))
+                    return
                 if model_selection is not None:
                     client.select_model(conversation_id, *model_selection)
-                result = client.stream_turn(
-                    conversation_id,
-                    message,
-                    key,
-                    lambda text: self.events.put(("delta", text)),
-                    model_id=model_id,
-                    report_review_id=report_review_id,
-                    lesson_scope=lesson_scope,
-                )
-                history = client.get_history(conversation_id)
-                self.events.put(("turn_complete", result, history, assistant_count_before))
+                emit = lambda text: self.events.put(("delta", text))
+                if strict_attempt is not None:
+                    result = client.stream_turn_expected_route(
+                        conversation_id, message, key, strict_attempt.route, emit,
+                        report_review_id=report_review_id, lesson_scope=lesson_scope,
+                    )
+                else:
+                    result = client.stream_turn(
+                        conversation_id, message, key, emit, model_id=model_id,
+                        report_review_id=report_review_id, lesson_scope=lesson_scope,
+                    )
+                try:
+                    history = client.get_history(conversation_id)
+                except LilaApiError:
+                    if strict_attempt is None:
+                        raise
+                    # The exact Core response was already validated by the strict client.
+                    self.events.put(("completed_history_unavailable", key))
+                    return
+                complete(result, history)
+            except (LilaRouteMismatch, LilaRouteUnsupported) as error:
+                if strict_attempt is not None and not reconcile:
+                    self.events.put(("strict_route_refused", strict_attempt.scope, key, error.detail))
+                else:
+                    # A refusal of a later retry is not proof the first request did not reach Core.
+                    self.events.put(("turn_failed", "Исход запроса ещё не подтверждён. Исходный ключ сохранён."))
             except Exception as error:
                 self.events.put(("turn_failed", _safe_message(error)))
 
@@ -758,13 +1020,17 @@ class LilaDesktopApp:
             while True:
                 event = self.events.get_nowait()
                 name = event[0]
-                if name == "connected":
+                if name == "m01_ui":
+                    self._m01_panel.dispatch(event[1])
+                elif name == "connected":
+                    self._connection_pending = False
                     _, client, conversation_id, providers, selection, history = event
                     if self.tasks_window is not None and self.tasks_window.winfo_exists():
                         self.tasks_window.destroy()
                     # No authenticated Core-instance + owner pair is exposed by this client.
                     # Always use the newly connected session's existing main-chat ID.
                     self.navigation_generation += 1
+                    self._clear_identity_review()
                     self.client, self.conversation_id = client, conversation_id
                     self.main_conversation_id = conversation_id
                     self.navigation_history_ready = True
@@ -786,8 +1052,7 @@ class LilaDesktopApp:
                     self.message_entry.configure(state="normal")
                     self.send_button.configure(state="normal")
                     self._busy(False, "Подключено")
-                    if self.client.settings.is_local:
-                        self._load_catalog()
+                    # Provider discovery spends generation quota; only refresh on an explicit request.
                 elif name == "navigation_history":
                     _, generation, client, conversation_id, history, error = event
                     if (generation != self.navigation_generation or client is not self.client
@@ -815,6 +1080,11 @@ class LilaDesktopApp:
                 elif name == "memory_response":
                     _, finish, value, error = event
                     finish(value, error)
+                elif name == "strict_model_selected":
+                    client, scope = event[1]
+                    if (client is self.client and scope == Scope(self.navigation_generation, self.conversation_id)):
+                        self._strict_reselect_required = None
+                        self._busy(False, "Точная модель подтверждена.")
                 elif name == "model_selected":
                     self._busy(False, "Выбор модели сохранён для общего диалога")
                 elif name == "dictation_recording":
@@ -846,12 +1116,29 @@ class LilaDesktopApp:
                     self._append_delta(event[1])
                 elif name == "turn_complete":
                     # Event tuple: (name, result, history, assistant_count_before)
-                    _, result, history, assistant_count_before = event
-                    if self.history_hidden and result is None and history:
+                    _, result, history, assistant_count_before = event[:4]
+                    replay = event[4] if len(event) > 4 else None
+                    origin = event[5] if len(event) > 5 else None
+                    pending_message = None
+                    if origin is not None:
+                        client, scope, key = origin
+                        if (origin is not getattr(self, "_cold_attempt", None) or client is not self.client
+                                or scope != Scope(self.navigation_generation, self.conversation_id)
+                                or self.pending is None or self.pending[1] != key):
+                            continue
+                        pending_message = self.pending[0]
+                    if self.history_hidden and replay is not None:
+                        self._transcript("Лила · сверенный ответ", replay[1])
+                    elif self.history_hidden and result is None and history:
                         self._transcript("Лила", history[-1].get("content", ""))
                     elif self.history_hidden:
                         self._append_delta("\n\n")
+                    slots = getattr(self, "route_slots", None)
+                    if self.pending is not None and slots is not None:
+                        self.route_slots = slots.completed(Scope(self.navigation_generation, self.conversation_id),
+                                                           self.pending[1])
                     self.pending = None
+                    self._server_observed_key = None
                     self.pending_model_selection = None
                     self.navigation_model_sync = False
                     self.retry_button.configure(state="disabled")
@@ -878,7 +1165,19 @@ class LilaDesktopApp:
                     if result is None:
                         # Reconcile/retry completion: no streaming transcript, render from history
                         self._render_history(history)
-                        self._busy(False, "Ответ сохранён в истории")
+                        if replay is not None and not self.history_hidden:
+                            original, saved_reply = replay
+                            visible = any(
+                                user.get("role") == "user" and user.get("content") == original
+                                and assistant.get("role") == "assistant" and assistant.get("content") == saved_reply
+                                for user, assistant in zip(history, history[1:])
+                            )
+                            if not visible:
+                                self._transcript("Лила · сверенный ответ вне последних сообщений", saved_reply)
+                        if replay is not None:
+                            self.last_answer = replay[1]
+                            self.speech_button.configure(state="normal" if self.dictation_stop is None else "disabled")
+                        self._busy(False, "Ответ подтверждён Core" if replay is not None else "Ответ сохранён в истории")
                     elif observation_valid:
                         # Normal streaming completion with valid observation: transcript already has the active response.
                         # Insert marker directly into the transcript block, don't re-render from history.
@@ -895,17 +1194,66 @@ class LilaDesktopApp:
                         # Normal streaming completion with invalid observation: render history to update transcript
                         self._render_history(history)
                         self._busy(False, "Ответ сохранён в истории")
+                    # Confirm only a rendering path that actually displayed this text.
+                    if origin is not None and not self.history_hidden:
+                        text = replay[1] if replay is not None else (result or {}).get("text")
+                        rendered = replay is not None or (
+                            not observation_valid and isinstance(text, str) and any(
+                                user.get("role") == "user" and user.get("content") == pending_message
+                                and assistant.get("role") == "assistant" and assistant.get("content") == text
+                                for user, assistant in zip(history, history[1:])
+                            )
+                        )
+                        observer = getattr(self, "_cold_display_observer", None)
+                        if rendered and text and observer is not None:
+                            try:
+                                observer(*origin, text)
+                            except (DatabaseError, OSError, ValueError, RuntimeError):
+                                self.status.set("Ответ показан, но запись попытки пока не закрыта.")
                     # For valid observation during streaming, marker is temporary and will be replaced on next manual history refresh.
-                elif name == "retry_stream":
-                    self._transcript("Лила", "")
-                    self.status.set("Лила отвечает…")
+                elif name == "turn_outcome_unknown":
+                    if self.pending is not None and event[1] == self.pending[1]:
+                        self._busy(False, "Исход неизвестен. Запрос не отправлен повторно. Можно проверить снова.")
                 elif name == "turn_pending":
-                    self._busy(False, "Ответ на сервере ещё не завершён. Можно проверить снова.")
+                    if self.pending is not None and event[1] == self.pending[1]:
+                        self._server_observed_key = event[1]
+                        self._busy(False, "Ответ на сервере ещё не завершён. Можно проверить снова.")
+                elif name == "strict_receipt_route_unconfirmed":
+                    if self.pending is not None and event[1] == self.pending[1]:
+                        self._server_observed_key = event[1]
+                        self._busy(False, "Маршрут сохранённого ответа не подтверждён. Исходный ключ сохранён.")
+                elif name == "completed_history_unavailable":
+                    if self.pending is not None and event[1] == self.pending[1]:
+                        self._server_observed_key = event[1]
+                        self._busy(False, "Ответ подтверждён Core, но история пока недоступна. Можно проверить снова.")
+                elif name == "registered_turn_unconfirmed":
+                    if self.pending is not None and event[1] == self.pending[1]:
+                        self._busy(False, "Сервер больше не видит ранее принятый запрос. Сообщение повторно не отправлено.")
+                elif name == "strict_route_refused":
+                    _, scope, key, detail = event
+                    if (self.pending is not None and self.pending[1] == key
+                            and scope == Scope(self.navigation_generation, self.conversation_id)):
+                        held = self.route_slots.reject_before_dispatch(scope, key)
+                        if held is self.route_slots:
+                            continue
+                        self.route_slots = held
+                        self._strict_reselect_required = scope
+                        self.pending = None
+                        self.pending_model_selection = None
+                        self._server_observed_key = None
+                        self.operation_busy = False
+                        if not self.history_hidden:
+                            self._render_history(self.history)
+                        restored = self._restore_rejected_route_draft(announce=False)
+                        self._busy(False, detail + " "
+                                   + ("Черновик возвращён." if restored else "Исходный черновик сохранён отдельно."))
                 elif name == "turn_failed":
                     self.retry_button.configure(state="normal")
-                    self._busy(False, "Ошибка. Повтор доступен с тем же ключом")
+                    self._busy(False, "Ошибка. Можно проверить ответ по исходному ключу.")
                     messagebox.showerror("Lila Core", event[1])
-                elif name == "failure":
+                elif name in ("failure", "connection_failure"):
+                    if name == "connection_failure":
+                        self._connection_pending = False
                     _, title, detail = event
                     self._busy(False, "Ошибка соединения")
                     messagebox.showerror(title, detail)
@@ -1113,12 +1461,22 @@ class LilaDesktopApp:
         unavailable = busy or not self.client or not self.navigation_history_ready
         self.refresh_button.configure(state="disabled" if unavailable or self.pending else "normal")
         self.profile_button.configure(state="disabled" if unavailable else "normal")
+        self.identity_review_button.configure(
+            state="disabled" if unavailable or not self.client.settings.is_local else "normal")
         self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
         if self.pending and not busy:
             self.retry_button.pack(side="left", padx=(8, 0))
         else:
             self.retry_button.pack_forget()
-        self.send_button.configure(state="disabled" if unavailable or self.pending else "normal")
+        restore = getattr(self, "restore_route_draft_button", None)
+        if restore is not None:
+            if self._held_route_draft():
+                restore.pack(side="left", padx=6)
+            else:
+                restore.pack_forget()
+        strict_blocked = self._strict_enabled() and self._strict_needs_reselect()
+        self.send_button.configure(state="disabled" if unavailable or self.pending or self._held_route_draft()
+                                   or strict_blocked else "normal")
         self.model_picker.configure(state="disabled" if unavailable or self.pending or not self.providers else "normal")
 
 
@@ -1136,7 +1494,7 @@ def _safe_message(error: Exception) -> str:
 
 def main() -> None:
     root = tk.Tk()
-    LilaDesktopApp(root)
+    LilaDesktopApp(root, m01_trusted_root=os.environ.get(ROOT_ENV))
     root.mainloop()
 
 

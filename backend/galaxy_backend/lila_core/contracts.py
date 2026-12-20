@@ -37,6 +37,19 @@ class LilaCharacterProfile(BaseModel):
         return value
 
 
+class ExpectedConversationRoute(BaseModel):
+    """Client expectation for the already selected owner-managed route."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider_id: str = Field(min_length=1, max_length=64)
+    model_id: str = Field(min_length=1, max_length=256)
+
+    @property
+    def pair(self) -> tuple[str, str]:
+        return self.provider_id, self.model_id
+
+
 class CoreTurnRequest(BaseModel):
     """A single user turn; conversation history is loaded server-side."""
 
@@ -45,12 +58,19 @@ class CoreTurnRequest(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=12_000)
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    expected_route: ExpectedConversationRoute | None = None
     report_review_id: UUID | None = None
     lesson_scope: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]{1,96}$")
     explicit_response_format: ResponseFormat | None = Field(
         default=None,
         description="Format already specified in this turn's message. Suppresses response-format lessons.",
     )
+
+    @model_validator(mode="after")
+    def compatible_route_options(self):
+        if self.model_id is not None and self.expected_route is not None:
+            raise ValueError("model_id and expected_route cannot be combined")
+        return self
 
     @property
     def effective_lesson_scope(self) -> str | None:

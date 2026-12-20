@@ -1,6 +1,12 @@
 name: Lila Core Backend CI
 
 on:
+  workflow_call:
+    inputs:
+      rc28-base-only:
+        description: Run RC28 base regression; keep REF-01 acceptance in the offline guest.
+        type: boolean
+        default: false
   # The foundation branch is the first point in the stacked Core chain that
   # can carry this workflow to every descendant PR.
   push:
@@ -16,6 +22,7 @@ on:
       - feature/galaxy-lila-core-chat-client
       - codex/lila-core-provider-streaming
       - codex/lila-core-provider-integration
+      - integration/lila-core-desktop-v1
     paths:
       - "backend/**"
       - ".github/workflows/lila-core-backend-ci.yml"
@@ -74,8 +81,18 @@ jobs:
           docker compose run --rm --no-deps --entrypoint python backend -c "from pathlib import Path; p = Path('/var/lib/galaxy/lila/.volume-smoke'); p.write_text('lila-volume-ok')"
           docker compose run --rm --no-deps --entrypoint python backend -c "from pathlib import Path; p = Path('/var/lib/galaxy/lila/.volume-smoke'); assert p.read_text() == 'lila-volume-ok'; p.unlink()"
 
-      - name: Run complete backend regression suite
-        run: python -m pytest -q
+      - name: Run backend regression suite
+        env:
+          RC28_BASE_ONLY: ${{ inputs.rc28-base-only }}
+        run: |
+          if [ "$RC28_BASE_ONLY" = "true" ]; then
+            python -m pytest -q \
+              --ignore=tests/test_lila_reflection.py \
+              --ignore=tests/test_lila_revocation_ledger.py \
+              --ignore=tests/test_lila_revocation_service_state.py
+          else
+            python -m pytest -q
+          fi
 
       - name: Validate backup and restore with the SQLite library in the backend image
         run: |

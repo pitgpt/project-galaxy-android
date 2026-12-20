@@ -149,10 +149,20 @@ class AgentExecution:
         except PolicyDenied:
             return await self._fail(owner, task, "policy")
         assert contract is not None  # The policy gate verifies the versioned contract.
+        waiting_for_dependency = False
         for dependency in task.goal.dependencies:
             parent = await self.store.get_agent_task(owner, dependency)
-            if parent is None or parent.state is not TaskState.COMPLETED:
+            if parent is None:
                 return await self._fail(owner, task, "dependencies")
+            if parent.state is TaskState.COMPLETED:
+                continue
+            if parent.state not in {
+                TaskState.QUEUED, TaskState.RUNNING, TaskState.VERIFYING, TaskState.INTERRUPTED,
+            }:
+                return await self._fail(owner, task, "dependencies")
+            waiting_for_dependency = True
+        if waiting_for_dependency:
+            return task
         deadline = task.deadline_ms or now + task.goal.budget.seconds * 1000
         lease = uuid4()
         task = await self._change(

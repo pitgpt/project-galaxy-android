@@ -127,6 +127,8 @@ class AgentRuntime:
         cursors = {owner: None for owner in self.execution.roots}
         while True:
             self._wake.clear()
+            progressed = False
+            retry_pending = False
             for owner in cursors:
                 try:
                     records = await self.execution.store.list_agent_tasks(owner, limit=32, cursor=cursors[owner])
@@ -138,11 +140,20 @@ class AgentRuntime:
                             if task.state in {TaskState.CREATED, TaskState.PLANNING}:
                                 await self._plan(owner, task)
                             else:
-                                await self.execution.run_next(owner, task.task_id)
+                                advanced = await self.execution.run_next(owner, task.task_id)
+                                if advanced.revision != task.revision:
+                                    progressed |= (
+                                        len(advanced.checkpoints) > len(task.checkpoints)
+                                        or advanced.state in {TaskState.VERIFYING, TaskState.COMPLETED}
+                                    )
+                                    retry_pending |= advanced.state in states and advanced.error_code is not None
                         except (TaskConflict, LookupError):
                             continue  # Another worker or an owner control won the revision.
                 except (OSError, sqlite3.Error, RuntimeError, ValueError):
                     _LOG.warning("Core agent task worker could not advance its queue")
+            if progressed and not retry_pending:
+                await asyncio.sleep(0)
+                continue
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=1)
             except TimeoutError:

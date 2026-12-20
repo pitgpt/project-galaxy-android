@@ -8,6 +8,11 @@ def _worker():
     import asyncio, io, json, os, sys
     from pathlib import Path
     from uuid import uuid4
+
+    # A fresh Python process does not inherit pytest.ini's import search path.
+    test_file = Path(__file__).resolve()
+    sys.path[:0] = [str(test_file.parents[1]), str(test_file.parents[2])]
+
     import httpx
     from fastapi.testclient import TestClient
     from test_lila_core_api import FakeAuthenticator, FakeHttpClient, make_settings

@@ -1463,9 +1463,10 @@ def test_reopens_legacy_idempotency_rows_created_before_model_selection(tmp_path
 
     def legacy_material(
         principal_id, conversation_id, idempotency_key, user_message, model_id=None, report_review_id=None,
-        lesson_scope=None,
+        lesson_scope=None, expected_route=None,
     ):
         assert model_id is None and report_review_id is None and lesson_scope is None
+        assert expected_route is None
         owner, conversation, request, _ = material(
             principal_id, conversation_id, idempotency_key, user_message
         )

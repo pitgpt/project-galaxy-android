@@ -37,6 +37,35 @@ def speak(text: str) -> None:
         raise RuntimeError("Windows не смогла озвучить ответ.") from None
 
 
+def _vosk_local_path(model: Path) -> str:
+    """Vosk's Windows native loader requires an ASCII path on this build."""
+    original = str(model)
+    if os.name != "nt" or original.isascii():
+        return original
+
+    import ctypes
+    from ctypes import wintypes
+
+    short_path = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    short_path.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = short_path(original, buffer, len(buffer))
+    if 0 < length < len(buffer) and buffer.value.isascii():
+        alias = Path(buffer.value)
+        try:
+            if alias.is_absolute() and alias.samefile(model):
+                return str(alias)
+        except OSError:
+            pass
+    raise RuntimeError(
+        "\u0420\u0430\u0441\u043f\u043e\u0437\u043d\u0430\u0432\u0430\u043d\u0438\u0435 Vosk: "
+        "\u0440\u0430\u0441\u043f\u0430\u043a\u0443\u0439\u0442\u0435 \u0442\u0435\u0441\u0442\u043e\u0432\u0443\u044e \u0441\u0431\u043e\u0440\u043a\u0443 \u0432 "
+        "\u043f\u0443\u0442\u044c \u0431\u0435\u0437 \u043a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u044b \u0438 \u0434\u0440\u0443\u0433\u0438\u0445 "
+        "\u0441\u0438\u043c\u0432\u043e\u043b\u043e\u0432 \u0432\u043d\u0435 ASCII."
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def _load_recognizer_model():
     import vosk
@@ -45,7 +74,7 @@ def _load_recognizer_model():
     if not (model / "am" / "final.mdl").is_file():
         raise RuntimeError("Русская модель Vosk не установлена.")
     vosk.SetLogLevel(-1)
-    return vosk.Model(str(model))
+    return vosk.Model(_vosk_local_path(model))
 
 
 def recognize_pcm(chunks, sample_rate: int) -> str:
