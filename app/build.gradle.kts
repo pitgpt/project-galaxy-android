@@ -6,6 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val p0aIsolatedTest = providers.gradleProperty("galaxyP0aIsolatedTest").orNull == "true"
 val gitSha = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
 val galaxyApiBaseUrl = providers.gradleProperty("galaxyApiBaseUrl").orElse(providers.environmentVariable("GALAXY_API_BASE_URL")).getOrElse("https://api.galaxy.invalid")
 val supabaseUrl = providers.gradleProperty("supabaseUrl").orElse(providers.environmentVariable("SUPABASE_URL")).getOrElse("")
@@ -17,6 +18,7 @@ android {
     compileSdk = 36
     defaultConfig {
         applicationId = "com.pitgpt.galaxy"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 26
         targetSdk = 35
         versionCode = 4
@@ -25,6 +27,11 @@ android {
         buildConfigField("String", "GALAXY_API_BASE_URL", buildConfigString(galaxyApiBaseUrl))
         buildConfigField("String", "SUPABASE_URL", buildConfigString(supabaseUrl))
         buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", buildConfigString(supabasePublishableKey))
+    }
+    buildTypes {
+        getByName("debug") {
+            if (p0aIsolatedTest) applicationIdSuffix = ".p0a"
+        }
     }
     buildFeatures {
         compose = true
@@ -55,7 +62,10 @@ dependencies {
     val roomVersion = "2.7.0"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
+    implementation("net.zetetic:sqlcipher-android:4.20.0")
     ksp("androidx.room:room-compiler:$roomVersion")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
