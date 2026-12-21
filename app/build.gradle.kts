@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,11 +15,41 @@ val supabaseUrl = providers.gradleProperty("supabaseUrl").orElse(providers.envir
 val supabasePublishableKey = providers.gradleProperty("supabasePublishableKey").orElse(providers.environmentVariable("SUPABASE_PUBLISHABLE_KEY")).getOrElse("")
 fun buildConfigString(value: String) = "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
+val corePreview = providers.gradleProperty("galaxyCorePreview").getOrElse("false") == "true"
+require(!(corePreview && p0aIsolatedTest)) { "Core Preview and the SQLCipher migration APK require separate builds." }
+val galaxyScheme = if (corePreview) "galaxy-core-preview" else "galaxy"
+val galaxyLabel = if (corePreview) "Galaxy Core Preview" else "Galaxy"
+val galaxyAllowBackup = if (corePreview) "false" else "true"
+
+if (corePreview) {
+    fun isHttpsOrigin(value: String): Boolean {
+        val uri = runCatching { URI(value) }.getOrNull() ?: return false
+        return uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
+            uri.rawQuery == null && uri.rawFragment == null && uri.rawPath in setOf("", "/")
+    }
+    require(isHttpsOrigin(galaxyApiBaseUrl) && galaxyApiBaseUrl.trimEnd('/') != "https://api.galaxy.invalid") {
+        "Core Preview requires a trusted HTTPS Core origin."
+    }
+    require(isHttpsOrigin(supabaseUrl) && supabaseUrl.endsWith(".supabase.co")) {
+        "Core Preview requires the HTTPS origin of the test Supabase project."
+    }
+    require(Regex("sb_publishable_[A-Za-z0-9_-]+").matches(supabasePublishableKey)) {
+        "Core Preview requires a Supabase publishable key, not a server key."
+    }
+}
+
 android {
     namespace = "com.pitgpt.galaxy"
     compileSdk = 36
     defaultConfig {
         applicationId = "com.pitgpt.galaxy"
+        if (corePreview) {
+            applicationIdSuffix = ".corepreview"
+        }
+        manifestPlaceholders["galaxyScheme"] = galaxyScheme
+        manifestPlaceholders["galaxyAllowBackup"] = galaxyAllowBackup
+        manifestPlaceholders["galaxyLabel"] = galaxyLabel
+        buildConfigField("String", "GALAXY_AUTH_SCHEME", buildConfigString(galaxyScheme))
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 26
         targetSdk = 35

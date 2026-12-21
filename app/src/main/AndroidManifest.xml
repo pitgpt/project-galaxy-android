@@ -4,10 +4,10 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <application
         android:name=".GalaxyApplication"
-        android:allowBackup="true"
+        android:allowBackup="${galaxyAllowBackup}"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
-        android:label="Galaxy"
+        android:label="${galaxyLabel}"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true">
@@ -19,7 +19,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="galaxy" android:host="auth" />
+                <data android:scheme="${galaxyScheme}" android:host="auth" />
             </intent-filter>
         </activity>
     </application>
