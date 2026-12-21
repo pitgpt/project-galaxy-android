@@ -19,6 +19,7 @@ import uuid
 from .voice import dictate
 from .playback import SpeechPlayback
 from .credentials import load_desktop_token
+from .cold_recovery import RecoveryAttempt, check_saved_response
 from .client import (ConnectionSettings, LilaApiError, LilaClient, LilaRouteMismatch,
                      LilaRouteUnsupported, stable_conversation_id)
 from .task_window import TaskWindow
@@ -37,12 +38,15 @@ class LilaDesktopApp:
         self, root: tk.Tk, *, m01_trusted_root: str | None = None,
         cold_send_preflight: Callable[[LilaClient, Scope, str, tuple[str, str]], bool | Literal["occupied"]] | None = None,
         cold_display_observer: Callable[[LilaClient, Scope, str, str], None] | None = None,
+        cold_saved_attempt: Callable[[], RecoveryAttempt | None] | None = None,
     ):
         self.root = root
         # Unset in the normal launcher. A test composition must independently
         # verify the authoritative Core scope before storing these identifiers.
         self._cold_send_preflight = cold_send_preflight
         self._cold_display_observer = cold_display_observer
+        self._cold_saved_attempt = cold_saved_attempt
+        self._cold_lookup_job = None
         self._cold_attempt: tuple[LilaClient, Scope, str] | None = None
         self.root.title("Lila — Galaxy")
         self.root.geometry("860x660")
@@ -235,6 +239,13 @@ class LilaDesktopApp:
         self.send_button = ttk.Button(action_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
         self.send_button.pack(side="right")
         self.retry_button = ttk.Button(action_row, text="Проверить ответ", command=self._retry, state="disabled")
+        self.previous_launch_button = None
+        if self._cold_saved_attempt is not None:
+            self.previous_launch_button = ttk.Button(
+                action_row, text="Проверить ответ из прошлого запуска",
+                command=self._retry_previous_launch, state="disabled",
+            )
+            self.previous_launch_button.pack(side="left", padx=(8, 0))
         self.report_attachment = ttk.Button(action_row, text="Убрать проверку", command=self._clear_report_attachment)
         self.lesson_attachment = ttk.Button(action_row, command=self._clear_lesson_scope)
         self.strict_route = tk.BooleanVar(value=False)
@@ -929,6 +940,59 @@ class LilaDesktopApp:
         if self.pending and not self.operation_busy:
             self._submit_pending(reconcile=True)
 
+    def _read_cold_saved_attempt(self) -> RecoveryAttempt | None:
+        reader = getattr(self, "_cold_saved_attempt", None)
+        if reader is None:
+            return None
+        try:
+            attempt = reader()
+        except (DatabaseError, OSError, ValueError):
+            return None
+        return attempt if isinstance(attempt, RecoveryAttempt) else None
+
+    def _retry_previous_launch(self) -> None:
+        client, chat = self.client, self.conversation_id
+        if (client is None or chat is None or self.operation_busy or self.pending is not None
+                or not self.navigation_history_ready or getattr(self, "_cold_lookup_job", None) is not None):
+            return
+        saved = self._read_cold_saved_attempt()
+        if saved is None or saved.scope.chat != chat:
+            self._busy(False, "Для этого диалога нет сохранённой попытки.")
+            return
+        view, session, job = Scope(self.navigation_generation, chat), client.session, object()
+        self._cold_lookup_job = job
+        self._busy(True, "Проверяю сохранённый ответ без повторной отправки…")
+
+        def work():
+            result = None
+            try:
+                if client.session is session:
+                    result = check_saved_response(client, view, saved)
+            finally:
+                self.events.put(("cold_lookup", job, client, session, view, saved, result))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_cold_lookup(self, event) -> None:
+        _, job, client, session, view, saved, result = event
+        if job is not getattr(self, "_cold_lookup_job", None):
+            return
+        self._cold_lookup_job = None
+        current = Scope(self.navigation_generation, self.conversation_id)
+        if (self.client is not client or client.session is not session or view != current
+                or self.pending is not None or not self.navigation_history_ready
+                or self._read_cold_saved_attempt() != saved or result is None):
+            self._busy(False, "Сохранённый ответ не подтверждён для текущего диалога.")
+            return
+        text = result.text_for(client, current, saved)
+        if text is not None:
+            self._transcript("Лила · ответ из прошлого запуска", text)
+            self._busy(False, "Сохранённый ответ подтверждён. Запрос не повторялся.")
+        elif result.status == "pending":
+            self._busy(False, "Исходный запрос ещё не завершён. Запрос не повторялся.")
+        else:
+            self._busy(False, "Исход сохранённого запроса неизвестен. Запрос не повторялся.")
+
     def _submit_pending(self, *, reconcile: bool = False) -> None:
         assert self.client is not None and self.conversation_id is not None and self.pending is not None
         message, key, model_id, report_review_id, lesson_scope, assistant_count_before = self.pending
@@ -1020,7 +1084,9 @@ class LilaDesktopApp:
             while True:
                 event = self.events.get_nowait()
                 name = event[0]
-                if name == "m01_ui":
+                if name == "cold_lookup":
+                    self._finish_cold_lookup(event)
+                elif name == "m01_ui":
                     self._m01_panel.dispatch(event[1])
                 elif name == "connected":
                     self._connection_pending = False
@@ -1464,6 +1530,9 @@ class LilaDesktopApp:
         self.identity_review_button.configure(
             state="disabled" if unavailable or not self.client.settings.is_local else "normal")
         self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
+        previous_launch = getattr(self, "previous_launch_button", None)
+        if previous_launch is not None:
+            previous_launch.configure(state="disabled" if unavailable or self.pending else "normal")
         if self.pending and not busy:
             self.retry_button.pack(side="left", padx=(8, 0))
         else:

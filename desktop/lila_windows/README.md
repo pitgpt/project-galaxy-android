@@ -66,3 +66,13 @@ and directs Windows SAPI into a new answer WAV in the fixture directory.
 After connecting to Core, open **Задачи** from the main window. Select a workspace configured by the Core operator, enter the goal and expected deliverable, and choose a verification check for each required path. Use `.` for the workspace root. Choose A0 for a plan, A1 for read-only inspection, or A2 for the fixed Python syntax check or creation of a new empty file.
 
 The window displays the proposed plan, exact argument paths, progress, evidence and event history. Authorize the displayed digest only after reviewing its scope. The same Core connection and credentials serve chat and tasks. Closing the window leaves execution and recovery with Core.
+
+### Optional recovery from a previous Desktop process
+
+An isolated harness may pass `cold_saved_attempt` to `LilaDesktopApp` and pair it
+with a loopback Core explicitly composed with a provisioned recovery installation.
+The callback must return an already persisted `RecoveryAttempt` or `None`.
+A click checks the current Core context and reads the exact receipt; it does not
+submit a turn, change the route, or modify the attempt. The result is displayed
+only for the same live Desktop view, session, and saved attempt. The standard
+launcher, installer, and production Core configuration do not enable this pilot.
