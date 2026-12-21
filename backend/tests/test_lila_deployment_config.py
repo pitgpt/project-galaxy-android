@@ -16,6 +16,10 @@ def test_memory_budget_settings_are_independently_configurable(tmp_path, monkeyp
     from galaxy_backend.config import Settings
 
     monkeypatch.setenv("LILA_LOCAL_AUTH_DATABASE_PATH", str(tmp_path / "auth.sqlite3"))
+    # Compose smoke tests provide a key to the job; this test needs no storage.
+    monkeypatch.delenv("LILA_DATABASE_PATH", raising=False)
+    monkeypatch.delenv("LILA_STORAGE_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("LILA_STORAGE_ENCRYPTION_KEY_FILE", raising=False)
     monkeypatch.setenv("LILA_MEMORY_RETRIEVAL_LIMIT", "4")
     monkeypatch.setenv("LILA_MEMORY_CONTEXT_TOKENS", "512")
     settings = Settings.from_env()
