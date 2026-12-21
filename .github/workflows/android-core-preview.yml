@@ -1,0 +1,58 @@
+name: Galaxy Core Preview APK
+
+on:
+  push:
+    branches: [android/p0b-core-preview]
+    paths: [.github/workflows/android-core-preview.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  preview-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      PREVIEW_SOURCE: 5f4c854dc3cfea1555dfd96ea2bf0c0e5dba6f01
+      GALAXY_API_BASE_URL: https://preview-core.example.invalid
+      SUPABASE_URL: https://galaxy-preview-fixture.supabase.co
+      SUPABASE_PUBLISHABLE_KEY: sb_publishable_BuildFixtureOnly
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PREVIEW_SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Assemble isolated preview APK
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PREVIEW_SOURCE"
+          GITHUB_SHA="$PREVIEW_SOURCE" gradle :app:assembleDebug -PgalaxyCorePreview=true
+      - name: Verify the preview cannot replace Galaxy
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          analyzer="${ANDROID_HOME:?}/cmdline-tools/latest/bin/apkanalyzer"
+          test "$("$analyzer" manifest application-id "$apk")" = com.pitgpt.galaxy.corepreview
+          "$analyzer" manifest print "$apk" > preview-manifest.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          a = "{http://schemas.android.com/apk/res/android}"
+          app = ET.parse("preview-manifest.xml").getroot().find("application")
+          assert app.attrib[a + "label"] == "Galaxy Core Preview"
+          assert app.attrib[a + "allowBackup"] == "false"
+          schemes = [node.get(a + "scheme") for node in app.findall(".//data")]
+          assert "galaxy-core-preview" in schemes and "galaxy" not in schemes
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: galaxy-core-preview-fixture-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
