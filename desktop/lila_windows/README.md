@@ -74,5 +74,7 @@ with a loopback Core explicitly composed with a provisioned recovery installatio
 The callback must return an already persisted `RecoveryAttempt` or `None`.
 A click checks the current Core context and reads the exact receipt; it does not
 submit a turn, change the route, or modify the attempt. The result is displayed
-only for the same live Desktop view, session, and saved attempt. The standard
+only for the same live Desktop view, session, and saved attempt, in a separate
+preview that does not append to chat history. Clearing the screen or changing
+chat removes the preview. The standard
 launcher, installer, and production Core configuration do not enable this pilot.

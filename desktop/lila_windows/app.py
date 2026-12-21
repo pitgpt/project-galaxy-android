@@ -246,6 +246,9 @@ class LilaDesktopApp:
                 command=self._retry_previous_launch, state="disabled",
             )
             self.previous_launch_button.pack(side="left", padx=(8, 0))
+            self._cold_preview_panel = ttk.LabelFrame(input_row, text="Ответ из прошлого запуска")
+            self._cold_preview_text = ScrolledText(self._cold_preview_panel, height=5, wrap="word", state="disabled")
+            self._cold_preview_text.pack(fill="both", expand=True)
         self.report_attachment = ttk.Button(action_row, text="Убрать проверку", command=self._clear_report_attachment)
         self.lesson_attachment = ttk.Button(action_row, command=self._clear_lesson_scope)
         self.strict_route = tk.BooleanVar(value=False)
@@ -348,6 +351,7 @@ class LilaDesktopApp:
         if self.operation_busy:
             return
         self.history_hidden = True
+        self._clear_cold_preview()
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         self.transcript.configure(state="disabled")
@@ -412,6 +416,7 @@ class LilaDesktopApp:
                                       or self._held_route_draft() or self.dictation_stop is not None or self.speaking) else "normal")
 
     def _reset_conversation(self, history: list[dict]) -> None:
+        self._clear_cold_preview()
         self.pending = None
         self.route_slots = Slots()
         self._strict_reselect_required = None
@@ -940,6 +945,20 @@ class LilaDesktopApp:
         if self.pending and not self.operation_busy:
             self._submit_pending(reconcile=True)
 
+    def _clear_cold_preview(self) -> None:
+        panel = getattr(self, "_cold_preview_panel", None)
+        if panel is not None:
+            self._cold_preview_text.configure(state="normal")
+            self._cold_preview_text.delete("1.0", "end")
+            self._cold_preview_text.configure(state="disabled")
+            panel.pack_forget()
+
+    def _show_cold_preview(self, text: str) -> None:
+        self._cold_preview_text.configure(state="normal")
+        self._cold_preview_text.insert("1.0", text)
+        self._cold_preview_text.configure(state="disabled")
+        self._cold_preview_panel.pack(fill="x", pady=(8, 0))
+
     def _read_cold_saved_attempt(self) -> RecoveryAttempt | None:
         reader = getattr(self, "_cold_saved_attempt", None)
         if reader is None:
@@ -955,6 +974,7 @@ class LilaDesktopApp:
         if (client is None or chat is None or self.operation_busy or self.pending is not None
                 or not self.navigation_history_ready or getattr(self, "_cold_lookup_job", None) is not None):
             return
+        self._clear_cold_preview()
         saved = self._read_cold_saved_attempt()
         if saved is None or saved.scope.chat != chat:
             self._busy(False, "Для этого диалога нет сохранённой попытки.")
@@ -986,7 +1006,7 @@ class LilaDesktopApp:
             return
         text = result.text_for(client, current, saved)
         if text is not None:
-            self._transcript("Лила · ответ из прошлого запуска", text)
+            self._show_cold_preview(text)
             self._busy(False, "Сохранённый ответ подтверждён. Запрос не повторялся.")
         elif result.status == "pending":
             self._busy(False, "Исходный запрос ещё не завершён. Запрос не повторялся.")

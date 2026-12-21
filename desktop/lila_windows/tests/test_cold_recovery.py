@@ -91,14 +91,16 @@ def test_explicit_desktop_callback_presents_only_confirmed_past_response():
     from desktop.lila_windows.app import LilaDesktopApp
 
     client, attempt, wire = stand("completed")
-    shown, status = [], []
+    shown, status, transcript = [], [], ["точный исходный ответ"]
     app = object.__new__(LilaDesktopApp)
     app.events = queue.Queue()
     app.client, app.conversation_id, app.navigation_generation = client, "chat", 4
     app.operation_busy, app.pending, app.navigation_history_ready = False, None, True
     app._cold_saved_attempt = lambda: attempt
     app._busy = lambda *value: status.append(value)
-    app._transcript = lambda *value: shown.append(value)
+    app._transcript = lambda _speaker, content: transcript.append(content)
+    app._show_cold_preview = lambda text: shown.__setitem__(slice(None), [text])
+    app._clear_cold_preview = shown.clear
     app.root = type("Root", (), {"after": lambda *args: None})()
 
     class InlineThread:
@@ -112,12 +114,17 @@ def test_explicit_desktop_callback_presents_only_confirmed_past_response():
         app._retry_previous_launch()
         assert shown == []
         app._drain_events()
-        assert shown == [("Лила · ответ из прошлого запуска", "точный исходный ответ")]
+        assert shown == ["точный исходный ответ"]
+        assert transcript == ["точный исходный ответ"]
+        app._retry_previous_launch()
+        app._drain_events()
+        assert shown == ["точный исходный ответ"]
+        assert transcript == ["точный исходный ответ"]
         app._retry_previous_launch()
         app.navigation_generation += 1
         app._drain_events()
-    assert len(shown) == 1
-    assert [method for method, _ in wire] == ["GET"] * 4
+    assert shown == []
+    assert [method for method, _ in wire] == ["GET"] * 6
     assert status[-1][0] is False
 
 
@@ -144,13 +151,17 @@ def test_tk_button_is_opt_in_and_displays_confirmed_text():
             opt_in.client, opt_in.conversation_id = client, "chat"
             opt_in._busy(False, "Готово")
             assert str(opt_in.previous_launch_button["state"]) == "normal"
-            opt_in.previous_launch_button.invoke()
-            deadline = time.monotonic() + 4
-            while opt_in.operation_busy and time.monotonic() < deadline:
-                root.update()
-                time.sleep(0.01)
-            assert not opt_in.operation_busy
-            assert "точный исходный ответ" in opt_in.transcript.get("1.0", "end")
-            assert [method for method, _ in wire] == ["GET", "GET"]
+            for _ in range(2):
+                opt_in.previous_launch_button.invoke()
+                deadline = time.monotonic() + 4
+                while opt_in.operation_busy and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
+                assert not opt_in.operation_busy
+                assert opt_in._cold_preview_text.get("1.0", "end").strip() == "точный исходный ответ"
+                assert "точный исходный ответ" not in opt_in.transcript.get("1.0", "end")
+            opt_in._clear_screen()
+            assert opt_in._cold_preview_text.get("1.0", "end").strip() == ""
+            assert [method for method, _ in wire] == ["GET"] * 4
     finally:
         root.destroy()
