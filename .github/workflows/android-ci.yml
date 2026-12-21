@@ -21,6 +21,27 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      - name: Prepare Robolectric Android runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Robolectric 4.14.1 uses this instrumented SDK for target API 35.
+          # Stage it before the JVM tests so runtime fetching isn't a hidden dependency.
+          version=15-robolectric-12650502-i7
+          artifact="android-all-instrumented-$version.jar"
+          dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$version"
+          sha256=33c2d7cc4186d4605269d5d411fa1818972c5b30a9f70bfbbd3d430b076af52f
+          mkdir -p "$dir"
+          if [[ ! -f "$dir/$artifact" ]] || ! (cd "$dir" && printf '%s  %s\n' "$sha256" "$artifact" | sha256sum --check --status); then
+            tmp=$(mktemp "$dir/.android-sdk.XXXXXX")
+            trap 'rm -f -- "$tmp"' EXIT
+            curl --fail --silent --show-error --location \
+              --retry 4 --retry-all-errors --retry-max-time 120 --max-time 150 \
+              --output "$tmp" \
+              "https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented/$version/$artifact"
+            printf '%s  %s\n' "$sha256" "$tmp" | sha256sum --check
+            mv -- "$tmp" "$dir/$artifact"
+          fi
       - name: Run unit tests
         run: gradle testDebugUnitTest
 
