@@ -41,7 +41,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Run backend tests
-        run: pytest -q
+        run: |
+          umask 077
+          cp .env.example .env
+          LILA_STORAGE_ENCRYPTION_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$LILA_STORAGE_ENCRYPTION_KEY"
+          export LILA_STORAGE_ENCRYPTION_KEY
+          python -m pytest -q
 
   build:
     needs: [test, backend-test]
