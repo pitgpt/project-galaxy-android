@@ -28,6 +28,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -52,7 +54,10 @@ import com.pitgpt.galaxy.core.model.ConversationMessage
 import com.pitgpt.galaxy.core.model.MessageRole
 import com.pitgpt.galaxy.core.model.CharacterProfile
 import com.pitgpt.galaxy.core.usecase.SendMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import io.github.jan.supabase.auth.status.SessionStatus
+import com.pitgpt.galaxy.data.remote.GalaxyApiException
 import java.util.UUID
 
 private val Night = Color(0xFF080B18)
@@ -72,6 +77,12 @@ fun GalaxyHome() {
     var loadError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var showChat by remember { mutableStateOf(false) }
+    var showCoreChat by remember { mutableStateOf(false) }
+    val coreAuth = app.auth
+    val coreSession = coreAuth?.sessionStatus?.collectAsState()?.value as? SessionStatus.Authenticated
+    val coreOwnerId = coreSession?.session?.user?.id
+    val coreConfigured = remember { isCoreTextConfigured(BuildConfig.GALAXY_API_BASE_URL) }
+    val canOpenCore = coreOwnerId != null && coreConfigured
     var showProfile by remember { mutableStateOf(false) }
     var showCharacters by remember { mutableStateOf(false) }
     var showCreateCharacter by remember { mutableStateOf(false) }
@@ -232,6 +243,16 @@ fun GalaxyHome() {
                 }
             }
         )
+    } else if (showCoreChat && coreAuth != null && coreOwnerId != null) {
+        key(coreOwnerId, activeCharacterId) {
+            CoreTextConversation(
+                characterName = characterName,
+                characterId = activeCharacterId,
+                ownerId = coreOwnerId,
+                auth = coreAuth,
+                onBack = { showCoreChat = false }
+            )
+        }
     } else if (showChat) {
         ConversationScreen(
             characterName = characterName,
@@ -254,6 +275,7 @@ fun GalaxyHome() {
             loadError = loadError,
             onRetry = { reloadKey += 1 },
             onOpenChat = { showChat = true },
+            onOpenCoreChat = if (canOpenCore && initialized) ({ showCoreChat = true }) else null,
             onOpenProfile = { showProfile = true },
             onOpenCharacters = { showCharacters = true }
         )
@@ -269,6 +291,7 @@ private fun HomeScreen(
     loadError: String?,
     onRetry: () -> Unit,
     onOpenChat: () -> Unit,
+    onOpenCoreChat: (() -> Unit)?,
     onOpenProfile: () -> Unit,
     onOpenCharacters: () -> Unit
 ) {
@@ -340,7 +363,8 @@ private fun HomeScreen(
                     Text(loadError, color = Color(0xFFFF9B9B), fontSize = 11.sp)
                     TextButton(onClick = onRetry) { Text("ПОВТОРИТЬ", color = Ice) }
                 }
-                StatusLine("AI и голос", "Подключение на следующих этапах", Color(0xFFE9BD70))
+                StatusLine("AI", if (onOpenCoreChat != null) "Текстовый диалог через Lila Core"
+                    else "Core не настроен или нет входа", Color(0xFFE9BD70))
             }
             Spacer(Modifier.height(18.dp))
             Button(
@@ -370,6 +394,12 @@ private fun HomeScreen(
             ) {
                 Text("ОТКРЫТЬ ДИАЛОГ", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
             }
+            if (onOpenCoreChat != null) {
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onOpenCoreChat, modifier = Modifier.fillMaxWidth()) {
+                    Text("ДИАЛОГ С LILA CORE")
+                }
+            }
             Spacer(Modifier.height(16.dp))
             Text("MADE FOR ONE UNIVERSE", color = Color(0x667F91B8),
                 fontSize = 9.sp, letterSpacing = 2.5.sp)
@@ -378,13 +408,15 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun ConversationScreen(
+internal fun ConversationScreen(
     characterName: String,
     messages: List<ConversationMessage>,
     isLoading: Boolean,
     loadError: String?,
     onRetryLoad: () -> Unit,
     onBack: () -> Unit,
+    statusLabel: String = "ЛОКАЛЬНЫЙ ДИАЛОГ · AI НЕ ПОДКЛЮЧЁН",
+    inputAllowed: Boolean = true,
     onSend: suspend (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
@@ -395,13 +427,17 @@ private fun ConversationScreen(
 
     fun submitDraft() {
         val value = draft.trim()
-        if (value.isEmpty() || isSending) return
+        if (value.isEmpty() || isSending || !inputAllowed) return
+        isSending = true
         sendScope.launch {
-            isSending = true
             sendError = null
             try {
                 onSend(value)
                 draft = ""
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: GalaxyApiException) {
+                sendError = error.message ?: "Не удалось связаться с Lila Core."
             } catch (error: Exception) {
                 sendError = "Не удалось сохранить сообщение. Текст остался в поле, попробуй ещё раз."
             } finally {
@@ -424,7 +460,7 @@ private fun ConversationScreen(
                 Column(horizontalAlignment = Alignment.End) {
                     Text(characterName, color = Color.White, fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold)
-                    Text("ЛОКАЛЬНЫЙ ДИАЛОГ · AI НЕ ПОДКЛЮЧЁН",
+                    Text(statusLabel,
                         color = Color(0xFFE9BD70), fontSize = 8.sp, letterSpacing = 0.7.sp)
                 }
             }
@@ -516,12 +552,12 @@ private fun ConversationScreen(
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { submitDraft() }),
-                    enabled = !isSending
+                    enabled = !isSending && inputAllowed
                 )
                 Spacer(Modifier.size(6.dp))
                 Button(
                     onClick = { submitDraft() },
-                    enabled = draft.isNotBlank() && !isSending,
+                    enabled = draft.isNotBlank() && !isSending && inputAllowed,
                     modifier = Modifier.height(52.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6578D8))

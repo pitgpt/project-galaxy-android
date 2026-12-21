@@ -3,6 +3,7 @@
     <cloud-backup>
         <!-- Never copy device-bound authentication material to cloud backup. -->
         <exclude domain="sharedpref" path="galaxy_secure_auth.xml" />
+        <exclude domain="sharedpref" path="galaxy_core_attempts.xml" />
         <!-- The local database and migration backups are device-bound. -->
         <exclude domain="sharedpref" path="galaxy_database_key.xml" />
         <exclude domain="database" path="." />
@@ -10,6 +11,7 @@
     <device-transfer>
         <!-- A transferred ciphertext cannot be decrypted by the source device's Keystore key. -->
         <exclude domain="sharedpref" path="galaxy_secure_auth.xml" />
+        <exclude domain="sharedpref" path="galaxy_core_attempts.xml" />
         <!-- The local database and migration backups are device-bound. -->
         <exclude domain="sharedpref" path="galaxy_database_key.xml" />
         <exclude domain="database" path="." />

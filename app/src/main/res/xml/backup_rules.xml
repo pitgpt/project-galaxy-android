@@ -2,6 +2,7 @@
 <full-backup-content>
     <!-- Supabase session ciphertext is device-bound to an Android Keystore key. -->
     <exclude domain="sharedpref" path="galaxy_secure_auth.xml" />
+    <exclude domain="sharedpref" path="galaxy_core_attempts.xml" />
     <!-- The local database and migration backups are device-bound. -->
     <exclude domain="sharedpref" path="galaxy_database_key.xml" />
     <exclude domain="database" path="." />
