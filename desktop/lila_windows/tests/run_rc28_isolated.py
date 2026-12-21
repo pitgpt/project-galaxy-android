@@ -14,6 +14,7 @@ CASES = {
     "test_avatar.py": 3,
     "test_chat_navigation.py": 16,
     "test_client.py": 10,
+    "test_cold_recovery.py": 10,
     "test_lesson_applied_marker.py": 16,
     "test_report_window.py": 1,
     "test_speech_done_identity.py": 4,
