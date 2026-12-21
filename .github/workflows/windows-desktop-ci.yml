@@ -1,0 +1,42 @@
+name: Windows Desktop CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - "desktop/**"
+      - "backend/**"
+      - "m01_snapshot_binding.py"
+      - "operator_candidate_handoff.py"
+      - "operator_readiness.py"
+      - "portable_backup_manifest.py"
+      - "readonly_backup_operator.py"
+      - "ready_staging_reader.py"
+      - "staging_report_cli.py"
+      - "staging_report_summary.py"
+      - "staging_verified_adapter.py"
+      - ".github/workflows/windows-desktop-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Windows Desktop (isolated offline cases)
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install pinned test dependency
+        run: python -m pip install pytest==8.3.5
+      - name: Test Desktop without a microphone or real model
+        env:
+          PYTHONUTF8: "1"
+          PYTHONNOUSERSITE: "1"
+        run: python -B desktop/lila_windows/tests/run_rc28_isolated.py
