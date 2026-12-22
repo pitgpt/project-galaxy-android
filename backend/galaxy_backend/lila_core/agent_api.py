@@ -4,7 +4,7 @@ import sqlite3
 from typing import Annotated, Callable, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import Field
@@ -14,6 +14,25 @@ from .agent_tasks import AgentContract, AgentGoal, TaskConflict, TaskState
 from .agent_planning import PlanRejected, PolicyDenied, TOOL_CONTRACTS
 from .agent_runtime import AgentRuntime
 from .sqlite_store import SqliteLilaStore
+
+
+class TaskDirectorySummary(AgentContract):
+    task_id: UUID
+    revision: int = Field(ge=1)
+    identity_revision: int = Field(ge=1)
+    recorded_at_ms: int = Field(ge=0)
+    state: TaskState
+    objective: str = Field(min_length=1,max_length=2048)
+    autonomy: Literal["A0","A1","A2"]
+    checkpoint_count: int = Field(ge=0,le=16)
+    plan_steps: int = Field(ge=0,le=16)
+    active_step: str | None = None
+    error_code: str | None = None
+
+
+class TaskDirectoryPage(AgentContract):
+    tasks: list[TaskDirectorySummary] = Field(max_length=50)
+    next_cursor: UUID | None = None
 
 
 class TaskRevisionRequest(AgentContract):
@@ -104,6 +123,23 @@ def task_router(current_user: Callable) -> APIRouter:
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
     ):
         return await store.list_agent_tasks(owner, limit=limit, cursor=cursor)
+
+    @router.get("/directory", response_model=TaskDirectoryPage)
+    async def task_directory(
+        owner: Owner, store: Store, response: Response, cursor: UUID | None = None,
+        limit: Annotated[int, Query(ge=1,le=50)] = 25,
+    ):
+        # No plan arguments, capabilities, grants or leases are returned in a list.
+        rows=await store.list_agent_tasks(owner,limit=limit+1,cursor=cursor)
+        shown=rows[:limit]
+        response.headers["Cache-Control"]="no-store"
+        return TaskDirectoryPage(tasks=[
+            TaskDirectorySummary(task_id=row.task_id,revision=row.revision,identity_revision=row.identity_revision,
+                recorded_at_ms=row.recorded_at_ms,state=row.state,objective=row.goal.objective,
+                autonomy=row.goal.autonomy,checkpoint_count=len(row.checkpoints),
+                plan_steps=len(row.plan.steps) if row.plan is not None else 0,
+                active_step=row.active_step,error_code=row.error_code)
+            for row in shown],next_cursor=shown[-1].task_id if len(rows)>limit else None)
 
     @router.get("/{task_id}", response_model=TaskView)
     async def inspect_task(task_id: UUID, owner: Owner, store: Store):

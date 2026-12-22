@@ -291,3 +291,33 @@ Future Reflection and Experience Learning components can submit reviewable ident
 The default identity and continuity prompt budget is 2048 tokens. Set `LILA_IDENTITY_CONTEXT_TOKENS` from 0 to 8192. Core conservatively bounds rendered UTF-8 bytes when a tokenizer is unavailable. Personalized identity and continuity data follow the existing loopback restriction for retrieved memory. Continuity content enters model requests as quoted reference data.
 
 SQLite schema 17 stores encrypted revision records in the existing Core database. Current Core backups verify both identity and continuity records. For deployment rehearsal, verify a pre-upgrade backup and migrate a copy before opening working data.
+
+### Optional Core image provider (P1)
+
+Image generation is disabled by default. On an isolated, backed-up Core database,
+set `LILA_IMAGE_GENERATION_ENABLED=true` before starting Core to enable the
+authenticated image routes and initialize encrypted image storage. The existing
+`LILA_DATABASE_PATH` and storage encryption key are required. Configure the
+owner's ComfyUI endpoint and workflow through the authenticated image-provider API.
+Only the approved local endpoint allowlist is accepted; no provider credentials
+are returned by the API. Turning the option off disables access, but does not
+delete stored images. A database with image storage enabled requires the
+image-aware backup and restore implementation.
+
+For an interrupted client request, `GET /v1/lila/image-requests?conversation_id=...`
+with the original `Idempotency-Key` header returns only the authenticated
+owner's exact saved job. It never submits or refreshes a provider job. A 404
+does not authorize resending or prove an earlier provider call did not occur.
+
+### Recent text conversation directory
+
+`GET /v1/lila/conversations?limit=30&offset=0` returns the authenticated
+owner's recent chats that have committed, encrypted text-turn receipts and
+retained message rows. Each entry contains only `conversation_id` and
+`last_activity_epoch_millis`; `next_offset` is null at the end of the bounded
+directory. Limits are 1–50 entries and offsets up to 10,000. Reading does not
+contact a model, alter a selection, or migrate the storage schema. Clients
+should keep the stable main conversation separately, deduplicate pages while
+activity changes, and never treat the result as an exhaustive list of
+pre-idempotency legacy or image-only chats. The directory fails closed if a
+returned receipt cannot be authenticated and matched to its indexed chat.

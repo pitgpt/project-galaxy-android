@@ -11,7 +11,7 @@ import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Literal
 import uuid
@@ -24,6 +24,9 @@ from .client import (ConnectionSettings, LilaApiError, LilaClient, LilaRouteMism
                      LilaRouteUnsupported, stable_conversation_id)
 from .task_window import TaskWindow
 from .review_window import IdentityReviewWindow
+from .image_window import ImageHistoryScope, ImageHistoryWindow
+from .provider_window import ProviderSettingsWindow
+from .conversation_directory import ConversationDirectoryWindow
 from .m01_backup_panel import M01BackupPanel
 from .m01_operator_composition import M01OperatorComposition, ROOT_ENV
 from .route_draft_slots import Attempt, Draft, Scope, Slots
@@ -59,6 +62,9 @@ class LilaDesktopApp:
         self.client: LilaClient | None = None
         self.tasks_window: TaskWindow | None = None
         self.identity_review_window: IdentityReviewWindow | None = None
+        self.image_history_window: ImageHistoryWindow | None = None
+        self.provider_settings_window: ProviderSettingsWindow | None = None
+        self._image_drafts: dict = {}
         self.conversation_id: str | None = None
         self.main_conversation_id: str | None = None
         self.navigation_generation = 0
@@ -66,6 +72,7 @@ class LilaDesktopApp:
         self.navigation_model_sync = False
         self.pending_model_selection: tuple[str, str] | None = None
         self.providers: list[dict] = []
+        self._managed_local_catalog = False
         self.last_answer = ''
         self.speaking = False
         self.playback: SpeechPlayback | None = None
@@ -158,6 +165,10 @@ class LilaDesktopApp:
         menu.add_separator()
         menu.add_command(label="Очистить экран", command=self._clear_screen)
         menu.add_command(label="Показать историю", command=self._show_history)
+        menu.add_command(label="Список диалогов Core", command=self._open_conversation_directory)
+        menu.add_command(label="Изображения текущего чата", command=self._open_images)
+        menu.add_command(label="Сверить учётную запись Core", command=self._check_client_identity)
+        menu.add_command(label="Настройки текстовых провайдеров Core", command=self._open_provider_settings)
         menu.add_command(label="Состояние резервных копий", command=self._m01_panel.open)
         menu.add_command(label="Выбрать снимок M01", command=self._choose_m01_snapshot)
         menu.add_command(label="Отозвать выбор M01", command=self._m01_selection.revoke)
@@ -172,6 +183,7 @@ class LilaDesktopApp:
         connection.pack(fill="x", padx=12, pady=(12, 6))
         self.core_url = tk.StringVar(value="http://127.0.0.1:18766")
         self.local_token = tk.StringVar()
+        self.core_ca = tk.StringVar()
         self.supabase_url = tk.StringVar(value="https://")
         self.publishable_key = tk.StringVar()
         self.email = tk.StringVar()
@@ -183,11 +195,15 @@ class LilaDesktopApp:
             ("Email", self.email, 3),
             ("Пароль", self.password, 4),
             ("Локальный токен Core", self.local_token, 5),
+            ("Публичный CA Core (HTTPS localhost)",self.core_ca,6),
         )
         for label, variable, row in fields:
             ttk.Label(connection, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=3)
             entry = ttk.Entry(connection, textvariable=variable, show="•" if row in {4, 5} else "")
             entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3)
+        ttk.Button(connection,text="Выбрать",command=lambda:self.core_ca.set(
+            filedialog.askopenfilename(parent=self.settings_window,filetypes=[("Public CA certificate","*.pem *.crt *.cer *.der"),("All files","*.*")])
+        )).grid(row=6,column=2,padx=8)
         connection.columnconfigure(1, weight=1)
         self.connect_button = ttk.Button(connection, text="Войти и подключиться", command=self._connect)
         self.connect_button.grid(row=0, column=2, rowspan=2, padx=8, pady=3)
@@ -308,6 +324,64 @@ class LilaDesktopApp:
         # Defaults for future forms only. Existing forms own their captured chat.
         window.conversation_id = self.conversation_id
 
+    def _open_provider_settings(self) -> None:
+        client=self.client
+        if client is None or client.session is None or not self.conversation_id or not self._model_change_allowed():
+            return
+        existing=getattr(self,"provider_settings_window",None)
+        if existing and existing.winfo_exists():
+            if existing._active():existing.lift();return
+            existing.destroy()
+        scope=ImageHistoryScope(client,client.session,self.conversation_id,self.navigation_generation)
+
+        def selected(row):
+            if not scope.matches(self.client,self.conversation_id,self.navigation_generation):
+                return
+            # Core stores the selected owner-managed route. Do not send an old
+            # operator model ID in a local-auth turn after this selection.
+            if client.settings.is_local and not self._managed_local_catalog:
+                self._managed_local_catalog=True
+                self.providers=[]
+            self.providers=[p for p in self.providers if p["provider_id"]!=row["provider_id"]]+[row]
+            self.model_choice.set(_provider_label(row))
+            self._strict_reselect_required=None
+            self._busy(False,"Выбрана в Core: "+str(row["model_id"]))
+
+        self.provider_settings_window=ProviderSettingsWindow(self.root,scope,
+            lambda:(self.client,self.conversation_id,self.navigation_generation),selected)
+
+    def _check_client_identity(self) -> None:
+        client=self.client
+        if client is None or client.session is None or self.operation_busy:
+            return
+        scope=Scope(self.navigation_generation,self.conversation_id)
+        session=client.session
+        self._busy(True,"Сверяю учётную запись Core…")
+        self._run_api("client_identity_checked",lambda:(client,session,scope,client.get_client_identity()))
+
+    def _open_images(self) -> None:
+        client = self.client
+        if client is None or client.session is None or not self.conversation_id or not self.navigation_history_ready:
+            messagebox.showinfo("Изображения", "Сначала открой чат Core.", parent=self.root)
+            return
+        existing = getattr(self, "image_history_window", None)
+        if existing is not None and existing.winfo_exists():
+            if existing._active():
+                existing.lift()
+                return
+            existing.destroy()
+        scope = ImageHistoryScope(client, client.session, self.conversation_id, self.navigation_generation)
+        self.image_history_window = ImageHistoryWindow(
+            self.root, scope, lambda: (self.client, self.conversation_id, self.navigation_generation),
+            self._image_drafts,
+        )
+
+    def _clear_images(self) -> None:
+        existing = getattr(self, "image_history_window", None)
+        self.image_history_window = None
+        if existing is not None and existing.winfo_exists():
+            existing.destroy()
+
     def _open_tasks(self) -> None:
         if self.client is None:
             return
@@ -366,7 +440,9 @@ class LilaDesktopApp:
 
     def _strict_enabled(self) -> bool:
         option = getattr(self, "strict_route", None)
-        return bool(self.client is not None and not self.client.settings.is_local and option is not None and option.get())
+        return bool(self.client is not None and (
+            (self.client.settings.is_local and getattr(self,"_managed_local_catalog",False))
+            or (not self.client.settings.is_local and option is not None and option.get())))
 
     def _strict_needs_reselect(self) -> bool:
         needed = getattr(self, "_strict_reselect_required", None)
@@ -428,6 +504,17 @@ class LilaDesktopApp:
         self.history_hidden = False
         self._render_history(history)
 
+    def _open_conversation_directory(self) -> None:
+        client=self.client
+        if client is None or client.session is None or not self.conversation_id or not self._navigation_allowed():
+            return
+        scope=ImageHistoryScope(client,client.session,self.conversation_id,self.navigation_generation)
+        def current():return self.client,self.conversation_id,self.navigation_generation
+        def open_chat(identifier):
+            if scope.matches(*current()) and self._navigation_allowed() and identifier!=self.conversation_id:
+                self._switch_chat(identifier,new=False)
+        ConversationDirectoryWindow(self.root,scope,current,self.main_conversation_id,open_chat)
+
     def _new_chat(self) -> None:
         if self._navigation_allowed():
             self._switch_chat(str(uuid.uuid4()), new=True)
@@ -441,13 +528,17 @@ class LilaDesktopApp:
         if not self._navigation_allowed():
             return
         client = self.client
+        managed = bool(getattr(self,"_managed_local_catalog",False))
         self.navigation_generation += 1
+        self._clear_images()
         generation = self.navigation_generation
         self.conversation_id = conversation_id
         self._sync_task_window_chat()
         self.navigation_history_ready = False
         self.navigation_model_sync = True
         self._reset_conversation([])
+        if getattr(self,"_managed_local_catalog",False):
+            self.model_choice.set("Выберите провайдер и модель Core")
         self._busy(False, "Загружаю историю…")
 
         def work() -> None:
@@ -464,7 +555,21 @@ class LilaDesktopApp:
             except Exception as error:
                 self.events.put(("navigation_history", generation, client, conversation_id, None, _safe_message(error)))
             else:
-                self.events.put(("navigation_history", generation, client, conversation_id, history, None))
+                if not managed:
+                    self.events.put(("navigation_history", generation, client, conversation_id, history, None))
+                    return
+                # Both reads are owner-scoped and do not call the model or write
+                # the user's previously chosen route. History remains readable
+                # even if the catalog or previous choice cannot be confirmed.
+                rows, selection, model_error = [], {}, None
+                try:
+                    rows = [row for row in client.list_provider_settings() if row["enabled"]]
+                    if not new:
+                        selection = client.get_selected_model(conversation_id)
+                except Exception as error:
+                    model_error = _safe_message(error)
+                self.events.put(("navigation_history", generation, client, conversation_id,
+                                 history, None, (rows, selection, model_error)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -508,6 +613,8 @@ class LilaDesktopApp:
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
         token = self.local_token.get()
+        ca_variable=getattr(self,"core_ca",None)
+        ca_file=ca_variable.get().strip() if ca_variable is not None else ""
         if not token and not email.strip() and fields[0].strip().rstrip("/") == "http://127.0.0.1:18766":
             try:
                 token = saved_token or load_desktop_token() or ""
@@ -518,17 +625,26 @@ class LilaDesktopApp:
         self.password.set("")
         # Invalidate navigation results even while a replacement connection is pending.
         self.navigation_generation += 1
+        self._clear_images()
 
         def work():
             try:
                 if token.strip() or not email.strip():
-                    client = LilaClient(ConnectionSettings(fields[0]))
+                    client = LilaClient(ConnectionSettings(fields[0],local_ca_file=ca_file))
                     client.connect_local(token)
-                    conversation_id = stable_conversation_id("local-owner")
+                    conversation_id = stable_conversation_id(client.session.user_id)
                     history = client.get_history(conversation_id)
-                    self.events.put(("connected", client, conversation_id, [], {}, history))
+                    try:
+                        rows=client.list_provider_settings()
+                    except LilaApiError as error:
+                        if error.status!=404:raise
+                        rows=[]
+                    managed=bool(rows)
+                    providers=[row for row in rows if row["enabled"]]
+                    selection=client.get_selected_model(conversation_id) if managed else {}
+                    self.events.put(("connected", client, conversation_id, providers, selection, history, managed))
                 else:
-                    client = LilaClient(ConnectionSettings(*fields))
+                    client = LilaClient(ConnectionSettings(*fields,local_ca_file=ca_file))
                     session = client.login(email, password)
                     conversation_id = stable_conversation_id(session.user_id)
                     providers = client.list_providers()
@@ -545,8 +661,18 @@ class LilaDesktopApp:
         if not self.client or self.operation_busy or self.pending or not self.navigation_history_ready:
             return
         self._busy(True, "Загружаю провайдеры…")
-        load = self.client.list_local_models if self.client.settings.is_local else self.client.list_providers
-        self._run_api("catalog", load)
+        client=self.client
+        if client.settings.is_local:
+            def load():
+                try:rows=client.list_provider_settings()
+                except LilaApiError as error:
+                    if error.status!=404:raise
+                    rows=[]
+                if rows or self._managed_local_catalog:
+                    return [row for row in rows if row["enabled"]],True
+                return client.list_local_models(),False
+            self._run_api("local_catalog",load)
+        else:self._run_api("catalog",client.list_providers)
 
     def _dictate(self) -> None:
         if self.dictation_stop is not None:
@@ -579,6 +705,7 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _close(self) -> None:
+        self._clear_images()
         self._clear_identity_review()
         try:
             self._m01_selection.shutdown()
@@ -720,6 +847,39 @@ class LilaDesktopApp:
             else:
                 status_text.set("Введи текст для поиска.")
 
+        def review_duplicates() -> None:
+            def show(plan):
+                dialog=tk.Toplevel(window)
+                dialog.title("Проверка совпадений памяти")
+                dialog.geometry("660x400");dialog.transient(window);dialog.grab_set()
+                ttk.Label(dialog,text="Предложения для сравнения. Ни одна запись не изменена.",wraplength=620).pack(padx=12,pady=8,anchor="w")
+                pairs=plan["proposals"]
+                choices=tk.Listbox(dialog,exportselection=False)
+                choices.pack(fill="both",expand=True,padx=12,pady=6)
+                for index,pair in enumerate(pairs,1):
+                    reason="Текст совпадает" if pair["reason"]=="exact_text_duplicate" else "Возможное смысловое совпадение"
+                    choices.insert("end",f'{index}. {reason} · {pair["kind"]}')
+                note=f'Рассмотрено записей: {plan["candidate_count"]}; предложений: {len(pairs)}.'
+                if plan["truncated"]:note+=" Показана ограниченная выборка."
+                ttk.Label(dialog,text=note,wraplength=620).pack(padx=12,anchor="w")
+                dialog_status=tk.StringVar()
+                ttk.Label(dialog,textvariable=dialog_status,wraplength=620).pack(padx=12,pady=4,anchor="w")
+                def compare():
+                    selection=choices.curselection()
+                    if not selection:return
+                    pair=pairs[selection[0]]
+                    def load():
+                        return [client.get_memory_record(pair["first_memory_id"]),
+                                client.get_memory_record(pair["second_memory_id"])]
+                    def opened(found):
+                        if not dialog.winfo_exists():return
+                        dialog.destroy()
+                        display(found)
+                        status_text.set("Сравни две текущие записи и источники. Предложение само ничего не меняет.")
+                    request(load,opened,lambda error:dialog_status.set(error) if dialog.winfo_exists() else None)
+                ttk.Button(dialog,text="Сравнить записи",command=compare).pack(anchor="e",padx=12,pady=8)
+            request(client.list_memory_consolidation_proposals,show)
+
         def selected_record() -> dict | None:
             selected = results.curselection()
             if not selected:
@@ -824,6 +984,7 @@ class LilaDesktopApp:
             request(remove, lambda _result: run_search())
 
         ttk.Button(row, text="Искать", command=run_search).pack(side="left", padx=(8, 0))
+        ttk.Button(row,text="Совпадения",command=review_duplicates).pack(side="left",padx=(8,0))
         actions = ttk.Frame(window)
         actions.pack(fill="x", padx=10, pady=(6, 10))
         for label, callback in (
@@ -843,7 +1004,7 @@ class LilaDesktopApp:
         selected = self._selected_provider()
         if selected is None:
             return
-        if self.client.settings.is_local:
+        if self.client.settings.is_local and not getattr(self,"_managed_local_catalog",False):
             self.status.set("Модель выбрана для следующего сообщения")
             return
         if self._strict_enabled():
@@ -853,7 +1014,8 @@ class LilaDesktopApp:
             self._strict_reselect_required = scope
 
             def confirm_choice():
-                result = client.select_model(scope.chat, *pair)
+                result = (client.select_text_provider_for_chat(scope.chat,*pair)
+                          if client.settings.is_local else client.select_model(scope.chat,*pair))
                 if (not isinstance(result, dict) or result.get("selected") is not True
                         or result.get("conversation_id") != scope.chat
                         or (result.get("provider_id"), result.get("model_id")) != pair):
@@ -932,7 +1094,7 @@ class LilaDesktopApp:
         # Store the count of assistant messages before sending the turn
         assistant_count_before = sum(1 for item in self.history if item.get("role") == "assistant")
         self.pending = (
-            message, key, selected["model_id"] if selected and local else None,
+            message, key, selected["model_id"] if selected and local and not strict else None,
             self.report_review_id, self.lesson_scope, assistant_count_before,
         )
         self._clear_report_attachment()
@@ -1110,21 +1272,27 @@ class LilaDesktopApp:
                     self._m01_panel.dispatch(event[1])
                 elif name == "connected":
                     self._connection_pending = False
-                    _, client, conversation_id, providers, selection, history = event
+                    _, client, conversation_id, providers, selection, history, *managed = event
+                    self._managed_local_catalog=bool(managed and managed[0])
                     if self.tasks_window is not None and self.tasks_window.winfo_exists():
                         self.tasks_window.destroy()
                     # No authenticated Core-instance + owner pair is exposed by this client.
                     # Always use the newly connected session's existing main-chat ID.
                     self.navigation_generation += 1
                     self._clear_identity_review()
+                    self._image_drafts = {}
                     self.client, self.conversation_id = client, conversation_id
                     self.main_conversation_id = conversation_id
                     self.navigation_history_ready = True
                     self.navigation_model_sync = False
                     self.providers = providers
                     self._reset_conversation(history)
+                    if self._managed_local_catalog:
+                        self.model_choice.set("Выберите провайдер и модель Core")
                     self._set_providers(providers)
-                    if selection.get("selected"):
+                    if self._managed_local_catalog:
+                        self._restore_managed_chat_selection(conversation_id,providers,selection)
+                    elif selection.get("selected"):
                         for item in providers:
                             if item["provider_id"] == selection.get("provider_id") and item["model_id"] == selection.get("model_id"):
                                 self.model_choice.set(_provider_label(item))
@@ -1140,7 +1308,7 @@ class LilaDesktopApp:
                     self._busy(False, "Подключено")
                     # Provider discovery spends generation quota; only refresh on an explicit request.
                 elif name == "navigation_history":
-                    _, generation, client, conversation_id, history, error = event
+                    _, generation, client, conversation_id, history, error, *managed_result = event
                     if (generation != self.navigation_generation or client is not self.client
                             or conversation_id != self.conversation_id):
                         continue
@@ -1149,10 +1317,30 @@ class LilaDesktopApp:
                         self._render_history(history)
                     text = (f"Не удалось загрузить историю: {error}" if error is not None
                             else ("Основной чат" if conversation_id == self.main_conversation_id else "Новый чат"))
+                    if managed_result and self._managed_local_catalog and error is None:
+                        rows, selection, model_error = managed_result[0]
+                        self._restore_managed_chat_selection(conversation_id,rows,selection)
+                        if model_error:
+                            text += " · Выбор модели не подтверждён: " + model_error
                     if not self.operation_busy:
                         self._busy(False, text)
                     else:
                         self._update_navigation_controls()
+                elif name == "client_identity_checked":
+                    client, session, scope, identity = event[1]
+                    if (client is self.client and client.session is session
+                            and scope == Scope(self.navigation_generation,self.conversation_id)):
+                        matches = (identity["owner_id"]==session.user_id and
+                                   identity["conversation_id"]==self.main_conversation_id)
+                        self._busy(False,"Учётная запись подтверждена" if matches else "Учётная запись не совпадает")
+                        messagebox.showinfo("Идентичность Core",
+                            f"Владелец Core: {identity['owner_id']}\nОсновной диалог: {identity['conversation_id']}\n"
+                            + ("Совпадает с Desktop." if matches else "Не совпадает с текущей привязкой Desktop. История не переключена."),
+                            parent=self.root)
+                elif name == "local_catalog":
+                    self.providers, self._managed_local_catalog = event[1]
+                    self._set_providers(self.providers)
+                    self._busy(False,"Список обновлён")
                 elif name == "catalog":
                     self.providers = event[1]
                     self._set_providers(self.providers)
@@ -1354,9 +1542,29 @@ class LilaDesktopApp:
                 return item
         return None
 
+    def _restore_managed_chat_selection(self, conversation_id: str, providers: list[dict], selection: dict) -> None:
+        # A saved choice may be a discovered model, not the configured provider default.
+        # Only an enabled, current provider and an exact Core chat receipt may
+        # supply that extra picker row. Sending still uses the expected-route guard.
+        self.providers = [row for row in providers if row.get("enabled") is True]
+        self.model_choice.set("Выберите провайдер и модель Core")
+        if (not isinstance(selection,dict) or selection.get("selected") is not True
+                or selection.get("conversation_id") != conversation_id):
+            return
+        model=selection.get("model_id")
+        if not isinstance(model,str) or not 1<=len(model)<=256 or not model.isprintable():
+            return
+        row=next((row for row in self.providers if row["provider_id"]==selection.get("provider_id")),None)
+        if row is None:
+            return
+        chosen={**row,"model_id":model}
+        if _provider_label(chosen) not in {_provider_label(item) for item in self.providers}:
+            self.providers.append(chosen)
+        self.model_choice.set(_provider_label(chosen))
+
     def _set_providers(self, providers: list[dict]) -> None:
         if self.model_choice.get() not in {_provider_label(item) for item in providers}:
-            self.model_choice.set("По умолчанию Core")
+            self.model_choice.set("Выберите провайдер и модель Core" if getattr(self,"_managed_local_catalog",False) else "По умолчанию Core")
 
     def _model_change_allowed(self) -> bool:
         return bool(self.client and not self.operation_busy and not self.pending
@@ -1383,7 +1591,7 @@ class LilaDesktopApp:
 
         selected = tk.StringVar(value=self.model_choice.get())
         labels = [_provider_label(item) for item in self.providers]
-        if self.client.settings.is_local:
+        if self.client.settings.is_local and not getattr(self,"_managed_local_catalog",False):
             labels.insert(0, "По умолчанию Core")
         elif selected.get() not in labels:
             selected.set(labels[0])
@@ -1413,7 +1621,8 @@ class LilaDesktopApp:
                 picker.destroy()
                 return
             if selected.get() not in {_provider_label(item) for item in self.providers} and not (
-                    self.client.settings.is_local and selected.get() == "По умолчанию Core"):
+                    self.client.settings.is_local and not getattr(self,"_managed_local_catalog",False)
+                    and selected.get() == "По умолчанию Core"):
                 picker.destroy()
                 return
             self.model_choice.set(selected.get())

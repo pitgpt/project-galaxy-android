@@ -4,7 +4,7 @@ from uuid import UUID
 
 from desktop.lila_windows.client import ConnectionSettings, LilaApiError, LilaClient
 from desktop.lila_windows import task_window
-from desktop.lila_windows.tests.test_client import FakeResponse
+from desktop.lila_windows.tests.test_client import FakeResponse, fake_local_identity
 
 
 TASK_ID = "c8335719-0f96-492c-8e55-e2cdc2c2e8c1"
@@ -20,6 +20,8 @@ class TaskClientTests(unittest.TestCase):
         def open_request(request, timeout):
             requests.append(request)
             route = request.selector
+            if "/client-session?" in route:
+                return fake_local_identity()
             if route.endswith("/providers"):
                 return FakeResponse(b'{"providers":[]}')
             if route.endswith("/chat-feedback"):
@@ -52,6 +54,8 @@ class TaskClientTests(unittest.TestCase):
         def open_request(request, timeout):
             requests.append(request)
             route = request.selector
+            if "/client-session?" in route:
+                return fake_local_identity()
             if route.endswith("/providers"):
                 return FakeResponse(b'{"providers":[]}')
             response = {"review_id": review_id, "assessment": "correct_revision",
@@ -101,6 +105,8 @@ class TaskClientTests(unittest.TestCase):
         def open_request(request, timeout):
             requests.append(request)
             route = request.selector
+            if "/client-session?" in route:
+                return fake_local_identity()
             data = {"providers": []} if route.endswith("/providers") else (
                 [snapshot] if "/events?" in route else snapshot
             )
@@ -126,6 +132,8 @@ class TaskClientTests(unittest.TestCase):
                 "conversation_id": str(UUID(int=4))}
 
         def open_request(request, timeout):
+            if "/client-session?" in request.selector:
+                return fake_local_identity()
             if request.selector.endswith("/providers"):
                 return FakeResponse(b'{"providers":[]}')
             requests.append(request)
@@ -143,6 +151,8 @@ class TaskClientTests(unittest.TestCase):
 
     def test_rejects_mismatched_response_task(self):
         def open_request(request, timeout):
+            if "/client-session?" in request.selector:
+                return fake_local_identity()
             data = {"providers": []} if request.selector.endswith("/providers") else {
                 "task_id": str(UUID(int=1)), "revision": 1, "state": "created",
             }

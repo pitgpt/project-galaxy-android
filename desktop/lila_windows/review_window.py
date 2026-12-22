@@ -1,4 +1,4 @@
-"""Candidate Tk dialog; no proposal search, no background or automatic decisions."""
+"""Owner-scoped Tk proposal directory and explicit review; no automatic decisions."""
 import queue
 import threading
 import tkinter as tk
@@ -8,6 +8,7 @@ from .client import LilaApiError
 from .review_decision import inspect_for_review,send_decision
 from .review_view import review_view,_safe
 from .owner_proposal_draft import open_draft,save_draft
+from .proposal_preview import read_proposal_directory
 
 class IdentityReviewWindow(tk.Toplevel):
     def __init__(self,parent,owner_client):
@@ -26,12 +27,22 @@ class IdentityReviewWindow(tk.Toplevel):
         self.job=None
         self.busy=False
         self.closed=False
+        self.proposal_rows=[]
+        self.next_after=None
         self.protocol("WM_DELETE_WINDOW",self.destroy)
-        self.status=tk.StringVar(value="Укажи известный идентификатор предложения.")
+        self.status=tk.StringVar(value="Загрузи список или укажи известный ID предложения.")
         ttk.Label(self,textvariable=self.status,wraplength=600).pack(fill="x",padx=14,pady=8)
         line=ttk.Frame(self);line.pack(fill="x",padx=14)
         self.key=ttk.Entry(line);self.key.pack(side="left",fill="x",expand=True)
         self.load=ttk.Button(line,text="Открыть",command=self._open);self.load.pack(side="left",padx=6)
+        directory=ttk.Frame(self);directory.pack(fill="x",padx=14,pady=(8,0))
+        self.list_button=ttk.Button(directory,text="Список",command=lambda:self._list(False))
+        self.list_button.pack(side="left")
+        self.proposal_picker=ttk.Combobox(directory,state="readonly",values=())
+        self.proposal_picker.pack(side="left",fill="x",expand=True,padx=6)
+        self.proposal_picker.bind("<<ComboboxSelected>>",self._select_proposal)
+        self.next_button=ttk.Button(directory,text="Ещё",command=lambda:self._list(True))
+        self.next_button.pack(side="left")
         draft_line=ttk.Frame(self);draft_line.pack(fill="x",padx=14,pady=(8,0))
         self.start_draft=ttk.Button(draft_line,text="Новый черновик",command=self._start_draft)
         self.start_draft.pack(side="left")
@@ -62,6 +73,9 @@ class IdentityReviewWindow(tk.Toplevel):
                              (self.reject,available and self.view and self.view.reject)):
             button.configure(state="normal" if ready else "disabled")
         self.key.configure(state="normal" if available else "disabled")
+        self.list_button.configure(state="normal" if available else "disabled")
+        self.next_button.configure(state="normal" if available and self.next_after else "disabled")
+        self.proposal_picker.configure(state="readonly" if available and self.proposal_rows else "disabled")
         self.start_draft.configure(state="normal" if available and not self.creation_unconfirmed else "disabled")
         editing=available and self.draft is not None and not self.creation_unconfirmed
         self.draft_text.configure(state="normal" if editing else "disabled")
@@ -79,7 +93,7 @@ class IdentityReviewWindow(tk.Toplevel):
     def _poll(self):
         self.job=None
         if not self._active():
-            self.ticket=self.view=None;self._text("");self._controls()
+            self.ticket=self.view=None;self._text("");self.proposal_rows=[];self.next_after=None;self.proposal_picker.configure(values=());self.proposal_picker.set("");self._controls()
             self.status.set("Подключение изменилось. Закрой это окно и открой заново.")
             return
         try:done,value,error=self.completions.get_nowait()
@@ -134,6 +148,30 @@ class IdentityReviewWindow(tk.Toplevel):
         self.draft=None
         self.draft_text.configure(state="normal");self.draft_text.delete(0,"end")
         self.key.configure(state="normal");self.key.delete(0,"end");self.key.insert(0,record_id)
+        self._open()
+    def _list(self,more):
+        if self.busy or not self._active() or (more and not self.next_after):return
+        cursor=self.next_after if more else None
+        self.ticket=self.view=None
+        self._text("")
+        self.status.set("Читаю список предложений Core…")
+        self._run(lambda:read_proposal_directory(self.client,after=cursor),self._list_ready)
+    def _list_ready(self,page):
+        self.proposal_rows=page["proposals"]
+        self.next_after=page["next_after"]
+        labels={"pending":"Ожидает","accepted":"Принято","rejected":"Отклонено"}
+        self.proposal_picker.configure(state="readonly",values=[
+            f"{labels[row['status']]} · {_safe(row['rationale'])[:80]} · {row['id'][-8:]}"
+            for row in self.proposal_rows])
+        self.proposal_picker.set("")
+        self.status.set("Выбери предложение. Решение не отправлено." if self.proposal_rows
+                        else ("На странице нет предложений; есть следующая." if self.next_after else "На странице нет предложений."))
+    def _select_proposal(self,_event=None):
+        if self.busy or not self._active():return
+        index=self.proposal_picker.current()
+        if not 0<=index<len(self.proposal_rows):return
+        self.key.configure(state="normal")
+        self.key.delete(0,"end");self.key.insert(0,self.proposal_rows[index]["id"])
         self._open()
     def _open(self):
         if self.busy or not self._active():return

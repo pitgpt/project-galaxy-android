@@ -11,7 +11,6 @@ import io.github.jan.supabase.auth.FlowType
  * The publishable/anon key is public client configuration, never a service-role secret.
  */
 object SupabaseClientFactory {
-    const val DEEPLINK_SCHEME = "galaxy"
     const val DEEPLINK_HOST = "auth"
 
     fun createOrNull(context: Context): SupabaseAuthService? {
@@ -29,7 +28,7 @@ object SupabaseClientFactory {
                 sessionManager = AndroidKeystoreSessionManager(context)
                 flowType = FlowType.PKCE
                 host = DEEPLINK_HOST
-                scheme = DEEPLINK_SCHEME
+                scheme = BuildConfig.GALAXY_AUTH_SCHEME
                 alwaysAutoRefresh = true
                 autoLoadFromStorage = true
                 autoSaveToStorage = true

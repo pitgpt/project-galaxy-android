@@ -11,7 +11,7 @@ from uuid import UUID
 from desktop.lila_windows.app import LilaDesktopApp
 from desktop.lila_windows.client import ConnectionSettings, LilaClient
 from desktop.lila_windows.task_window import TaskWindow
-from desktop.lila_windows.tests.test_client import FakeResponse
+from desktop.lila_windows.tests.test_client import FakeResponse, fake_local_identity
 
 
 FIRST, SECOND = (str(UUID(int=n)) for n in (1, 2))
@@ -33,6 +33,8 @@ class TaskNotificationTests(unittest.TestCase):
         def open_request(request, timeout):
             route = request.selector
             self.requests.append((request.get_method(), route))
+            if "/client-session?" in route:
+                return fake_local_identity()
             if route.endswith("/providers") or route.endswith("/workspaces") or route.endswith("/checks"):
                 data = {"providers": []} if route.endswith("/providers") else []
             elif "/tasks?" in route:

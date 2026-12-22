@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import com.pitgpt.galaxy.ui.GalaxyAuthGate
 import com.pitgpt.galaxy.ui.GalaxyHome
+import com.pitgpt.galaxy.ui.LocalCoreAuthGate
 
 class MainActivity : ComponentActivity() {
     private fun handleAuthDeeplink(intent: Intent?) {
@@ -31,10 +32,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color(0xFF080B18)
                 ) {
-                    val auth = (application as GalaxyApplication).auth
-                    GalaxyAuthGate(auth = auth) {
-                        GalaxyHome()
-                    }
+                    val app=application as GalaxyApplication
+                    val local=app.localCoreAuth
+                    if(local!=null) LocalCoreAuthGate(local)
+                    else GalaxyAuthGate(auth=app.auth) { GalaxyHome() }
                 }
             }
         }

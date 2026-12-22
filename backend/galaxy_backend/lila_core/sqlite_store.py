@@ -82,6 +82,7 @@ from .memory import (
     TaskMemoryEvidence,
 )
 from .memory_extraction import ExtractedMemory, extract_user_memory, normalize_memory_content, opposite_preferences
+from .memory_consolidation import MemoryConsolidationPlan, plan_consolidation
 from .memory_model_extraction import LocalModelMemoryExtractor
 
 logger = logging.getLogger(__name__)
@@ -337,7 +338,7 @@ class SqliteLilaStore:
     This adapter does not make an ephemeral container filesystem durable.
     """
 
-    _SCHEMA_VERSION = 28
+    _SCHEMA_VERSION = 29
     _NONCE_BYTES = 12
     _MEMORY_BACKFILL_BATCH = 128
     _MAX_MEMORY_CANDIDATES = 256
@@ -365,6 +366,9 @@ class SqliteLilaStore:
         self._index_key = hmac.new(master, b"lila-storage-index-v1", hashlib.sha256).digest()
         self._cipher = AESGCM(encryption_subkey)
         self._path = path
+        # Pure verifier; construction has no I/O and does not create image tables.
+        from .image_store import SqliteLilaImageStore
+        self._image_snapshot_verifier = SqliteLilaImageStore(path, master)
         self._consolidation_min_sources = consolidation_min_sources
         self._model_extraction_enabled = model_extraction_enabled
         if revocation_configuration is not None and revocation_authority is not None:
@@ -689,6 +693,7 @@ class SqliteLilaStore:
                     if version < 22:
                         self._create_learning_guard(staged, state="quarantined")
                     self._quarantine_project_learning(staged)
+                    quarantined_images = self._image_snapshot_verifier.quarantine_restored_jobs(staged)
                     self._create_recovery_generation_table(staged)
                     generation = str(uuid4())
                     staged.execute("INSERT OR REPLACE INTO lila_recovery_generation VALUES (1, ?, ?)",
@@ -699,7 +704,7 @@ class SqliteLilaStore:
                         staged.execute("DELETE FROM lila_restored_learning_owners")
                         if activate_lessons and import_retained and snapshot_binding is not None:
                             self._record_restored_learning_owner(staged, retained.journal.checkpoint(), generation)
-                if import_retained:
+                if import_retained or quarantined_images:
                     self._verify_backup_file(temporary)
                 if _has_sqlite_sidecars(destination):
                     raise FileExistsError("Lila restore destination already exists or has SQLite sidecars")
@@ -934,6 +939,7 @@ class SqliteLilaStore:
                 "lila_recovery_generation": 26,
                 "lila_restored_learning_owners": 27,
                 "lila_revocation_enrollment": 28,
+                "lila_image_activation": 29,
             }
             if any(name not in tables for name, added in schema_tables.items() if version >= added):
                 raise LilaStoreIntegrityError("Snapshot is missing a required table")
@@ -1187,6 +1193,13 @@ class SqliteLilaStore:
                 self._validate_chat_lessons_backup(snapshot)
             if version >= 24:
                 self._validate_chat_observations_backup(snapshot)
+            from .image_store import ImageStoreIntegrityError
+            try:
+                self._image_snapshot_verifier.validate_snapshot(snapshot)
+                if version >= 29:
+                    self._validate_image_activation(snapshot)
+            except ImageStoreIntegrityError:
+                raise LilaStoreIntegrityError("Snapshot image data is invalid") from None
             return version
         except (LilaStoreIntegrityError, sqlite3.DatabaseError, TypeError, ValueError):
             raise LilaStoreIntegrityError("Lila backup failed authenticated data validation") from None
@@ -1655,6 +1668,22 @@ class SqliteLilaStore:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='lila_revocation_enrollment'"
                 ).fetchone() is None:
                     raise LilaStoreIntegrityError("Lila store is missing the revocation enrollment table")
+                if version < 29:
+                    connection.execute("""CREATE TABLE IF NOT EXISTS lila_image_activation (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), seal BLOB NOT NULL
+                    )""")
+                    existing = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lila_image_meta'").fetchone() is not None
+                    # Preserve a known v2 image store in a staged database; reject partial or old data.
+                    from .image_store import ImageStoreIntegrityError
+                    try:
+                        self._image_snapshot_verifier.validate_snapshot(connection)
+                    except ImageStoreIntegrityError:
+                        raise LilaStoreIntegrityError("Existing image schema is unsupported or invalid") from None
+                    if connection.execute("SELECT 1 FROM lila_image_activation WHERE singleton=1").fetchone() is None:
+                        connection.execute("INSERT INTO lila_image_activation VALUES (1, ?, ?)",
+                                           (int(existing), self._image_activation_seal(int(existing))))
+                self._validate_image_activation(connection)
                 connection.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
                 connection.execute("COMMIT")
             except BaseException:
@@ -1664,6 +1693,41 @@ class SqliteLilaStore:
             connection.close()
 
         self._backfill_memory_terms_sync()
+
+    def _image_activation_seal(self, enabled: int) -> bytes:
+        return hmac.digest(self._index_key, f"lila-image-activation-v1:{enabled}".encode("ascii"), "sha256")
+
+    def _validate_image_activation(self, connection: sqlite3.Connection) -> None:
+        try:
+            row = connection.execute("SELECT enabled, seal FROM lila_image_activation WHERE singleton=1").fetchone()
+        except sqlite3.DatabaseError:
+            raise LilaStoreIntegrityError("Image activation marker is missing") from None
+        if (row is None or row[0] not in (0,1) or not isinstance(row[1], bytes)
+                or not hmac.compare_digest(row[1], self._image_activation_seal(row[0]))):
+            raise LilaStoreIntegrityError("Image activation marker is invalid")
+        if row[0] == 1:
+            names = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"lila_image_meta","lila_image_providers","lila_image_jobs","lila_image_assets"} <= names:
+                raise LilaStoreIntegrityError("Activated image schema is missing")
+
+    async def enable_image_storage(self):
+        """Explicit staging hook; ordinary Core startup never enables images."""
+        await self.initialize()
+        await self._image_snapshot_verifier.initialize()
+        def activate():
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                self._validate_image_activation(connection)
+                self._image_snapshot_verifier.validate_snapshot(connection)
+                connection.execute("UPDATE lila_image_activation SET enabled=1, seal=? WHERE singleton=1", (self._image_activation_seal(1),))
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction: connection.execute("ROLLBACK")
+                raise
+            finally: connection.close()
+        await asyncio.to_thread(activate)
+        return self._image_snapshot_verifier
 
     def _backfill_memory_terms_sync(self) -> None:
         """Index legacy encrypted memories in small, restartable transactions."""
@@ -2285,6 +2349,60 @@ class SqliteLilaStore:
             legacy_digest,
             reserve_if_missing=True,
         )
+
+    async def list_recent_conversations(
+        self, *, principal_id: str, limit: int, offset: int = 0,
+    ) -> tuple[list[dict], int | None]:
+        """Read recent text chats from existing encrypted completed receipts.
+
+        This deliberately does not invent an ID from its HMAC index. Pre-receipt
+        legacy chats and image-only chats cannot be recovered by this directory.
+        """
+        if not 1<=limit<=50 or not 0<=offset<=10_000:
+            raise ValueError("Invalid conversation directory bounds")
+        await self.initialize()
+        return await asyncio.to_thread(self._list_recent_conversations_sync,
+                                       self._owner_key(principal_id),limit,offset)
+
+    def _list_recent_conversations_sync(self, owner_key: str, limit: int, offset: int):
+        with closing(self._connect()) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            rows=connection.execute(
+                """WITH ranked AS (
+                    SELECT t.conversation_key,t.request_key,t.response_nonce,t.response_ciphertext,
+                           t.updated_at_ms,
+                           ROW_NUMBER() OVER(PARTITION BY t.conversation_key
+                              ORDER BY t.updated_at_ms DESC,t.request_key DESC) AS rank
+                    FROM lila_turn_requests AS t
+                    WHERE t.owner_key=? AND t.state='completed' AND EXISTS(
+                        SELECT 1 FROM lila_messages AS m
+                        WHERE m.owner_key=t.owner_key AND m.conversation_key=t.conversation_key
+                          AND NOT EXISTS(SELECT 1 FROM lila_memory_source_exclusions AS x
+                            WHERE x.owner_key=m.owner_key AND x.conversation_key=m.conversation_key
+                              AND x.sequence=m.sequence)
+                    )
+                ) SELECT conversation_key,request_key,response_nonce,response_ciphertext,updated_at_ms
+                  FROM ranked WHERE rank=1
+                  ORDER BY updated_at_ms DESC,conversation_key DESC LIMIT ? OFFSET ?""",
+                (owner_key,limit+1,offset),
+            ).fetchall()
+        entries=[]
+        for row in rows[:limit]:
+            try:
+                payload=self._decrypt(row["response_nonce"],row["response_ciphertext"],
+                                      self._aad("turn_response",owner_key,row["request_key"]))
+                response=CoreTurnResponse.model_validate_json(payload)
+                identifier=response.conversation_id
+                if (not identifier.isprintable() or not hmac.compare_digest(
+                    self._resource_key("conversation",identifier,128),row["conversation_key"]
+                ) or int(row["updated_at_ms"])<0):
+                    raise ValueError
+            except Exception:
+                raise LilaStoreIntegrityError("Stored Lila conversation receipt failed validation") from None
+            entries.append({"conversation_id":identifier,"last_activity_epoch_millis":int(row["updated_at_ms"])})
+        following=offset+limit
+        return entries,(following if len(rows)>limit and following<=10_000 else None)
 
     async def get_idempotent_turn_result(
         self,
@@ -3422,6 +3540,40 @@ class SqliteLilaStore:
             self._search_memories_sync, self._owner_key(principal_id), "", 24, "active",
             time.time_ns() // 1_000_000,
         )
+
+    async def propose_memory_consolidation(
+        self, *,principal_id:str,cache_namespace:str|None=None,min_similarity:float=.985,
+    )->MemoryConsolidationPlan:
+        await self.initialize()
+        owner=self._owner_key(principal_id)
+        profile=self._resource_key("embedding-profile",cache_namespace,4096) if cache_namespace is not None else None
+        return await asyncio.to_thread(self._propose_memory_consolidation_sync,owner,profile,min_similarity)
+
+    def _propose_memory_consolidation_sync(self,owner:str,profile:str|None,min_similarity:float)->MemoryConsolidationPlan:
+        # Single owner-scoped read snapshot; no provider call or vector write.
+        with closing(self._connect()) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            rows=connection.execute(
+                """SELECT m.memory_key,m.nonce,m.ciphertext,v.nonce AS vector_nonce,v.ciphertext AS vector_ciphertext
+                   FROM lila_memories AS m LEFT JOIN lila_memory_vectors AS v
+                   ON v.owner_key=m.owner_key AND v.memory_key=m.memory_key AND v.profile_key=?
+                   WHERE m.owner_key=? AND NOT EXISTS(
+                       SELECT 1 FROM lila_memory_exclusions AS x
+                       WHERE x.owner_key=m.owner_key AND x.memory_key=m.memory_key
+                   ) ORDER BY m.updated_at_ms DESC,m.memory_key ASC LIMIT 129""",
+                (profile,owner),
+            ).fetchall()
+            candidates=[]
+            for row in rows[:128]:
+                record=self._decode_memory(owner,row["memory_key"],row["nonce"],row["ciphertext"])
+                vector=None
+                if profile is not None and row["vector_nonce"] is not None:
+                    vector=self._decode_memory_vector(owner,row["memory_key"],profile,
+                        row["vector_nonce"],row["vector_ciphertext"])
+                candidates.append((record,vector))
+        return plan_consolidation(candidates,now_ms=time.time_ns()//1_000_000,
+            min_similarity=min_similarity,source_truncated=len(rows)>128)
 
     async def load_cached_memory_vectors(
         self, *, principal_id: str, cache_namespace: str, memories: tuple[MemorySnippet, ...]

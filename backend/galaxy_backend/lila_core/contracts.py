@@ -175,6 +175,22 @@ class ConversationHistoryItem(BaseModel):
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
+class ConversationDirectoryEntry(BaseModel):
+    """Metadata only for a chat with a committed text receipt."""
+
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: str = Field(min_length=1,max_length=128)
+    last_activity_epoch_millis: int = Field(ge=0)
+
+
+class ConversationDirectoryPage(BaseModel):
+    """Bounded recent-chat directory; no message text or provider credentials."""
+
+    model_config = ConfigDict(extra="forbid")
+    conversations: list[ConversationDirectoryEntry] = Field(default_factory=list,max_length=50)
+    next_offset: int | None = Field(default=None,ge=1,le=10_000)
+
+
 class ConversationHistoryPage(BaseModel):
     """A bounded, owner-scoped page of committed conversation messages."""
 
