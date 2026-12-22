@@ -55,6 +55,45 @@ class LilaSharedMemoryClientTest {
         assertEquals("archived",api.calls[0].body!!.getString("state"))
     }
 
+    @Test fun forgettingRequiresExplicitExactRevisionAndConfirmedResponse()=runBlocking{
+        val api=FakeApi(listOf(JSONObject().put("memory",record()).put("edit_token",marker),
+            JSONObject().put("memory_id","memory-a").put("deleted",true),
+            JSONObject().put("memory_id","other").put("deleted",true)))
+        val client=LilaSharedMemoryClient(api);val edit=client.editState("memory-a")
+        expectError{client.forget(edit,false)}
+        assertEquals(1,api.calls.size)
+        client.forget(edit,true)
+        assertEquals("POST",api.calls[1].method)
+        assertEquals("/v1/lila/memories/memory-a/forget",api.calls[1].path)
+        assertEquals(marker,api.calls[1].body!!.getString("edit_token"))
+        expectError{client.forget(edit,true)}
+    }
+    @Test fun resolvesOnlyMutuallyLinkedDisputedExactRecordsAfterExplicitSelection()=runBlocking{
+        val a=record("first","first value").put("state","disputed").put("related_memory_ids",JSONArray().put("second"))
+        val b=record("second","second value").put("state","disputed").put("related_memory_ids",JSONArray().put("first"))
+        val api=FakeApi(listOf(JSONObject().put("memory",a).put("edit_token",marker),
+            JSONObject().put("memory",b).put("edit_token","b".repeat(64)),
+            JSONObject().put("kept",JSONObject(a.toString()).put("state","active"))
+                .put("superseded",JSONObject(b.toString()).put("state","superseded"))))
+        val client=LilaSharedMemoryClient(api)
+        val first=client.editState("first");val second=client.editState("second")
+        expectError{client.resolveDispute(first,second,false)}
+        assertEquals(2,api.calls.size)
+        val result=client.resolveDispute(first,second,true)
+        assertEquals("active",result.first.state);assertEquals("superseded",result.second.state)
+        assertEquals("/v1/lila/memory/resolve-dispute",api.calls[2].path)
+        assertEquals(marker,api.calls[2].body!!.getString("keep_edit_token"))
+        assertEquals("b".repeat(64),api.calls[2].body!!.getString("reject_edit_token"))
+    }
+    @Test fun filtersKindLayerValidityAndRejectsMismatchedReturnedRecords()=runBlocking{
+        val value=record().also{it.getJSONObject("metadata").put("valid_from_ms",100).put("valid_until_ms",200).put("confidence",0.9)}
+        val responses=listOf(JSONObject().put("memories",JSONArray().put(value)),JSONObject().put("memories",JSONArray().put(value)))
+        val api=FakeApi(responses);val client=LilaSharedMemoryClient(api)
+        val found=client.search("tea","active","fact","semantic",150).single()
+        assertEquals(100L,found.validFrom);assertEquals(200L,found.validUntil)
+        assertTrue(api.calls[0].path.endsWith("&kind=fact&layer=semantic&valid_at_ms=150"))
+        expectError{client.search("tea","active","fact","semantic",200)}
+    }
     private suspend fun expectError(block:suspend ()->Unit){
         try{block()}catch(_:GalaxyApiException){return}
         fail("expected safe Core error")

@@ -38,13 +38,13 @@ from .agent_tasks import AgentGoal, PlanningLessonRef, TaskConflict, TaskState, 
 from .adapters import ModelProviderRejected
 from .context import AssembledContext
 from .experience import (
-    AGENT_EXPERIENCE_STATES, ChatExperience, ChatFeedback, TaskExperience, chat_experience_id, task_experience,
+    AGENT_EXPERIENCE_STATES, ChatExperience, ChatFeedback, TaskExperience, chat_experience_id, task_experience, task_experience_id,
 )
 from .chat_lessons import (
     CHAT_FORMAT_PROCEDURE_STATEMENT, ChatLesson, ChatLessonConflict, ChatLessonObservation, ChatLessonProposal,
     ResponseFormat, add_chat_lesson_evidence, chat_lesson_id, matches_response_format,
 )
-from .reflection import TaskReflection, reflect_task
+from .reflection import TaskExperienceReview, TaskReflection, reflect_task
 from .revocation_ledger import (
     RevocationCheckpoint, RevocationEntry, RevocationLedger, RevocationScope, RevocationSnapshotBinding,
     RevocationTarget, RevocationVerification,
@@ -3367,6 +3367,42 @@ class SqliteLilaStore:
                 self._update_memory_payload(connection, owner_key, memory_key, updated)
                 return updated
 
+    async def resolve_memory_dispute(self, *, principal_id: str, keep_memory_id: str, reject_memory_id: str,
+                                     keep_edit_token: str, reject_edit_token: str) -> tuple[MemorySnippet,MemorySnippet]:
+        if keep_memory_id==reject_memory_id or any(not isinstance(token,str) or re.fullmatch(r"[a-f0-9]{64}",token) is None
+                                                    for token in (keep_edit_token,reject_edit_token)):
+            raise ValueError("Invalid memory dispute selection")
+        await self.initialize()
+        owner=self._owner_key(principal_id)
+        keys=(self._resource_key("memory",keep_memory_id,128),self._resource_key("memory",reject_memory_id,128))
+        return await asyncio.to_thread(self._resolve_memory_dispute_sync,owner,keys,(keep_edit_token,reject_edit_token))
+
+    def _resolve_memory_dispute_sync(self, owner, keys, tokens):
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                cursor=connection.cursor()
+                cursor.row_factory=sqlite3.Row
+                result=[]
+                for key,token in zip(keys,tokens):
+                    row=cursor.execute("SELECT nonce,ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?",
+                                       (owner,key)).fetchone()
+                    if row is None or not hmac.compare_digest(self._memory_edit_token(owner,key,row),token):
+                        raise MemoryEditConflict("Memory dispute no longer matches the reviewed revisions")
+                    result.append(self._decode_memory(owner,key,*row))
+                kept,rejected=result
+                if (kept.state!="disputed" or rejected.state!="disputed"
+                    or rejected.memory_id not in (kept.related_memory_ids or ())
+                    or kept.memory_id not in (rejected.related_memory_ids or ())):
+                    raise MemoryEditConflict("Only mutually linked disputed memories can be resolved")
+                updated=[]
+                for key,previous,state in zip(keys,result,("active","superseded")):
+                    changed=MemorySnippet.model_validate({**previous.model_dump(),"state":state})
+                    self._archive_memory_revision(connection,owner,key,previous)
+                    self._update_memory_payload(connection,owner,key,changed)
+                    updated.append(changed)
+                return updated[0],updated[1]
+
     def _archive_memory_revision(
         self, connection: sqlite3.Connection, owner_key: str, memory_key: str, memory: MemorySnippet
     ) -> None:
@@ -3419,11 +3455,24 @@ class SqliteLilaStore:
         memory_key = self._resource_key("memory", memory_id, 128)
         return await asyncio.to_thread(self._delete_memory_sync, owner_key, memory_key)
 
-    def _delete_memory_sync(self, owner_key: str, memory_key: str) -> bool:
+    async def delete_memory_if_current(self, *, principal_id: str, memory_id: str, expected_edit_token: str) -> bool:
+        if not isinstance(expected_edit_token,str) or re.fullmatch(r"[a-f0-9]{64}",expected_edit_token) is None:
+            raise ValueError("Invalid memory edit token")
+        await self.initialize()
+        owner=self._owner_key(principal_id)
+        key=self._resource_key("memory",memory_id,128)
+        return await asyncio.to_thread(self._delete_memory_sync,owner,key,expected_edit_token)
+
+    def _delete_memory_sync(self, owner_key: str, memory_key: str, expected_edit_token: str | None=None) -> bool:
         def write(connection, targets):
-            record = connection.execute(
+            cursor=connection.cursor()
+            cursor.row_factory=sqlite3.Row
+            record = cursor.execute(
                 "SELECT nonce, ciphertext FROM lila_memories WHERE owner_key=? AND memory_key=?", (owner_key, memory_key),
             ).fetchone()
+            if expected_edit_token is not None and (record is None or not hmac.compare_digest(
+                    self._memory_edit_token(owner_key,memory_key,record),expected_edit_token)):
+                raise MemoryEditConflict("Memory no longer matches the forgetting request")
             if record is None:
                 return False
             current = self._decode_memory(owner_key, memory_key, *record)
@@ -4850,6 +4899,32 @@ class SqliteLilaStore:
         ):
             raise LilaStoreIntegrityError("Task experience lookup metadata is inconsistent")
         return experience
+
+    async def get_task_experience_review(
+        self, principal_id: str, task_id: UUID, revision: int,
+    ) -> TaskExperienceReview | None:
+        if not 1 <= revision <= 2**63 - 1:
+            raise ValueError("Invalid task revision")
+        await self.initialize()
+        owner = self._owner_key(principal_id)
+        key = self._resource_key("task_experience", str(task_experience_id(task_id,revision)), 36)
+        return await asyncio.to_thread(self._get_task_experience_review, owner, key, task_id, revision)
+
+    def _get_task_experience_review(self, owner, key, task_id, revision):
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT e.recorded_at_ms,e.nonce,e.ciphertext,r.nonce,r.ciphertext "
+                "FROM lila_task_experiences e LEFT JOIN lila_task_reflections r "
+                "USING(owner_key,experience_key) WHERE e.owner_key=? AND e.experience_key=?",
+                (owner,key),
+            ).fetchone()
+            if row is None:
+                return None
+            experience=self._decode_task_experience(owner,key,*row[:3])
+            if experience.source_id != task_id or experience.source_revision != revision:
+                raise LilaStoreIntegrityError("Task experience source mismatch")
+            reflection=self._decode_task_reflection(owner,key,*row[3:]) if row[3] is not None else None
+            return TaskExperienceReview(experience=experience,reflection=reflection)
 
     async def list_experiences(self, principal_id: str, *, limit: int = 20) -> tuple[TaskExperience, ...]:
         if not 1 <= limit <= 100:

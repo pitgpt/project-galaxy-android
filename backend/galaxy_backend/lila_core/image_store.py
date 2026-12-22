@@ -687,6 +687,50 @@ class SqliteLilaImageStore:
             connection.close()
         return None if row is None else self._decode_job_row(owner_key, row)
 
+    async def list_recent_conversations(
+        self, *, principal_id: str, limit: int, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        """Read the newest authenticated job per image conversation, without assets or prompts."""
+        if not 1 <= limit <= 50 or not 0 <= offset <= 10_000:
+            raise ValueError("Image conversation directory page is invalid")
+        await self.initialize()
+        return await asyncio.to_thread(self._list_recent_conversations_sync,
+                                        self._owner_key(principal_id), limit, offset)
+
+    def _list_recent_conversations_sync(self, owner_key, limit, offset):
+        connection=self._connect()
+        try:
+            rows=connection.execute(
+                """WITH ranked AS (
+                     SELECT job_key,ROW_NUMBER() OVER (
+                       PARTITION BY conversation_key ORDER BY updated_at_ms DESC,job_key ASC
+                     ) AS rank
+                     FROM lila_image_jobs WHERE owner_key=?
+                   )
+                   SELECT j.* FROM lila_image_jobs j
+                   JOIN ranked r ON r.job_key=j.job_key
+                   WHERE j.owner_key=? AND r.rank=1
+                   ORDER BY j.updated_at_ms DESC,j.conversation_key ASC LIMIT ? OFFSET ?""",
+                (owner_key,owner_key,limit+1,offset),
+            ).fetchall()
+        finally:
+            connection.close()
+        entries=[]
+        for row in rows[:limit]:
+            try:
+                payload=self._decode_job_payload(owner_key,row)
+                identifier=payload["conversation_id"]
+                if (not isinstance(identifier,str) or not identifier.isprintable()
+                    or not hmac.compare_digest(self._resource_key("conversation",identifier,128),str(row["conversation_key"]))
+                    or not hmac.compare_digest(self._resource_key("image_job",payload["job_id"],64),str(row["job_key"]))
+                    or int(row["updated_at_ms"])<0):
+                    raise ValueError("Invalid image conversation reference")
+            except (KeyError,TypeError,ValueError) as exc:
+                raise ImageStoreIntegrityError("Stored image conversation failed validation") from None
+            entries.append({"conversation_id":identifier,"last_activity_epoch_millis":int(row["updated_at_ms"])})
+        following=offset+limit
+        return entries,(following if len(rows)>limit and following<=10_000 else None)
+
     async def list_jobs(
         self, *, principal_id: str, conversation_id: str, limit: int = 50
     ) -> tuple[dict[str, Any], ...]:

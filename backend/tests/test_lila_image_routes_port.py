@@ -303,3 +303,30 @@ def test_authenticated_client_identity_reports_shared_conversation_without_provi
         other=client.get(path,headers={"Authorization":"Bearer owner-b-token"}).json()
         assert other["owner_id"]=="owner-b" and other["conversation_id"]!=data["conversation_id"]
         assert result.headers["cache-control"]=="no-store"
+
+
+def test_image_conversation_directory_lists_image_only_chats_without_prompts_or_owner_leaks(tmp_path):
+    service,store,state=make_service(tmp_path)
+    run(service.configure_provider(principal_id="owner-a",payload=provider_payload()))
+    config=run(store.get_provider_config(principal_id="owner-a"))
+    ids=[str(uuid4()),str(uuid4())]
+    payload=request_payload().model_dump(mode="json",exclude={"conversation_id"})
+    for conversation in [ids[0],ids[1],ids[0]]:
+        run(store.create_job(principal_id="owner-a",conversation_id=conversation,
+            idempotency_key=str(uuid4()),request=payload,provider_config=config))
+    app=create_app(settings=make_settings(),http_client=FakeHttpClient(),
+        authenticator=FakeAuthenticator(),lila_image_service=service)
+    with TestClient(app) as client:
+        path="/v1/lila/image-conversations"
+        owner={"Authorization":"Bearer owner-a-token"}
+        other={"Authorization":"Bearer owner-b-token"}
+        assert client.get(path).status_code==401
+        first=client.get(path,headers=owner,params={"limit":1})
+        assert first.status_code==200 and first.headers["cache-control"]=="no-store"
+        page=first.json();assert page["next_offset"]==1
+        next_page=client.get(path,headers=owner,params={"limit":1,"offset":1}).json()
+        assert next_page["next_offset"] is None
+        rows=page["conversations"]+next_page["conversations"]
+        assert {row["conversation_id"] for row in rows}==set(ids)
+        assert all(set(row)=={"conversation_id","last_activity_epoch_millis"} for row in rows)
+        assert client.get(path,headers=other).json()=={"conversations":[],"next_offset":None}

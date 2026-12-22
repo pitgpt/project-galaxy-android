@@ -10,6 +10,7 @@ from .image_generation import (
     ImageJobNotCancellable,
 )
 from .image_store import ImageIdempotencyConflict, ImageJobNotFound
+from .contracts import ConversationDirectoryPage
 
 
 def register_image_routes(app, current_user):
@@ -180,6 +181,23 @@ def register_image_routes(app, current_user):
                 detail="Lila image generation is temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
+
+    @app.get("/v1/lila/image-conversations", response_model=ConversationDirectoryPage)
+    async def list_lila_image_conversations(
+        request: Request,
+        response: Response,
+        user_id: Annotated[str, Depends(current_user)],
+        limit: int = Query(default=30,ge=1,le=50),
+        offset: int = Query(default=0,ge=0,le=10_000),
+    ):
+        service=await require_lila_image_service(request,user_id)
+        await check_lila_image_read_rate_limit(request,user_id)
+        try:
+            entries,following=await service.recent_conversations(principal_id=user_id,limit=limit,offset=offset)
+            response.headers["Cache-Control"]="no-store"
+            return ConversationDirectoryPage(conversations=entries,next_offset=following)
+        except Exception:
+            raise HTTPException(503,"Lila image conversation directory is temporarily unavailable") from None
 
     @app.get(
         "/v1/lila/images",

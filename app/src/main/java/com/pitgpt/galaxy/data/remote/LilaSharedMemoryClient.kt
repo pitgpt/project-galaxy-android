@@ -4,7 +4,8 @@ import org.json.JSONObject
 import java.net.URLEncoder
 
 data class LilaSharedMemoryRecord(val id:String,val content:String,val state:String,
-                                  val kind:String?,val layer:String?) {
+                                  val kind:String?,val layer:String?,val relatedIds:List<String> = emptyList(),
+                                  val validFrom:Long?=null,val validUntil:Long?=null,val confidence:Double?=null) {
     override fun toString()="LilaSharedMemoryRecord(id=$id,state=$state)"
 }
 class LilaSharedMemoryEdit(val record:LilaSharedMemoryRecord,val token:String) {
@@ -18,6 +19,8 @@ data class LilaSharedMemoryProposal(val firstId:String,val secondId:String,val r
 /** Owner-bound transport; no secondary memory store, credentials or automatic mutations. */
 class LilaSharedMemoryClient(private val api:LilaImageApiTransport) {
     private val states=setOf("active","disputed","superseded","archived")
+    private val kinds=setOf("fact","hypothesis","preference","instruction","observation")
+    private val layers=setOf("working","episodic","semantic","autobiographical","procedural","index","archival")
     private val tokenPattern=Regex("[0-9a-f]{64}")
     private fun invalid():Nothing=throw GalaxyApiException(null,"Core вернул некорректные данные общей памяти.")
     private fun encoded(value:String)=URLEncoder.encode(value,"UTF-8").replace("+","%20")
@@ -34,18 +37,33 @@ class LilaSharedMemoryClient(private val api:LilaImageApiTransport) {
         val state=json.optString("state","active")
         if(state !in states) invalid()
         val meta=json.optJSONObject("metadata")
-        val kind=meta?.optString("kind")?.takeIf{it.isNotBlank()}
-        val layer=meta?.optString("layer")?.takeIf{it.isNotBlank() && it!="null"}
-        return LilaSharedMemoryRecord(id,content,state,kind,layer)
+        fun optional(key:String):String?=if(meta==null||!meta.has(key)||meta.isNull(key))null else meta.opt(key) as? String ?: invalid()
+        fun epoch(key:String):Long?=if(meta==null||!meta.has(key)||meta.isNull(key))null else
+            (when(val value=meta.opt(key)){is Int->value.toLong();is Long->value;else->invalid()}).also{if(it<0)invalid()}
+        val kind=optional("kind");val layer=optional("layer")
+        if(kind!=null&&kind !in kinds||layer!=null&&layer !in layers)invalid()
+        val from=epoch("valid_from_ms");val until=epoch("valid_until_ms")
+        if(from!=null&&until!=null&&from>=until)invalid()
+        val confidence=if(meta==null||!meta.has("confidence")||meta.isNull("confidence"))null
+            else (meta.opt("confidence") as? Number ?: invalid()).toDouble().also{if(!it.isFinite()||it !in 0.0..1.0)invalid()}
+        val rawLinks=json.optJSONArray("related_memory_ids")
+        if(rawLinks==null&&json.has("related_memory_ids")&&!json.isNull("related_memory_ids"))invalid()
+        if(rawLinks!=null&&rawLinks.length()>32)invalid()
+        val links=rawLinks?.let{values->(0 until values.length()).map{idx->identifier(values.opt(idx) as? String ?: invalid())}}.orEmpty()
+        if(id in links||links.distinct().size!=links.size)invalid()
+        return LilaSharedMemoryRecord(id,content,state,kind,layer,links,from,until,confidence)
     }
-    suspend fun search(query:String,state:String="active"):List<LilaSharedMemoryRecord> {
-        require(query.trim().length in 1..512 && state in states)
-        val payload=api.requestJson("GET","/v1/lila/memories/search?query=${encoded(query.trim())}&limit=20&state=$state",
+    suspend fun search(query:String,state:String="active",kind:String?=null,layer:String?=null,validAt:Long?=null):List<LilaSharedMemoryRecord> {
+        require(query.trim().length in 1..512 && state in states &&(kind==null||kind in kinds)&&(layer==null||layer in layers)&&(validAt==null||validAt>=0))
+        val filters=(kind?.let{"&kind=$it"} ?: "")+(layer?.let{"&layer=$it"} ?: "")+(validAt?.let{"&valid_at_ms=$it"} ?: "")
+        val payload=api.requestJson("GET","/v1/lila/memories/search?query=${encoded(query.trim())}&limit=20&state=$state$filters",
             maxResponseBytes=384*1024)
         val rows=payload.optJSONArray("memories") ?: invalid()
         if(rows.length()>20) invalid()
         val result=(0 until rows.length()).map{record(rows.optJSONObject(it) ?: invalid())}
-        if(result.any{it.state!=state} || result.map{it.id}.toSet().size!=result.size) invalid()
+        if(result.any{it.state!=state || (kind!=null&&it.kind!=kind)||(layer!=null&&it.layer!=layer)||
+            (validAt!=null&&(it.validFrom?.let{from->validAt<from}==true||it.validUntil?.let{until->validAt>=until}==true))}
+            || result.map{it.id}.toSet().size!=result.size) invalid()
         return result
     }
     suspend fun get(id:String)=record(api.requestJson("GET",path(id),maxResponseBytes=65536),id)
@@ -62,6 +80,24 @@ class LilaSharedMemoryClient(private val api:LilaImageApiTransport) {
         val token=response.opt("edit_token") as? String ?: invalid()
         if(response.opt("memory_id")!=edit.record.id || !tokenPattern.matches(token)) invalid()
         return token
+    }
+    suspend fun resolveDispute(keep:LilaSharedMemoryEdit,reject:LilaSharedMemoryEdit,confirmed:Boolean):Pair<LilaSharedMemoryRecord,LilaSharedMemoryRecord> {
+        if(!confirmed||keep.record.id==reject.record.id||keep.record.state!="disputed"||reject.record.state!="disputed"||
+            reject.record.id !in keep.record.relatedIds||keep.record.id !in reject.record.relatedIds||
+            !tokenPattern.matches(keep.token)||!tokenPattern.matches(reject.token))invalid()
+        val body=JSONObject().put("keep_memory_id",keep.record.id).put("reject_memory_id",reject.record.id)
+            .put("keep_edit_token",keep.token).put("reject_edit_token",reject.token)
+        val reply=api.requestJson("POST","/v1/lila/memory/resolve-dispute",body,maxResponseBytes=128*1024)
+        val kept=record(reply.optJSONObject("kept") ?: invalid(),keep.record.id)
+        val rejected=record(reply.optJSONObject("superseded") ?: invalid(),reject.record.id)
+        if(kept!=keep.record.copy(state="active")||rejected!=reject.record.copy(state="superseded"))invalid()
+        return kept to rejected
+    }
+    suspend fun forget(edit:LilaSharedMemoryEdit,confirmed:Boolean) {
+        if(!confirmed||!tokenPattern.matches(edit.token))invalid()
+        val response=api.requestJson("POST",path(edit.record.id)+"/forget",
+            JSONObject().put("edit_token",edit.token),maxResponseBytes=4096)
+        if(response.opt("memory_id")!=edit.record.id||response.opt("deleted")!=true)invalid()
     }
     suspend fun setState(id:String,state:String):LilaSharedMemoryRecord {
         require(state in setOf("active","archived"))

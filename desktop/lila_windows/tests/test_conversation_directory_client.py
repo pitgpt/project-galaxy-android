@@ -30,3 +30,12 @@ def test_directory_uses_only_authenticated_read_and_returns_page():
 def test_directory_rejects_malformed_page(value):
     client,_=make_client(value)
     with pytest.raises(LilaApiError):client.list_conversations(limit=2)
+
+
+def test_image_directory_uses_separate_authenticated_read():
+    value={"conversations":[{"conversation_id":"image-chat","last_activity_epoch_millis":321}],"next_offset":None}
+    client,calls=make_client(value)
+    assert client.list_conversations(image_chats=True)==value
+    assert len(calls)==1 and calls[0].method=="GET"
+    assert calls[0].selector=="/v1/lila/image-conversations?limit=30&offset=0"
+    assert calls[0].get_header("Authorization")=="Bearer test-token"

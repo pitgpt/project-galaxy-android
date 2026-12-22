@@ -795,6 +795,16 @@ class LilaDesktopApp:
         ttk.Combobox(row, textvariable=state_filter, values=tuple(labels), state="readonly", width=13).pack(
             side="left", padx=(8, 0)
         )
+        kinds={"Все типы":None,"Факт":"fact","Гипотеза":"hypothesis","Предпочтение":"preference","Инструкция":"instruction","Наблюдение":"observation"}
+        layers={"Все слои":None,"Рабочий":"working","Эпизодический":"episodic","Семантический":"semantic",
+                "Автобиографический":"autobiographical","Процедурный":"procedural","Индекс":"index","Архивный":"archival"}
+        kind_filter=tk.StringVar(value="Все типы");layer_filter=tk.StringVar(value="Все слои");date_filter=tk.StringVar()
+        filters=ttk.Frame(window);filters.pack(fill="x",padx=10,pady=(4,0))
+        ttk.Combobox(filters,textvariable=kind_filter,values=tuple(kinds),state="readonly",width=16).pack(side="left")
+        ttk.Combobox(filters,textvariable=layer_filter,values=tuple(layers),state="readonly",width=19).pack(side="left",padx=5)
+        ttk.Label(filters,text="На дату (ГГГГ-ММ-ДД):").pack(side="left")
+        ttk.Entry(filters,textvariable=date_filter,width=13).pack(side="left",padx=5)
+        ttk.Label(window,text="Пустая дата: сейчас. Дата: полночь местного времени.").pack(anchor="w",padx=10)
         results = tk.Listbox(window, activestyle="dotbox", exportselection=False)
         results.pack(fill="both", expand=True, padx=10, pady=10)
         records: list[dict] = []
@@ -843,7 +853,15 @@ class LilaDesktopApp:
             text = query.get().strip()
             if text:
                 state = labels[state_filter.get()]
-                request(lambda: client.search_memories(text, state=state), display)
+                kind=kinds[kind_filter.get()];layer=layers[layer_filter.get()]
+                date=date_filter.get().strip()
+                try:
+                    from datetime import datetime
+                    value=int(datetime.strptime(date,"%Y-%m-%d").timestamp()*1000) if date else None
+                    if value is not None and value<0:raise ValueError()
+                except (ValueError,OverflowError,OSError):
+                    status_text.set("Введи дату ГГГГ-ММ-ДД после 1970.");return
+                request(lambda:client.search_memories(text,state=state,kind=kind,layer=layer,valid_at_ms=value),display)
             else:
                 status_text.set("Введи текст для поиска.")
 
@@ -903,7 +921,18 @@ class LilaDesktopApp:
                 detail_window.geometry("680x460")
                 display_text = ScrolledText(detail_window, wrap="word")
                 display_text.pack(fill="both", expand=True, padx=10, pady=10)
-                lines = [item["content"], "", "Исходные сообщения"]
+                from datetime import datetime
+                meta=item.get("metadata") or {}
+                def stamp(value):
+                    if value is None:return "без границы"
+                    try:return datetime.fromtimestamp(value/1000).strftime("%d.%m.%Y %H:%M")
+                    except (ValueError,OverflowError,OSError,TypeError):return "неизвестно"
+                lines=[item["content"],"",
+                       f"Тип: {meta.get('kind') or 'не задан'} · Слой: {meta.get('layer') or 'не задан'}",
+                       f"Срок: {stamp(meta.get('valid_from_ms'))} — {stamp(meta.get('valid_until_ms'))} (конец не включён)"]
+                confidence=meta.get("confidence")
+                if isinstance(confidence,(int,float)) and 0<=confidence<=1:lines.append(f"Оценка уверенности Core: {confidence:.0%}")
+                lines.extend(["","Исходные сообщения"])
                 for source in evidence:
                     message = source["message"]
                     lines.extend((f'{source["conversation_id"]}, сообщение {message["sequence"]}', message["content"], ""))
@@ -966,22 +995,61 @@ class LilaDesktopApp:
             if item is not None:
                 request(lambda: client.set_memory_state(item["memory_id"], state), lambda _result: run_search())
 
+        def resolve_selected_dispute() -> None:
+            item=selected_record()
+            if busy or item is None:return
+            if item.get("state")!="disputed" or not item.get("related_memory_ids"):
+                status_text.set("Выбери спорную запись со связанным воспоминанием.");return
+            first=item["memory_id"];links=tuple(item["related_memory_ids"])
+            session=client.session
+            chooser=tk.Toplevel(window);chooser.title("Выбери связанную спорную запись");chooser.transient(window)
+            chosen=tk.StringVar(value=links[0])
+            ttk.Combobox(chooser,textvariable=chosen,values=links,state="readonly",width=65).pack(padx=10,pady=8)
+            def compare():
+                second=chosen.get()
+                if second not in links or client.session!=session:return
+                chooser.destroy()
+                def load():
+                    return client.get_memory_edit_state(first),client.get_memory_edit_state(second)
+                def review(pair):
+                    if client.session!=session or self.client is not client or not window.winfo_exists():return
+                    dialog=tk.Toplevel(window);dialog.title("Разрешить спор");dialog.transient(window);dialog.geometry("680x420")
+                    ttk.Label(dialog,text="Выбранная запись станет активной. Вторая сохранится как заменённая; другие записи не меняются.",wraplength=650).pack(padx=10,pady=8)
+                    for index, (content,_) in enumerate(pair):
+                        box=ScrolledText(dialog,height=5,wrap="word");box.pack(fill="both",expand=True,padx=10,pady=4)
+                        box.insert("1.0",content);box.configure(state="disabled")
+                        def choose(i=index):
+                            if client.session!=session or not messagebox.askyesno("Подтвердить выбор?",
+                                "Эта запись станет активной, другая заменённой. Обе исходные версии сохранятся.",parent=dialog):return
+                            kept,rejected=(first,second) if i==0 else (second,first)
+                            def resolve():
+                                if client.session!=session:raise LilaApiError(None,"Сеанс изменился.")
+                                return client.resolve_memory_dispute(kept,rejected,pair[i][1],pair[1-i][1],confirmed=True)
+                            if dialog.winfo_exists():dialog.destroy()
+                            request(resolve,lambda _result:run_search())
+                        ttk.Button(dialog,text=f"Подтвердить запись {index+1}",command=choose).pack(pady=4)
+                request(load,review)
+            ttk.Button(chooser,text="Сравнить",command=compare).pack(pady=6)
+
         def delete_selected() -> None:
             item = selected_record()
             if item is None or busy:
                 return
-            if not messagebox.askyesno(
-                "Удалить воспоминание?",
-                "Запись и её версии будут удалены из памяти. Исходные сообщения сохранятся в истории чата.",
-                parent=window,
-            ):
-                return
-
-            def remove() -> None:
-                if not client.delete_memory(item["memory_id"]):
-                    raise LilaApiError(None, "Core не подтвердил удаление воспоминания.")
-
-            request(remove, lambda _result: run_search())
+            memory_id=item["memory_id"]; session=client.session
+            def review(state):
+                if client.session!=session or self.client is not client or not window.winfo_exists():return
+                content,marker=state
+                if not messagebox.askyesno(
+                    "Забыть текущую версию воспоминания?",
+                    content+"\n\nЗапись и версии будут удалены из памяти; источники исключены из будущего воспроизведения. "
+                    "Это может затронуть связанные записи с тем же источником. Переписка останется в истории. Отменить удаление нельзя.",
+                    parent=window,
+                ):return
+                def remove():
+                    if client.session!=session:raise LilaApiError(None,"Сеанс изменился. Удаление не отправлено.")
+                    client.forget_guarded_memory(memory_id,marker,confirmed=True)
+                request(remove,lambda _result:run_search())
+            request(lambda:client.get_memory_edit_state(memory_id),review)
 
         ttk.Button(row, text="Искать", command=run_search).pack(side="left", padx=(8, 0))
         ttk.Button(row,text="Совпадения",command=review_duplicates).pack(side="left",padx=(8,0))
@@ -993,6 +1061,7 @@ class LilaDesktopApp:
             ("В архив", lambda: update_state("archived")),
             ("Активировать", lambda: update_state("active")),
             ("Удалить", delete_selected),
+            ("Разрешить спор", resolve_selected_dispute),
         ):
             ttk.Button(actions, text=label, command=callback).pack(side="left", padx=(0, 6))
         search.bind("<Return>", lambda _event: run_search())

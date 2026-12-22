@@ -156,6 +156,11 @@ class LilaMemoryEditRequest(BaseModel):
     edit_token: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class LilaMemoryForgetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    edit_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class LilaMemoryEditState(BaseModel):
     memory: StoredMemoryRecord
     edit_token: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -196,6 +201,19 @@ class LilaMemoryEvidenceResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     evidence: list[ResolvedMemoryEvidence] = Field(max_length=32)
+
+
+class LilaMemoryDisputeRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    keep_memory_id:MemoryId
+    reject_memory_id:MemoryId
+    keep_edit_token:str=Field(pattern=r"^[a-f0-9]{64}$")
+    reject_edit_token:str=Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class LilaMemoryDisputeResponse(BaseModel):
+    kept:MemorySnippet
+    superseded:MemorySnippet
 
 
 class LilaMemoryStateRequest(BaseModel):
@@ -758,6 +776,23 @@ def create_app(
             next_before_sequence=next_cursor,
         )
 
+    @app.post("/v1/lila/memory/resolve-dispute",response_model=LilaMemoryDisputeResponse,response_model_exclude_none=True)
+    async def resolve_lila_memory_dispute(payload:LilaMemoryDisputeRequest,request:Request,
+                                          user_id:Annotated[str,Depends(current_user)]):
+        writer=await require_lila_memory_component(request,user_id,writer=True)
+        resolve=getattr(writer,"resolve_memory_dispute",None)
+        if resolve is None:
+            raise HTTPException(501,"Guarded memory dispute resolution is unavailable")
+        try:
+            kept,rejected=await resolve(principal_id=user_id,**payload.model_dump())
+        except MemoryEditConflict:
+            raise HTTPException(409,"The reviewed memory dispute has changed") from None
+        except ValueError:
+            raise HTTPException(422,"Invalid memory dispute selection") from None
+        except Exception:
+            raise HTTPException(503,"Lila memory storage is temporarily unavailable",headers={"Retry-After":"5"}) from None
+        return LilaMemoryDisputeResponse(kept=kept,superseded=rejected)
+
     @app.get("/v1/lila/memory/consolidation/proposals",response_model=MemoryConsolidationPlan)
     async def get_lila_memory_consolidation_proposals(
         request: Request,response: Response,
@@ -1037,6 +1072,25 @@ def create_app(
                 detail="Lila memory revisions are temporarily unavailable",
                 headers={"Retry-After": "5"},
             ) from None
+
+    @app.post("/v1/lila/memories/{memory_id}/forget",response_model=LilaMemoryDeleteResponse)
+    async def forget_lila_memory(memory_id: str,payload:LilaMemoryForgetRequest,request:Request,
+                                 user_id:Annotated[str,Depends(current_user)]):
+        writer=await require_lila_memory_component(request,user_id,writer=True)
+        forget=getattr(writer,"delete_memory_if_current",None)
+        if forget is None:
+            raise HTTPException(501,"Guarded forgetting is unavailable")
+        if not memory_id.strip() or len(memory_id)>128:
+            raise HTTPException(422,"Lila memory ID is invalid")
+        try:
+            deleted=await forget(principal_id=user_id,memory_id=memory_id,expected_edit_token=payload.edit_token)
+        except MemoryEditConflict:
+            raise HTTPException(409,"Lila memory no longer matches the reviewed revision") from None
+        except ValueError:
+            raise HTTPException(422,"Lila forgetting request is invalid") from None
+        except Exception:
+            raise HTTPException(503,"Lila memory storage is temporarily unavailable",headers={"Retry-After":"5"}) from None
+        return LilaMemoryDeleteResponse(memory_id=memory_id,deleted=bool(deleted))
 
     @app.delete(
         "/v1/lila/memories/{memory_id}",

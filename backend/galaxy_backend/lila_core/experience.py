@@ -100,6 +100,10 @@ def _assess_requirement(task: TaskSnapshot, index: int, requirement: TaskEvidenc
     )
 
 
+def task_experience_id(task_id: UUID, revision: int) -> UUID:
+    return uuid5(_EXPERIENCE_NAMESPACE, f"{task_id}:{revision}")
+
+
 def task_experience(task: TaskSnapshot) -> TaskExperience:
     if task.state not in AGENT_EXPERIENCE_STATES:
         raise ValueError("An agent experience requires a significant task outcome")
@@ -111,7 +115,7 @@ def task_experience(task: TaskSnapshot) -> TaskExperience:
     else:
         assessment = "inconclusive"
     return TaskExperience(
-        experience_id=uuid5(_EXPERIENCE_NAMESPACE, f"{task.task_id}:{task.revision}"),
+        experience_id=task_experience_id(task.task_id, task.revision),
         source_id=task.task_id,
         source_revision=task.revision,
         identity_id=task.identity_id,

@@ -5,7 +5,7 @@ from collections.abc import Awaitable
 from typing import Annotated, Callable
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path as FieldPath, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path as FieldPath, Query, Request, Response
 
 from .agent_tasks import TaskConflict, TaskKey
 from .chat_lessons import ChatLesson, ChatLessonConfirmation, ChatLessonConflict, ChatLessonObservation, ChatLessonProposal
@@ -14,7 +14,7 @@ from .project_receipts import (
     ProjectReceiptQuery, ProjectReportLessonView, ProjectReportOutcomes, ProjectReportReview, ProjectReportReviewRequest,
     ProjectReportSelection, ProjectTestReceipt,
 )
-from .reflection import TaskReflection
+from .reflection import TaskExperienceReview, TaskReflection
 from .sqlite_store import SqliteLilaStore
 from .workspace_lessons import WorkspaceChecksumLesson
 
@@ -70,6 +70,18 @@ def experience_router(current_user: Callable) -> APIRouter:
             return await store.list_experiences(owner, limit=limit)
         except (OSError, sqlite3.Error, ValueError, RuntimeError):
             raise HTTPException(503, "Experience storage is temporarily unavailable") from None
+
+    @router.get("/tasks/{task_id}/{revision}", response_model=TaskExperienceReview)
+    async def task_review(task_id: UUID, revision: Annotated[int, FieldPath(ge=1,le=2**63-1)],
+                          response: Response, owner: Owner, store: Store):
+        try:
+            review=await store.get_task_experience_review(owner,task_id,revision)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503,"Task experience is temporarily unavailable") from None
+        if review is None:
+            raise HTTPException(404,"Task experience not found")
+        response.headers["Cache-Control"]="no-store"
+        return review
 
     @router.get("/chat-feedback", response_model=list[ChatExperience])
     async def list_chat_feedback(owner: Owner, store: Store, limit: Annotated[int, Query(ge=1, le=100)] = 20):

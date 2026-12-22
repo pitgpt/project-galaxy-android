@@ -123,6 +123,22 @@ class HttpLilaProviderCatalogTest {
     }
 
     @Test
+    fun readsImageConversationDirectoryOnlyOnExplicitSelection() = runBlocking {
+        var requested:URL?=null
+        val connection=FakeConnection(URL("https://api.example.test/v1/lila/image-conversations"),200,
+            JSONObject().put("conversations",JSONArray().put(JSONObject()
+                .put("conversation_id","image-chat").put("last_activity_epoch_millis",321L)))
+                .put("next_offset",JSONObject.NULL).toString())
+        val catalog=HttpLilaProviderCatalog("https://api.example.test",GalaxyAccessTokenProvider{"token"},
+            connectionFactory={ url -> requested=url; connection })
+        val page=catalog.listConversations(imageChats=true)
+        assertEquals("image-chat",page.conversations.single().conversationId)
+        assertEquals("/v1/lila/image-conversations?limit=30&offset=0",requested?.file)
+        assertEquals("GET",connection.requestMethod)
+        assertEquals(0,connection.requestBody.size())
+    }
+
+    @Test
     fun rejectsDuplicateAndUnexpectedConversationDirectoryFields() = runBlocking {
         val row=JSONObject().put("conversation_id","chat-a").put("last_activity_epoch_millis",123L)
         val duplicate=JSONObject().put("conversations",JSONArray().put(row).put(row)).put("next_offset",JSONObject.NULL)

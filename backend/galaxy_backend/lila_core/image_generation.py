@@ -941,6 +941,9 @@ class LilaImageGenerationService:
         )
         return self._response(job)
 
+    async def recent_conversations(self, *, principal_id: str, limit: int, offset: int = 0):
+        return await self.store.list_recent_conversations(principal_id=principal_id, limit=limit, offset=offset)
+
     async def history(
         self, *, principal_id: str, conversation_id: str, limit: int = 50,
         cursor: str | None = None,

@@ -186,6 +186,48 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(LilaApiError):
             list(iter_sse_events(FakeResponse(b"x" * (262_144 + 1) + b"\n")))
 
+    def test_memory_search_filter_kind_layer_validity_rejects_outside_window(self):
+        client=LilaClient(self.settings());client.session=AuthSession("session-token","owner-1")
+        calls=[]
+        data={"memories":[{"memory_id":"memory","content":"fixture","state":"active",
+                           "metadata":{"kind":"fact","layer":"semantic","valid_from_ms":100,"valid_until_ms":200}}]}
+        def opener(request,timeout):
+            calls.append(request)
+            return FakeResponse(json.dumps(data).encode())
+        client._opener=opener
+        self.assertEqual(len(client.search_memories("tea",state="active",kind="fact",layer="semantic",valid_at_ms=150)),1)
+        self.assertIn("kind=fact&layer=semantic&valid_at_ms=150",calls[0].selector)
+        with self.assertRaises(LilaApiError):client.search_memories("tea",kind="fact",layer="semantic",valid_at_ms=200)
+
+    def test_memory_dispute_resolution_posts_both_exact_revision_tokens(self):
+        client=LilaClient(self.settings());client.session=AuthSession("session-token","owner-1")
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return FakeResponse(b'{"kept":{"memory_id":"first","state":"active"},"superseded":{"memory_id":"second","state":"superseded"}}')
+        client._opener=opener
+        with self.assertRaises(ValueError):client.resolve_memory_dispute("first","second","a"*64,"b"*64)
+        self.assertEqual(calls,[])
+        result=client.resolve_memory_dispute("first","second","a"*64,"b"*64,confirmed=True)
+        self.assertEqual(result["kept"]["state"],"active")
+        self.assertTrue(calls[0].selector.endswith("/v1/lila/memory/resolve-dispute"))
+        self.assertEqual(json.loads(calls[0].data),{"keep_memory_id":"first","reject_memory_id":"second","keep_edit_token":"a"*64,"reject_edit_token":"b"*64})
+
+    def test_guarded_forget_posts_exact_revision_only_after_confirmation(self):
+        client=LilaClient(self.settings());client.session=AuthSession("session-token","owner-1")
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return FakeResponse(b'{"memory_id":"memory-a","deleted":true}')
+        client._opener=opener
+        with self.assertRaises(ValueError):client.forget_guarded_memory("memory-a","a"*64)
+        self.assertEqual(calls,[])
+        client.forget_guarded_memory("memory-a","a"*64,confirmed=True)
+        self.assertEqual(calls[0].method,"POST")
+        self.assertTrue(calls[0].selector.endswith("/memory-a/forget"))
+        self.assertEqual(json.loads(calls[0].data),{"edit_token":"a"*64})
+        self.assertEqual(calls[0].get_header("Authorization"),"Bearer session-token")
+
     def test_memory_search_is_owner_authenticated_and_delete_encodes_identifier(self):
         client = LilaClient(self.settings())
         client.session = AuthSession("session-token", "owner-1")
