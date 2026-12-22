@@ -13,13 +13,14 @@ import time
 CASES = {
     "test_avatar.py": 3,
     "test_chat_navigation.py": 16,
-    "test_client.py": 10,
+    "test_client.py": 13,
+    "test_conversation_directory_client.py": 6,
     "test_cold_recovery.py": 10,
     "test_lesson_applied_marker.py": 16,
     "test_report_window.py": 1,
     "test_speech_done_identity.py": 4,
     "test_task_notifications.py": 7,
-    "test_tasks.py": 6,
+    "test_tasks.py": 7,
     "test_turn_recovery_wire.py": 2,
 }
 NODE = re.compile(r"^(?P<file>test_[A-Za-z0-9_]+\.py)::[^\s]+$")
