@@ -489,6 +489,9 @@ internal fun ConversationScreen(
     openCoreIdentity: (() -> Unit)? = null,
     openCoreTasks: (() -> Unit)? = null,
     openCoreLessons: (() -> Unit)? = null,
+    openCoreReport: (() -> Unit)? = null,
+    attachedReport:com.pitgpt.galaxy.data.remote.LilaProjectReport?=null,
+    clearReport:(()->Unit)?=null,
     attachedLessonScope:String?=null,
     lessonOutcome:String?=null,
     onClearLesson:(()->Unit)?=null,
@@ -497,11 +500,15 @@ internal fun ConversationScreen(
     onCoreCorrection: (suspend (ConversationMessage,ConversationMessage) -> Unit)? = null,
     speakingReplyId: String? = null,
     speechStatus: String? = null,
+    autoSpeakNewCoreReplies: Boolean = false,
+    onToggleCoreAutoSpeech: (() -> Unit)? = null,
     isCoreVoiceOwner: (() -> Boolean)? = null,
     onBeforeCoreDictation: (() -> Unit)? = null,
     emptyStateText: String = "Здесь можно записывать сообщения. Они сохраняются на телефоне и останутся после перезапуска приложения. Ответы AI появятся после подключения модели.",
     imageEntries: List<StoredGeneratedImage> = emptyList(),
     imageJobs: List<LilaImageHistoryJob> = emptyList(),
+    requestCancelCoreImage: ((LilaImageHistoryJob) -> Unit)? = null,
+    imageCancelBlocked: Set<String> = emptySet(),
     imageJobIds: Map<String,String> = emptyMap(),
     imageRepository: GeneratedImageRepository? = null,
     imagePanel: (@Composable () -> Unit)? = null,
@@ -606,6 +613,9 @@ internal fun ConversationScreen(
                 }
             }
             if(openCoreLessons!=null)TextButton(onClick={dictation?.cancel();openCoreLessons()},enabled=!isSending&&!imageSubmitting){Text("УРОКИ ИЗ ИСПРАВЛЕНИЙ",color=Ice)}
+            if(openCoreReport!=null) TextButton(onClick={dictation?.cancel();openCoreReport()},enabled=!isSending&&!imageSubmitting){
+                Text("ПРОВЕРКА ПРОЕКТА",color=Ice)
+            }
             if(openCoreIdentity!=null || openCoreTasks!=null) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
                 if(openCoreIdentity!=null)TextButton(onClick={dictation?.cancel();openCoreIdentity()},enabled=!isSending&&!imageSubmitting){Text("ЛИЧНОСТЬ CORE",color=Ice)}
                 if(openCoreTasks!=null)TextButton(onClick={dictation?.cancel();openCoreTasks()},enabled=!isSending&&!imageSubmitting){Text("ЗАДАЧИ CORE",color=Ice)}
@@ -668,7 +678,10 @@ internal fun ConversationScreen(
                         val job=entry.imageJob
                         val message=entry.message
                         if(image!=null && imageRepository!=null) { GeneratedImageTimelineBubble(imageRepository,image,characterName,isCoreVoiceOwner) }
-                        else if(job!=null) { ImageJobTimelineBubble(job) }
+                        else if(job!=null) {
+                            ImageJobTimelineBubble(job, if(job.state=="queued" && job.jobId !in imageCancelBlocked &&
+                                voiceOwner.value?.invoke()==true) requestCancelCoreImage?.let{cancel->{cancel(job)}} else null)
+                        }
                         else if(message!=null) {
                         val isUser = message.role == MessageRole.USER
                         Row(
@@ -687,6 +700,10 @@ internal fun ConversationScreen(
                                 Spacer(Modifier.height(5.dp))
                                 Text(message.content, color = Color.White, fontSize = 15.sp,
                                     lineHeight = 21.sp)
+                                if(message.role==MessageRole.CHARACTER){
+                                    message.coreModelAttribution?.let{Text("Ответ: $it",color=Muted,fontSize=10.sp)}
+                                    message.coreFallbackNotice?.let{Text(it,color=Color(0xFFE9BD70),fontSize=11.sp)}
+                                }
                                 if(message.role==MessageRole.CHARACTER && onCoreFeedback!=null){
                                     if(com.pitgpt.galaxy.data.remote.committedAssistantSequence(message)!=null){
                                         Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
@@ -754,6 +771,13 @@ internal fun ConversationScreen(
                         }
                     },enabled=correctionChosen!=null&&correctionChosen in choices){Text("СОХРАНИТЬ СВЯЗЬ")}})
             }
+            attachedReport?.let{report->
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalAlignment=Alignment.CenterVertically){
+                    Text("Следующий ответ · проверка: "+report.workspace+" · "+report.requestedCommit.take(8),
+                        color=Ice,fontSize=11.sp,modifier=Modifier.weight(1f))
+                    TextButton(onClick={clearReport?.invoke()},enabled=!isSending){Text("УБРАТЬ",color=Ice,fontSize=10.sp)}
+                }
+            }
             attachedLessonScope?.let{scope->
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalAlignment=Alignment.CenterVertically){
                     Text("Следующий ответ · урок: "+scope,color=Ice,fontSize=11.sp,modifier=Modifier.weight(1f))
@@ -763,6 +787,11 @@ internal fun ConversationScreen(
             }
             lessonOutcome?.let{Text(it,color=Ice,fontSize=11.sp)}
             speechStatus?.let{Text(it,color=Ice,fontSize=11.sp)}
+            if(onToggleCoreAutoSpeech!=null){
+                TextButton(onClick=onToggleCoreAutoSpeech,enabled=voiceOwner.value?.invoke()==true){
+                    Text(if(autoSpeakNewCoreReplies)"АВТООЗВУЧКА: ВКЛ" else "АВТООЗВУЧКА: ВЫКЛ",color=Ice,fontSize=11.sp)
+                }
+            }
             if(dictation!=null){
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                     TextButton(onClick={

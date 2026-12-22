@@ -2,10 +2,13 @@ package com.pitgpt.galaxy.data.remote
 
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.UUID
 
+data class LilaMemoryTaskEvidence(val taskId:String,val taskRevision:Long)
 data class LilaSharedMemoryRecord(val id:String,val content:String,val state:String,
                                   val kind:String?,val layer:String?,val relatedIds:List<String> = emptyList(),
-                                  val validFrom:Long?=null,val validUntil:Long?=null,val confidence:Double?=null) {
+                                  val validFrom:Long?=null,val validUntil:Long?=null,val confidence:Double?=null,
+                                  val taskEvidence:LilaMemoryTaskEvidence?=null) {
     override fun toString()="LilaSharedMemoryRecord(id=$id,state=$state)"
 }
 class LilaSharedMemoryEdit(val record:LilaSharedMemoryRecord,val token:String) {
@@ -51,7 +54,18 @@ class LilaSharedMemoryClient(private val api:LilaImageApiTransport) {
         if(rawLinks!=null&&rawLinks.length()>32)invalid()
         val links=rawLinks?.let{values->(0 until values.length()).map{idx->identifier(values.opt(idx) as? String ?: invalid())}}.orEmpty()
         if(id in links||links.distinct().size!=links.size)invalid()
-        return LilaSharedMemoryRecord(id,content,state,kind,layer,links,from,until,confidence)
+        val origin=optional("origin")
+        val evidence=meta?.optJSONObject("task_evidence")
+        if(meta!=null&&meta.has("task_evidence")&&!meta.isNull("task_evidence")&&evidence==null)invalid()
+        if((origin=="core_verified_task")!=(evidence!=null))invalid()
+        val taskEvidence=evidence?.let{
+            val task=it.opt("task_id") as? String ?: invalid()
+            val revision=when(val value=it.opt("task_revision")){is Int->value.toLong();is Long->value;else->invalid()}
+            if(!runCatching{UUID.fromString(task).toString()==task}.getOrDefault(false)||revision<1||
+                id!="agent-outcome-$task"||kind!="observation"||layer!="episodic")invalid()
+            LilaMemoryTaskEvidence(task,revision)
+        }
+        return LilaSharedMemoryRecord(id,content,state,kind,layer,links,from,until,confidence,taskEvidence)
     }
     suspend fun search(query:String,state:String="active",kind:String?=null,layer:String?=null,validAt:Long?=null):List<LilaSharedMemoryRecord> {
         require(query.trim().length in 1..512 && state in states &&(kind==null||kind in kinds)&&(layer==null||layer in layers)&&(validAt==null||validAt>=0))
@@ -67,6 +81,26 @@ class LilaSharedMemoryClient(private val api:LilaImageApiTransport) {
         return result
     }
     suspend fun get(id:String)=record(api.requestJson("GET",path(id),maxResponseBytes=65536),id)
+    suspend fun verifyTaskMemorySource(memory:LilaSharedMemoryRecord):Int{
+        val source=memory.taskEvidence ?: invalid()
+        if(memory.id!="agent-outcome-${source.taskId}"||source.taskRevision<1||
+            !runCatching{UUID.fromString(source.taskId).toString()==source.taskId}.getOrDefault(false))invalid()
+        val response=api.requestJson("GET","/v1/lila/experiences/tasks/${source.taskId}/${source.taskRevision}",maxResponseBytes=128*1024)
+        val experience=response.optJSONObject("experience") ?: invalid()
+        val revision=when(val value=experience.opt("source_revision")){is Int->value.toLong();is Long->value;else->invalid()}
+        if(experience.opt("source_id")!=source.taskId||revision!=source.taskRevision||
+            experience.opt("protocol_version")!=1||experience.opt("state")!="completed"||
+            experience.opt("assessment")!="verified")invalid()
+        val checks=experience.optJSONArray("checks") ?: invalid()
+        if(checks.length() !in 1..8)invalid()
+        val indices=mutableSetOf<Int>()
+        for(i in 0 until checks.length()){
+            val row=checks.optJSONObject(i) ?: invalid()
+            val index=row.opt("criterion_index") as? Int ?: invalid()
+            if(index !in 0..7||!indices.add(index)||row.opt("assessment")!="satisfied")invalid()
+        }
+        return checks.length()
+    }
     suspend fun editState(id:String):LilaSharedMemoryEdit {
         val payload=api.requestJson("GET",path(id)+"/edit",maxResponseBytes=65536)
         val token=payload.opt("edit_token") as? String ?: invalid()

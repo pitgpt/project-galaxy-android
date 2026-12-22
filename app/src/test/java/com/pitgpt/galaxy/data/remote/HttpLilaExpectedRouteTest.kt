@@ -59,6 +59,22 @@ class HttpLilaExpectedRouteTest {
         assertEquals(listOf("GET","POST"), calls.map{it.requestMethod})
     }
 
+    @Test fun explicitReportIsBoundToOriginalTurnAndAbsentUnlessSelected()=runBlocking{
+        val calls=mutableListOf<Fake>()
+        val client=client(calls,200,reply("cloud-a","model-x"))
+        val report="00000000-0000-0000-0000-000000000001"
+        val error=expectError{client.sendTurn(chat,"hello",key,reportReviewId="../$report")}
+        assertTrue(error.requestNotSent)
+        assertTrue(calls.isEmpty())
+        client.sendTurn(chat,"hello",key,expectedRoute=model,reportReviewId=report)
+        val post=calls.single{it.requestMethod=="POST"}
+        assertEquals(report,JSONObject(post.body.toString("UTF-8")).getString("report_review_id"))
+        assertEquals(key,post.headers["Idempotency-Key"])
+        calls.clear()
+        client.sendTurn(chat,"no report",UUID.randomUUID().toString(), expectedRoute=model)
+        assertFalse(JSONObject(calls.single{it.requestMethod=="POST"}.body.toString("UTF-8")).has("report_review_id"))
+    }
+
     private fun reply(provider:String,model:String)=JSONObject().put("conversation_id",chat)
         .put("text","answer").put("provider_id",provider).put("model_id",model).toString()
 

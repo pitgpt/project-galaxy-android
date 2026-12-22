@@ -35,6 +35,7 @@ internal fun CoreSharedMemoryScreen(client:LilaSharedMemoryClient,isCurrentOwner
     var selected by remember { mutableStateOf<LilaSharedMemoryRecord?>(null) }
     var sources by remember { mutableStateOf<List<LilaSharedMemoryEvidence>?>(null) }
     var revisions by remember { mutableStateOf<List<LilaSharedMemoryRecord>?>(null) }
+    var verifiedTaskSource by remember(selected){mutableStateOf<Int?>(null)}
     var editing by remember { mutableStateOf<LilaSharedMemoryEdit?>(null) }
     var draft by remember { mutableStateOf("") }
     var stateConfirm by remember { mutableStateOf<LilaSharedMemoryRecord?>(null) }
@@ -157,6 +158,17 @@ internal fun CoreSharedMemoryScreen(client:LilaSharedMemoryClient,isCurrentOwner
                         fun stamp(value:Long?)=value?.let{java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it))} ?: "без границы"
                         Text("Срок: ${stamp(record.validFrom)} — ${stamp(record.validUntil)} (конец не включён)",style=MaterialTheme.typography.bodySmall)
                         record.confidence?.let{Text("Оценка уверенности Core: ${(it*100).toInt()}%",style=MaterialTheme.typography.bodySmall)}
+                        record.taskEvidence?.let{source->
+                            Text("Источник: результат задачи Core ${source.taskId.take(8)} · ревизия ${source.taskRevision}",style=MaterialTheme.typography.bodySmall)
+                            TextButton(onClick={run{
+                                verifiedTaskSource=null
+                                val count=client.verifyTaskMemorySource(record)
+                                if(isCurrentOwner()&&selected==record)verifiedTaskSource=count
+                            }},enabled=!busy){Text("ПРОВЕРИТЬ ИСТОЧНИК ЗАДАЧИ")}
+                            verifiedTaskSource?.let{count->
+                                Text("Core подтвердил $count критериев связанной задачи. Это не проверка последующих правок текста записи.",style=MaterialTheme.typography.bodySmall)
+                            }
+                        }
 
                         Row(horizontalArrangement=Arrangement.spacedBy(5.dp)){
                             TextButton(onClick={run{

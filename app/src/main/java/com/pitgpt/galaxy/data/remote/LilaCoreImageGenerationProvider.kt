@@ -301,13 +301,28 @@ class LilaCoreImageGenerationProvider(private val api: LilaImageApiTransport, pr
         }
     }
 
-    override suspend fun cancel(providerJobId:String){
+    override suspend fun cancel(providerJobId:String) =
+        cancelQueued(providerJobId, expectedConversationId=null) { true }
+
+    suspend fun cancelQueuedForConversation(conversationId:String, jobId:String, isCurrent:()->Boolean) =
+        cancelQueued(jobId, canonicalUuid(conversationId), isCurrent)
+
+    private suspend fun cancelQueued(providerJobId:String, expectedConversationId:String?, isCurrent:()->Boolean) {
         val id=canonicalUuid(providerJobId)
-        if(status(id).state!=ImageGenerationState.QUEUED) throw GalaxyApiException(409,"Отмена доступна только пока задание находится в очереди.")
+        if(!isCurrent()) throw GalaxyApiException(409,"Диалог изменился. Отмена не отправлена.")
+        val current=fetchJob(id)
+        val actualConversation=canonicalUuid(current.optString("conversation_id"))
+        if(expectedConversationId!=null && actualConversation!=expectedConversationId)
+            throw GalaxyApiException(409,"Задание не относится к открытому диалогу.")
+        if(current.optString("state")!="queued" || !current.optBoolean("supports_queued_cancellation",true))
+            throw GalaxyApiException(409,"Отмена доступна только пока задание находится в очереди.")
+        if(!isCurrent()) throw GalaxyApiException(409,"Диалог изменился. Отмена не отправлена.")
         val json=try{api.requestJson("POST","$IMAGES_PATH/$id/cancel",maxResponseBytes=256*1024)}
         catch(e:GalaxyApiException){if(e.httpStatus==409) throw GalaxyApiException(409,"Задание уже выполняется или завершено; отмена недоступна.");throw e}
-        if(json.optString("job_id")!=id || json.optString("state")!="cancelled") throw GalaxyApiException(null,"Lila Core не подтвердил отмену задания.")
-        if(jobs.get(id)!=null) withContext(NonCancellable){jobs.markCancelled(id)}
+        if(json.optString("job_id")!=id || json.optString("state")!="cancelled" ||
+            canonicalUuid(json.optString("conversation_id"))!=actualConversation)
+            throw GalaxyApiException(null,"Lila Core не подтвердил отмену задания.")
+        if(isCurrent() && jobs.get(id)!=null) withContext(NonCancellable){jobs.markCancelled(id)}
     }
 
     override suspend fun result(providerJobId:String):GeneratedImageAsset {

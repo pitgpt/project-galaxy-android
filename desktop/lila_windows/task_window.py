@@ -691,6 +691,7 @@ class ReportReviewDialog(tk.Toplevel):
         self.parent = parent
         self.client = parent.client
         self.conversation_id = parent.conversation_id
+        self._report_session = self.client.session
         self.title("Проверки отчётов")
         self.geometry("720x470")
         self.columnconfigure(1, weight=1)
@@ -712,8 +713,10 @@ class ReportReviewDialog(tk.Toplevel):
         )):
             ttk.Label(self, text=label).grid(row=row, column=0, padx=10, pady=4, sticky="w")
             ttk.Entry(self, textvariable=variable).grid(row=row, column=1, padx=10, pady=4, sticky="ew")
+        self.copy_id_button = ttk.Button(self, text="Скопировать ID", command=self._copy_review_id, state="disabled")
+        self.copy_id_button.grid(row=3, column=2, padx=(0, 10), sticky="e")
         actions = ttk.Frame(self)
-        actions.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=6)
+        actions.grid(row=4, column=0, columnspan=3, sticky="ew", padx=10, pady=6)
         ttk.Button(actions, text="Подобрать отчёт", command=self._select).pack(side="left")
         ttk.Button(actions, text="Открыть проверку", command=self._open).pack(side="left", padx=6)
         self.revoke = ttk.Button(actions, text="Отозвать урок", command=self._revoke, state="disabled")
@@ -726,8 +729,8 @@ class ReportReviewDialog(tk.Toplevel):
         else:
             self.attach_button = None
         self.details = ScrolledText(self, wrap="word", state="disabled", height=11)
-        self.details.grid(row=5, column=0, columnspan=2, sticky="nsew", padx=10, pady=6)
-        ttk.Label(self, textvariable=self.status, wraplength=670).grid(row=6, column=0, columnspan=2, sticky="w", padx=10)
+        self.details.grid(row=5, column=0, columnspan=3, sticky="nsew", padx=10, pady=6)
+        ttk.Label(self, textvariable=self.status, wraplength=670).grid(row=6, column=0, columnspan=3, sticky="w", padx=10)
 
     def _select(self):
         candidates = [value.strip() for value in self.candidates.get().split(",") if value.strip()]
@@ -771,6 +774,7 @@ class ReportReviewDialog(tk.Toplevel):
         review, self.lesson, outcomes = result
         self.review = review
         self.review_id.set(review["review_id"])
+        self.copy_id_button.configure(state="normal")
         self.workspace.set(review["request"]["workspace_id"])
         self.commit.set(review["request"]["requested_commit"])
         lines = [_REPORT_ASSESSMENTS.get(review["assessment"], "Результат проверки неизвестен.")]
@@ -815,6 +819,26 @@ class ReportReviewDialog(tk.Toplevel):
         if self.review and self.review["assessment"] == "wrong_revision" and not self.lesson:
             request = self.review["request"]
             self._load(lambda: self.client.record_project_report_review(request))
+
+    def _copy_review_id(self):
+        if (self._report_session is None or self.client.session is not self._report_session
+                or self.parent.client is not self.client or self.parent._busy or self.parent._closed
+                or self.parent.conversation_id != self.conversation_id or not self.review
+                or self.review_id.get().strip() != self.review.get("review_id")):
+            self.status.set("Сначала открой проверку в текущем чате.")
+            return
+        try:
+            identifier = str(UUID(self.review["review_id"]))
+        except (ValueError, TypeError):
+            self.status.set("Core не подтвердил ID проверки.")
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(identifier)
+        except tk.TclError:
+            self.status.set("Не удалось скопировать ID проверки.")
+            return
+        self.status.set("ID скопирован. Вставь его в «Проверка проекта» в Android.")
 
     def _attach(self):
         if self.conversation_id != self.parent.conversation_id:

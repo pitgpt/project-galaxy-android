@@ -180,6 +180,20 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(json.loads(captured["request"].data)["report_review_id"], key)
         self.assertEqual(json.loads(captured["request"].data)["lesson_scope"], "updates")
 
+    def test_route_disclosure_checks_actual_fallback_from_core_receipt_and_history(self):
+        from desktop.lila_windows.client import present_core_route
+        row={"provider_id":"backup","model_id":"model-b","fallback_used":True,
+             "fallback_from_provider_id":"primary","fallback_from_model_id":"model-a",
+             "fallback_reason":"primary_connection_unavailable"}
+        label,notice=present_core_route(row)
+        self.assertEqual(label,"backup · model-b")
+        self.assertIn("primary · model-a",notice)
+        self.assertIn("нет соединения",notice)
+        self.assertEqual(present_core_route({"content":"legacy"}),(None,None))
+        self.assertNotIn(chr(10),present_core_route({"provider_id":"p","model_id":"bad"+chr(10)+"label"})[0])
+        with self.assertRaises(LilaApiError):present_core_route({**row,"fallback_from_provider_id":"backup"})
+        with self.assertRaises(LilaApiError):present_core_route({**row,"fallback_used":False})
+
     def test_sse_rejects_malformed_json_and_oversized_lines(self):
         with self.assertRaises(LilaApiError):
             list(iter_sse_events(FakeResponse(b"event: delta\ndata: {bad}\n\n")))
@@ -227,6 +241,28 @@ class ClientTests(unittest.TestCase):
         self.assertTrue(calls[0].selector.endswith("/memory-a/forget"))
         self.assertEqual(json.loads(calls[0].data),{"edit_token":"a"*64})
         self.assertEqual(calls[0].get_header("Authorization"),"Bearer session-token")
+
+    def test_verified_task_memory_source_is_exact_authenticated_read(self):
+        client=LilaClient(self.settings()); client.session=AuthSession("session-token","owner-1")
+        task="11111111-2222-4333-8444-555555555555"
+        record={"memory_id":f"agent-outcome-{task}","metadata":{"origin":"core_verified_task",
+            "kind":"observation","layer":"episodic","task_evidence":{"task_id":task,"task_revision":7}}}
+        def result(rev,assessment):
+            return {"experience":{"source_id":task,"source_revision":rev,"protocol_version":1,
+                "state":"completed","assessment":assessment,"checks":[{"criterion_index":0,"assessment":"satisfied"}]}}
+        replies=[result(7,"verified"),result(6,"verified"),result(7,"inconclusive")]
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return FakeResponse(json.dumps(replies.pop(0)).encode())
+        client._opener=opener
+        self.assertEqual(client.verify_memory_task_source(record),{"task_id":task,"revision":7,"criteria":1})
+        with self.assertRaises(LilaApiError):client.verify_memory_task_source(record)
+        with self.assertRaises(LilaApiError):client.verify_memory_task_source(record)
+        self.assertIsNone(client.verify_memory_task_source({"memory_id":"ordinary"}))
+        self.assertEqual(len(calls),3)
+        self.assertTrue(all(c.method=="GET" and c.get_header("Authorization")=="Bearer session-token"
+            and c.selector.endswith(f"/experiences/tasks/{task}/7") for c in calls))
 
     def test_memory_search_is_owner_authenticated_and_delete_encodes_identifier(self):
         client = LilaClient(self.settings())

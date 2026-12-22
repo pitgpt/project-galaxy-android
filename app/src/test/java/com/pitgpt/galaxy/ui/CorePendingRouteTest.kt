@@ -60,4 +60,18 @@ class CorePendingRouteTest {
         assertFalse(old.mayResend(first,scope))
     }
 
+    @Test fun changingReportCannotResendAndLegacyVersionMeansNoReport() {
+        val report="00000000-0000-0000-0000-000000000001"
+        val other="00000000-0000-0000-0000-000000000002"
+        val encoded=CorePendingRoute.create(key,first,reportReviewId=report).encode()
+        assertFalse(encoded.contains(report))
+        val current=CorePendingRoute.decode(encoded)!!
+        assertTrue(current.mayResend(first,reportReviewId=report))
+        assertFalse(current.mayResend(first,reportReviewId=other))
+        assertFalse(current.mayResend(first))
+        val legacy=org.json.JSONObject(encoded).put("v",2).also{it.remove("report")}
+        val old=CorePendingRoute.decode(legacy.toString())!!
+        assertTrue(old.mayResend(first))
+        assertFalse(old.mayResend(first,reportReviewId=report))
+    }
 }

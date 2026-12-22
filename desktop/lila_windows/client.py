@@ -392,18 +392,22 @@ class LilaClient:
             raise LilaApiError(None, "Core не подтвердил изображение этого чата.") from None
         return job
 
-    def submit_image(self, conversation_id: str, prompt: str, idempotency_key: str) -> dict:
-        if (not isinstance(conversation_id, str) or not 1 <= len(conversation_id) <= 128
-                or not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000):
-            raise ValueError("Укажи запрос изображения в текущем чате.")
-        key = str(uuid.UUID(idempotency_key))
-        payload = {"conversation_id": conversation_id, "prompt": prompt,
-                   "negative_prompt": "", "width": 1024, "height": 1024}
-        request = self._api_request("POST", IMAGE_ROUTE, payload)
-        request.add_header("Idempotency-Key", key)
-        job = self._checked_image_job(self._read_json(request, opener=self._image_opener), conversation_id)
-        if any(job.get(field) != payload[field] for field in ("prompt", "negative_prompt", "width", "height")):
-            raise LilaApiError(None, "Core не подтвердил исходный запрос изображения.")
+    def submit_image(self, conversation_id: str, prompt: str, idempotency_key: str, *, negative_prompt: str="",
+                     width:int=1024,height:int=1024,seed:int|None=None) -> dict:
+        if (not isinstance(conversation_id,str) or not 1<=len(conversation_id)<=128 or
+            not isinstance(prompt,str) or not prompt.strip() or len(prompt)>12000 or
+            not isinstance(negative_prompt,str) or len(negative_prompt)>4000 or
+            type(width) is not int or type(height) is not int or not 64<=width<=2048 or not 64<=height<=2048 or
+            (seed is not None and (type(seed) is not int or not 0<=seed<=4_294_967_295))):
+            raise ValueError("Проверь описание, размеры (64–2048) и seed (0–4294967295).")
+        key=str(uuid.UUID(idempotency_key))
+        payload={"conversation_id":conversation_id,"prompt":prompt,"negative_prompt":negative_prompt,"width":width,"height":height}
+        if seed is not None:payload["seed"]=seed
+        request=self._api_request("POST",IMAGE_ROUTE,payload)
+        request.add_header("Idempotency-Key",key)
+        job=self._checked_image_job(self._read_json(request,opener=self._image_opener),conversation_id)
+        if any(job.get(field)!=payload[field] for field in payload if field!="conversation_id"):
+            raise LilaApiError(None,"Core не подтвердил исходный запрос изображения.")
         return job
 
     def lookup_image_request(self, conversation_id: str, idempotency_key: str) -> dict:
@@ -418,6 +422,21 @@ class LilaClient:
         identity = str(uuid.UUID(job_id))
         request = self._api_request("GET", f"{IMAGE_ROUTE}/{identity}")
         return self._checked_image_job(self._read_json(request, opener=self._image_opener), conversation_id, identity)
+
+    def cancel_queued_image(self, conversation_id: str, original: dict, *, confirmed: bool=False) -> dict:
+        if not confirmed:
+            raise ValueError("Отмену задания должен явно подтвердить владелец.")
+        job=self._checked_image_job(original,conversation_id)
+        if job["state"]!="queued":
+            raise ValueError("Отменить можно только подтверждённое задание в очереди.")
+        identity=job["job_id"]
+        response=self._checked_image_job(
+            self._read_json(self._api_request("POST",f"{IMAGE_ROUTE}/{identity}/cancel"),opener=self._image_opener),
+            conversation_id,identity)
+        if response["state"]!="cancelled" or any(response.get(field)!=job.get(field) for field in
+                ("prompt","negative_prompt","width","height","seed")):
+            raise LilaApiError(None,"Core не подтвердил отмену именно этого задания. Сверь состояние.")
+        return response
 
     def get_image_asset(self, job: dict) -> bytes:
         try:
@@ -799,6 +818,7 @@ class LilaClient:
         message = response.get("text")
         if not isinstance(message, str) or not 1 <= len(message) <= 12000:
             raise LilaApiError(None, "Core не подтвердил текст сохранённого ответа.")
+        present_core_route(response)
         return status, response
 
     def get_scoped_recovery_context(self, conversation_id: str) -> dict | None:
@@ -923,6 +943,35 @@ class LilaClient:
                 {"active","disputed","superseded","archived",None}):
             raise LilaApiError(None,"Core вернул некорректное воспоминание.")
         return data
+
+    def verify_memory_task_source(self, record: dict) -> dict | None:
+        """Read the exact source experience; never turn later memory edits into evidence."""
+        meta=record.get("metadata") or {}
+        try:
+            origin=meta.get("origin"); source=meta.get("task_evidence")
+            if origin!="core_verified_task" and source is None:
+                return None
+            if origin!="core_verified_task" or not isinstance(source,dict):raise ValueError()
+            task=source["task_id"]; revision=source["task_revision"]
+            if (str(uuid.UUID(task))!=task or type(revision) is not int or revision<1 or
+                record.get("memory_id")!=f"agent-outcome-{task}" or meta.get("kind")!="observation" or
+                meta.get("layer")!="episodic"):raise ValueError()
+        except (KeyError,TypeError,ValueError,AttributeError):
+            raise LilaApiError(None,"Core вернул несовместимый источник памяти задачи.") from None
+        data=self._read_json(self._api_request("GET",f"/v1/lila/experiences/tasks/{task}/{revision}"))
+        try:
+            exp=data["experience"]; checks=exp["checks"]
+            if (exp["source_id"]!=task or type(exp["source_revision"]) is not int or exp["source_revision"]!=revision
+                or exp["protocol_version"]!=1 or exp["state"]!="completed" or exp["assessment"]!="verified"
+                or not isinstance(checks,list) or not 1<=len(checks)<=8):raise ValueError()
+            indices=set()
+            for check in checks:
+                index=check["criterion_index"]
+                if type(index) is not int or not 0<=index<=7 or index in indices or check["assessment"]!="satisfied":raise ValueError()
+                indices.add(index)
+        except (KeyError,TypeError,ValueError,AttributeError):
+            raise LilaApiError(None,"Core не подтвердил точную ревизию результата задачи.") from None
+        return {"task_id":task,"revision":revision,"criteria":len(checks)}
 
     def get_memory_evidence(self, memory_id: str) -> list[dict]:
         data = self._read_json(self._api_request("GET", self._memory_path(memory_id) + "/evidence"))
@@ -1111,11 +1160,36 @@ class LilaClient:
                         or not isinstance(result.get("text"), str)
                     ):
                         raise LilaApiError(None, "Core вернул некорректный результат диалога.")
+                    present_core_route(result)
                     if (_expected_route is not None
-                            and (result.get("provider_id"), result.get("model_id")) != _expected_route):
+                            and (result.get("fallback_used",False) or (result.get("provider_id"), result.get("model_id")) != _expected_route)):
                         raise LilaApiError(None, "Core не подтвердил точный маршрут ответа. Проверь исходный ключ запроса.")
                     return result
         raise LilaApiError(None, "Поток завершился до подтверждения сохранённого ответа. Повтори отправку тем же ключом.")
+
+
+def present_core_route(value: dict) -> tuple[str | None,str | None]:
+    """Labels come only from the authenticated Core receipt, never from content."""
+    provider,model=value.get("provider_id"),value.get("model_id")
+    used=value.get("fallback_used",False)
+    from_provider,from_model,reason=(value.get("fallback_from_provider_id"),value.get("fallback_from_model_id"),value.get("fallback_reason"))
+    def valid(item,limit):
+        return isinstance(item,str) and 1<=len(item)<=limit and bool(item.strip())
+    def safe(item):
+        return "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in item)
+    if type(used) is not bool:
+        raise LilaApiError(None,"Core вернул некорректное состояние резервной модели.")
+    actual=f"{safe(provider)} · {safe(model)}" if valid(provider,64) and valid(model,256) else None
+    if not used:
+        if any(x is not None for x in (from_provider,from_model,reason)):
+            raise LilaApiError(None,"Core вернул несогласованные сведения о резервной модели.")
+        return actual,None
+    reasons={"primary_connection_unavailable":"нет соединения с основной моделью",
+             "primary_provider_unavailable":"основной провайдер недоступен"}
+    if (actual is None or not valid(from_provider,64) or not valid(from_model,256) or from_provider==provider
+        or not isinstance(reason,str) or reason not in reasons):
+        raise LilaApiError(None,"Core вернул некорректные данные резервной модели.")
+    return actual,f"Резервная модель: вместо {safe(from_provider)} · {safe(from_model)} ({reasons[reason]})."
 
 
 def _task_path(task_id: str) -> str:

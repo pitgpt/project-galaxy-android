@@ -14,7 +14,7 @@ data class LilaTaskDirectoryPage(val tasks:List<LilaTaskSummary>,val nextCursor:
 data class LilaTaskStep(val id:String,val expectedResult:String,val verification:String)
 data class LilaTaskCheckpoint(val stepId:String,val kind:String,val exitCode:Int?,val sha256:String?,val gitCommit:String?)
 data class LilaTaskDetail(val summary:LilaTaskSummary,val deliverables:List<String>,val acceptance:List<String>,
-    val steps:List<LilaTaskStep>,val checkpoints:List<LilaTaskCheckpoint>) {
+    val steps:List<LilaTaskStep>,val checkpoints:List<LilaTaskCheckpoint>,val workspaceId:String?=null) {
     override fun toString()="LilaTaskDetail(state=${summary.state},revision=${summary.revision})"
 }
 data class LilaTaskEvent(val revision:Long,val recordedAt:Long,val state:String,
@@ -33,11 +33,15 @@ data class LilaPlanOnlyDraft(val objective:String,val deliverable:String,val acc
                             val conversationId:String,val requestKey:String) {
     override fun toString()="LilaPlanOnlyDraft(A0)"
 }
-internal data class LilaTaskExecutionOptions(val workspaces:List<String>,val checks:List<String>)
+internal data class LilaTaskExecutionOptions(val workspaces:List<String>,val checks:List<String>,val autonomy:String="A1")
+internal data class LilaExecutableCriterion(val acceptance:String,val path:String,val check:String,
+    val expectedSha256:String?,val expectedGitCommit:String?)
 internal data class LilaExecutableDraft(val objective:String,val deliverable:String,val acceptance:String,
     val conversationId:String,val workspaceId:String,val path:String,val check:String,
-    val expectedSha256:String?,val expectedGitCommit:String?,val requestKey:String){
-    override fun toString()="LilaExecutableDraft(A1)"
+    val expectedSha256:String?,val expectedGitCommit:String?,val requestKey:String,val autonomy:String="A1",
+    val rememberVerifiedOutcome:Boolean=false,val additionalCriteria:List<LilaExecutableCriterion> = emptyList()){
+    val criteria get()=listOf(LilaExecutableCriterion(acceptance,path,check,expectedSha256,expectedGitCommit))+additionalCriteria
+    override fun toString()="LilaExecutableDraft($autonomy)"
 }
 class LilaTaskDirectoryClient(private val api:LilaImageApiTransport) {
     private val states=setOf("created","planning","planned","awaiting_approval","queued","running","paused",
@@ -260,6 +264,19 @@ class LilaTaskDirectoryClient(private val api:LilaImageApiTransport) {
             updated.acceptance!=original.acceptance||updated.steps!=original.steps)invalid()
         return updated
     }
+    fun canReplan(task:LilaTaskSummary)=task.state in setOf("planned","awaiting_approval","failed")
+    internal suspend fun replan(original:LilaTaskDetail,confirmed:Boolean):LilaTaskDetail{
+        val task=original.summary
+        if(!confirmed||!canReplan(task))invalid()
+        val updated=parseDetail(api.requestJson("POST","/v1/lila/tasks/"+id(task.id)+"/replan",
+            JSONObject().put("revision",task.revision),maxResponseBytes=2*1024*1024),task.id)
+        if(updated.summary.revision!=task.revision+1||updated.summary.state!="planning"||
+            updated.summary.checkpointCount!=0||updated.summary.identityRevision!=task.identityRevision||
+            updated.summary.objective!=task.objective||updated.summary.autonomy!=task.autonomy||
+            updated.summary.conversationId!=task.conversationId||updated.acceptance!=original.acceptance||
+            updated.deliverables!=original.deliverables)invalid()
+        return updated
+    }
     fun canCancel(task:LilaTaskSummary)=task.state in setOf("created","planning","planned","awaiting_approval","queued","running","paused","verifying","interrupted")
     suspend fun cancel(task:LilaTaskSummary,confirmed:Boolean):LilaTaskDetail {
         if(!confirmed||!canCancel(task))invalid()
@@ -292,8 +309,10 @@ class LilaTaskDirectoryClient(private val api:LilaImageApiTransport) {
     }
     private val a1Checks=setOf("directory","regular_file","sha256","git_head","git_status","git_diff")
     private val knownChecks=a1Checks+setOf("exit_zero","created_empty_file","project_build","project_tests")
-    internal suspend fun executionOptions():LilaTaskExecutionOptions{
-        val json=api.requestJson("GET","/v1/lila/tasks/execution-options",maxResponseBytes=16*1024)
+    internal suspend fun executionOptions(autonomy:String="A1"):LilaTaskExecutionOptions{
+        if(autonomy !in setOf("A1","A2"))invalid()
+        val path="/v1/lila/tasks/execution-options"+if(autonomy=="A2")"?autonomy=A2" else ""
+        val json=api.requestJson("GET",path,maxResponseBytes=16*1024)
         if(json.keys().asSequence().toSet()!=setOf("workspaces","checks"))invalid()
         fun options(key:String,max:Int,valid:(String)->Boolean):List<String>{
             val values=json.optJSONArray(key) ?: invalid()
@@ -303,7 +322,7 @@ class LilaTaskDirectoryClient(private val api:LilaImageApiTransport) {
             return list
         }
         return LilaTaskExecutionOptions(options("workspaces",8){Regex("[a-zA-Z0-9._-]{1,96}").matches(it)},
-            options("checks",32){it in knownChecks}.filter{it in a1Checks})
+            options("checks",32){it in knownChecks}.filter{autonomy=="A2"||it in a1Checks},autonomy)
     }
     private fun validRelativePath(path:String):Boolean{
         if(path==".")return true
@@ -319,36 +338,51 @@ class LilaTaskDirectoryClient(private val api:LilaImageApiTransport) {
                 lower.substringBefore(".").trimEnd(' ','.') !in names&&lower.substringAfter(".","").substringAfterLast(".") !in suffixes
         }
     }
-    internal fun validA1Draft(draft:LilaExecutableDraft,options:LilaTaskExecutionOptions):Boolean{
+    internal fun validExecutableDraft(draft:LilaExecutableDraft,options:LilaTaskExecutionOptions):Boolean{
         fun valid(value:String,max:Int)=value==value.trim()&&value.length in 1..max&&value.none{it=='\u0000'}
-        if(!valid(draft.objective,2048)||!valid(draft.deliverable,512)||!valid(draft.acceptance,512)||
+        val criteria=draft.criteria
+        if(draft.autonomy!=options.autonomy||draft.autonomy !in setOf("A1","A2")||
+            !valid(draft.objective,2048)||!valid(draft.deliverable,512)||
             draft.workspaceId !in options.workspaces||!Regex("[a-zA-Z0-9._-]{1,96}").matches(draft.workspaceId)||
-            draft.check !in options.checks||draft.check !in a1Checks||!validRelativePath(draft.path)||
-            (draft.expectedSha256!=null&&(draft.check!="sha256"||!Regex("[a-f0-9]{64}").matches(draft.expectedSha256)))||
-            (draft.expectedGitCommit!=null&&(draft.check!="git_head"||!Regex("[a-f0-9]{40}").matches(draft.expectedGitCommit))))return false
+            criteria.size !in 1..8||criteria.map{it.path to it.check}.distinct().size!=criteria.size)return false
+        if(criteria.filter{it.check in setOf("project_build","project_tests")}.mapNotNull{it.expectedGitCommit}.distinct().size>1)return false
+        for(item in criteria){
+            val project=item.check in setOf("project_build","project_tests")
+            if(!valid(item.acceptance,512)||item.check !in options.checks||item.check !in knownChecks||
+                (draft.autonomy=="A1"&&item.check !in a1Checks)||!validRelativePath(item.path)||
+                (item.expectedSha256!=null&&(item.check!="sha256"||!Regex("[a-f0-9]{64}").matches(item.expectedSha256)))||
+                (item.expectedGitCommit!=null&&(!(project||item.check=="git_head")||!Regex("[a-f0-9]{40}").matches(item.expectedGitCommit)))||
+                (project&&(item.path!="."||item.expectedGitCommit==null))||
+                (item.check=="exit_zero"&&!item.path.endsWith(".py"))||
+                (item.check in setOf("created_empty_file","git_diff","regular_file","sha256")&&item.path=="."))return false
+        }
         return runCatching{id(draft.conversationId);id(draft.requestKey);true}.getOrDefault(false)
     }
     internal suspend fun createExecutable(draft:LilaExecutableDraft,options:LilaTaskExecutionOptions,confirmed:Boolean):LilaTaskDetail{
-        if(!confirmed||!validA1Draft(draft,options))invalid()
-        val evidence=JSONObject().put("path",draft.path).put("check",draft.check)
-            .put("expected_sha256",draft.expectedSha256 ?: JSONObject.NULL)
-            .put("expected_git_commit",draft.expectedGitCommit ?: JSONObject.NULL)
+        if(!confirmed||!validExecutableDraft(draft,options))invalid()
+        val criteria=draft.criteria
+        val evidence=JSONArray()
+        criteria.forEach{item->evidence.put(JSONObject().put("path",item.path).put("check",item.check)
+            .put("expected_sha256",item.expectedSha256 ?: JSONObject.NULL)
+            .put("expected_git_commit",item.expectedGitCommit ?: JSONObject.NULL))}
         val payload=JSONObject().put("objective",draft.objective)
-            .put("deliverables",JSONArray().put(draft.deliverable)).put("acceptance",JSONArray().put(draft.acceptance))
-            .put("conversation_id",draft.conversationId).put("autonomy","A1")
-            .put("workspace_id",draft.workspaceId).put("evidence",JSONArray().put(evidence))
-            .put("remember_verified_outcome",false)
+            .put("deliverables",JSONArray().put(draft.deliverable)).put("acceptance",JSONArray(criteria.map{it.acceptance}))
+            .put("conversation_id",draft.conversationId).put("autonomy",draft.autonomy)
+            .put("workspace_id",draft.workspaceId).put("evidence",evidence)
+            .put("remember_verified_outcome",draft.rememberVerifiedOutcome)
         val response=api.requestJson("POST","/v1/lila/tasks",payload,idempotencyKey=draft.requestKey,maxResponseBytes=2*1024*1024)
         val result=parseDetail(response,id(str(response,"task_id",36)))
         val goal=response.optJSONObject("goal") ?: invalid()
         val confirmedEvidence=goal.optJSONArray("evidence") ?: invalid()
-        val item=confirmedEvidence.optJSONObject(0) ?: invalid()
-        if(result.summary.autonomy!="A1"||result.summary.objective!=draft.objective||
-            result.deliverables!=listOf(draft.deliverable)||result.acceptance!=listOf(draft.acceptance)||
+        if(result.summary.autonomy!=draft.autonomy||result.summary.objective!=draft.objective||
+            result.deliverables!=listOf(draft.deliverable)||result.acceptance!=criteria.map{it.acceptance}||
             goal.opt("conversation_id")!=draft.conversationId||goal.opt("workspace_id")!=draft.workspaceId||
-            confirmedEvidence.length()!=1||item.opt("path")!=draft.path||item.opt("check")!=draft.check||
-            optional(item,"expected_sha256",64)!=draft.expectedSha256||optional(item,"expected_git_commit",40)!=draft.expectedGitCommit||
-            goal.opt("remember_verified_outcome")!=false)invalid()
+            confirmedEvidence.length()!=criteria.size||goal.opt("remember_verified_outcome")!=draft.rememberVerifiedOutcome)invalid()
+        criteria.forEachIndexed{idx,criterion->
+            val item=confirmedEvidence.optJSONObject(idx) ?: invalid()
+            if(item.opt("path")!=criterion.path||item.opt("check")!=criterion.check||
+                optional(item,"expected_sha256",64)!=criterion.expectedSha256||optional(item,"expected_git_commit",40)!=criterion.expectedGitCommit)invalid()
+        }
         return result
     }
     private fun parseDetail(j:JSONObject,taskId:String):LilaTaskDetail {
@@ -387,6 +421,7 @@ class LilaTaskDirectoryClient(private val api:LilaImageApiTransport) {
             .put("checkpoint_count",checkpoints.size).put("plan_steps",steps.size)
             .put("conversation_id",goal.opt("conversation_id"))
             .put("active_step",j.opt("active_step")).put("error_code",j.opt("error_code"))
-        return LilaTaskDetail(parse(mapped),strings(goal,"deliverables"),strings(goal,"acceptance"),steps,checkpoints)
+        return LilaTaskDetail(parse(mapped),strings(goal,"deliverables"),strings(goal,"acceptance"),steps,checkpoints,
+            optional(goal,"workspace_id",96)?.takeIf{Regex("[a-zA-Z0-9._-]{1,96}").matches(it)})
     }
 }

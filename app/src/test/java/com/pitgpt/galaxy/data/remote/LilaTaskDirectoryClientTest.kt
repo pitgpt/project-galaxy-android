@@ -147,6 +147,74 @@ class LilaTaskDirectoryClientTest {
         assertEquals("A1",client.createExecutable(draft,options,true).summary.autonomy)
         assertEquals(2,calls)
     }
+    @Test fun executableA2CreationExposesSideEffectOnlyInA2AndNeverApprovesPlan()=runBlocking{
+        val chat="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        val key="bbbbbbbb-1111-4222-8333-cccccccccccc"
+        val evidence=JSONObject().put("path","new.txt").put("check","created_empty_file")
+            .put("expected_sha256",JSONObject.NULL).put("expected_git_commit",JSONObject.NULL)
+        val reply=detail().put("state","created").put("revision",1)
+            .put("plan",JSONObject.NULL).put("error_code",JSONObject.NULL)
+        reply.getJSONObject("goal").put("autonomy","A2").put("conversation_id",chat).put("workspace_id","fixture")
+            .put("remember_verified_outcome",true).put("evidence",JSONArray().put(evidence))
+        var calls=0
+        val api=object:LilaImageApiTransport{
+            override suspend fun requestJson(method:String,path:String,body:JSONObject?,idempotencyKey:String?,maxResponseBytes:Int,maxRequestBytes:Int):JSONObject{
+                calls++
+                if(calls==1){
+                    assertEquals("GET",method);assertEquals("/v1/lila/tasks/execution-options?autonomy=A2",path)
+                    return JSONObject().put("workspaces",JSONArray().put("fixture")).put("checks",JSONArray().put("created_empty_file"))
+                }
+                assertEquals("POST",method);assertEquals("/v1/lila/tasks",path)
+                assertEquals(key,idempotencyKey);assertEquals("A2",body!!.getString("autonomy"))
+                assertEquals(evidence.toString(),body.getJSONArray("evidence").getJSONObject(0).toString())
+                assertFalse(body.has("grant"));assertFalse(body.has("approval"));assertTrue(body.getBoolean("remember_verified_outcome"))
+                return reply
+            }
+            override suspend fun requestBinary(path:String,maxResponseBytes:Int,expectedContentType:String):LilaBinaryResponse =
+                throw AssertionError("unexpected binary call")
+        }
+        val client=LilaTaskDirectoryClient(api)
+        val options=client.executionOptions("A2")
+        val draft=LilaExecutableDraft("Fixture task","Fixture result","Known outcome",chat,"fixture",
+            "new.txt","created_empty_file",null,null,key,"A2",rememberVerifiedOutcome=true)
+        expectError{client.createExecutable(draft,options,false)}
+        expectError{client.createExecutable(draft.copy(autonomy="A1"),options,true)}
+        expectError{client.createExecutable(draft.copy(path="."),options,true)}
+        assertEquals(1,calls)
+        assertEquals("A2",client.createExecutable(draft,options,true).summary.autonomy)
+        assertEquals(2,calls)
+    }
+    @Test fun executablePlanRetainsOrderAndExactMultipleEvidenceCriteria()=runBlocking{
+        val chat="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";val key="bbbbbbbb-1111-4222-8333-cccccccccccc"
+        val first=JSONObject().put("path","notes.txt").put("check","sha256").put("expected_sha256","a".repeat(64)).put("expected_git_commit",JSONObject.NULL)
+        val second=JSONObject().put("path","other.txt").put("check","regular_file").put("expected_sha256",JSONObject.NULL).put("expected_git_commit",JSONObject.NULL)
+        val evidence=JSONArray().put(first).put(second)
+        val response=detail().put("state","created").put("revision",1).put("plan",JSONObject.NULL).put("error_code",JSONObject.NULL)
+        response.getJSONObject("goal").put("conversation_id",chat).put("workspace_id","fixture")
+            .put("acceptance",JSONArray().put("Known outcome").put("Other exists"))
+            .put("remember_verified_outcome",false).put("evidence",evidence)
+        var calls=0
+        val api=object:LilaImageApiTransport{
+            override suspend fun requestJson(method:String,path:String,body:JSONObject?,idempotencyKey:String?,maxResponseBytes:Int,maxRequestBytes:Int):JSONObject{
+                calls++;assertEquals("POST",method);assertEquals(key,idempotencyKey)
+                assertEquals(evidence.toString(),body!!.getJSONArray("evidence").toString())
+                assertEquals("Other exists",body.getJSONArray("acceptance").getString(1))
+                return response
+            }
+            override suspend fun requestBinary(path:String,maxResponseBytes:Int,expectedContentType:String):LilaBinaryResponse =
+                throw AssertionError()
+        }
+        val client=LilaTaskDirectoryClient(api)
+        val options=LilaTaskExecutionOptions(listOf("fixture"),listOf("sha256","regular_file"))
+        val extra=LilaExecutableCriterion("Other exists","other.txt","regular_file",null,null)
+        val draft=LilaExecutableDraft("Fixture task","Fixture result","Known outcome",chat,"fixture",
+            "notes.txt","sha256","a".repeat(64),null,key,additionalCriteria=listOf(extra))
+        expectError{client.createExecutable(draft.copy(additionalCriteria=listOf(extra,extra)),options,true)}
+        expectError{client.createExecutable(draft.copy(additionalCriteria=listOf(extra.copy(path="../secret"))),options,true)}
+        assertEquals(0,calls)
+        assertEquals(listOf("Known outcome","Other exists"),client.createExecutable(draft,options,true).acceptance)
+        assertEquals(1,calls)
+    }
     private class CreateApi(private val response:JSONObject):LilaImageApiTransport {
         var count=0
         override suspend fun requestJson(method:String,path:String,body:JSONObject?,idempotencyKey:String?,maxResponseBytes:Int,maxRequestBytes:Int):JSONObject {
@@ -247,6 +315,33 @@ class LilaTaskDirectoryClientTest {
         val incomplete=JSONObject(candidate.toString())
         incomplete.getJSONObject("plan").getJSONArray("steps").getJSONObject(0).remove("arguments")
         expectError{LilaTaskDirectoryClient(FakeApi(listOf(incomplete))).reviewExecutablePlan(id)}
+    }
+    @Test fun replanRequiresCurrentRevisionAndExplicitIntentWithoutGrant()=runBlocking{
+        val raw=detail().put("state","failed").put("error_code","planner")
+        val response=JSONObject(raw.toString()).put("revision",4).put("state","planning")
+            .put("error_code",JSONObject.NULL).put("plan",JSONObject.NULL)
+        var calls=0
+        val api=object:LilaImageApiTransport{
+            override suspend fun requestJson(method:String,path:String,body:JSONObject?,idempotencyKey:String?,maxResponseBytes:Int,maxRequestBytes:Int):JSONObject{
+                calls++
+                if(method=="GET")return raw
+                assertEquals("POST",method);assertEquals("/v1/lila/tasks/$id/replan",path)
+                assertEquals(setOf("revision"),body!!.keys().asSequence().toSet())
+                assertEquals(3L,body.getLong("revision"))
+                return response
+            }
+            override suspend fun requestBinary(path:String,maxResponseBytes:Int,expectedContentType:String):LilaBinaryResponse =
+                throw AssertionError()
+        }
+        val client=LilaTaskDirectoryClient(api)
+        val before=client.detail(id)
+        expectError{client.replan(before,false)}
+        expectError{client.replan(before.copy(summary=before.summary.copy(state="outcome_unknown")),true)}
+        assertEquals(1,calls)
+        val revised=client.replan(before,true)
+        assertEquals("planning",revised.summary.state)
+        assertEquals(0,revised.summary.checkpointCount)
+        assertEquals(2,calls)
     }
     @Test fun revokePauseAndResumeRequireExactOwnerDecisionAndDoNotClaimUnknownSuccess()=runBlocking{
         val raw=detail().put("state","running")

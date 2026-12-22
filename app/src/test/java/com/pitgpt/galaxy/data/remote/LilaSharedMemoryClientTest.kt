@@ -94,6 +94,27 @@ class LilaSharedMemoryClientTest {
         assertTrue(api.calls[0].path.endsWith("&kind=fact&layer=semantic&valid_at_ms=150"))
         expectError{client.search("tea","active","fact","semantic",200)}
     }
+    @Test fun verifiedTaskMemoryReadsExactSourceRevisionAndRejectsMismatchedReceipt()=runBlocking{
+        val task="11111111-2222-4333-8444-555555555555"
+        val id="agent-outcome-$task"
+        val value=record(id).also{it.getJSONObject("metadata").put("kind","observation").put("layer","episodic")
+            .put("origin","core_verified_task").put("task_evidence",JSONObject().put("task_id",task).put("task_revision",7))}
+        fun experience(revision:Int,assessment:String)=JSONObject().put("experience",JSONObject()
+            .put("protocol_version",1).put("source_id",task).put("source_revision",revision)
+            .put("state","completed").put("assessment",assessment).put("checks",JSONArray().put(JSONObject()
+                .put("criterion_index",0).put("check","sha256").put("assessment","satisfied"))))
+        val api=FakeApi(listOf(value,experience(7,"verified"),experience(6,"verified"),experience(7,"inconclusive")))
+        val client=LilaSharedMemoryClient(api)
+        val memory=client.get(id)
+        assertEquals(LilaMemoryTaskEvidence(task,7),memory.taskEvidence)
+        assertEquals(1,client.verifyTaskMemorySource(memory))
+        expectError{client.verifyTaskMemorySource(memory)}
+        expectError{client.verifyTaskMemorySource(memory)}
+        assertTrue(api.calls.all{it.method=="GET"})
+        assertEquals("/v1/lila/experiences/tasks/$task/7",api.calls[1].path)
+        val invalid=JSONObject(value.toString()).also{it.getJSONObject("metadata").put("origin",JSONObject.NULL)}
+        expectError{LilaSharedMemoryClient(FakeApi(listOf(invalid))).get(id)}
+    }
     private suspend fun expectError(block:suspend ()->Unit){
         try{block()}catch(_:GalaxyApiException){return}
         fail("expected safe Core error")

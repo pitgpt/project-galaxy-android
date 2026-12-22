@@ -19,6 +19,21 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 class ImageGenerationPanelTest {
     @Test
+    fun coreImageParametersAreExplicitBoundedAndDeterministic() {
+        val key="11111111-2222-4333-8444-555555555555"
+        val chosen=buildCoreImageRequest(key,"chat","character"," portrait ","noise","1024","1536","42",10L)
+        assertEquals("portrait",chosen.prompt);assertEquals("noise",chosen.negativePrompt)
+        assertEquals(1024,chosen.width);assertEquals(1536,chosen.height);assertEquals(42L,chosen.seed)
+        val automatic=buildCoreImageRequest(key,"chat","character","portrait","","1024","1536","",10L)
+        assertEquals(stableImageGenerationSeed(key),automatic.seed)
+        assertEquals(automatic.seed,buildCoreImageRequest(key,"chat","character","portrait","","1024","1536","",11L).seed)
+        for(fields in listOf(listOf("63","1024",""),listOf("1024","2049",""),listOf("1024","1536","4294967296"),listOf("1024","1536","-1"))){
+            assertTrue(runCatching{buildCoreImageRequest(key,"chat","character","portrait","",fields[0],fields[1],fields[2],10L)}.isFailure)
+        }
+        assertTrue(runCatching{buildCoreImageRequest(key,"chat","character","portrait","a".repeat(4001),"1024","1536","",10L)}.isFailure)
+    }
+
+    @Test
     fun stableImageGenerationSeedMatchesCoreContractAndIsDeterministic() {
         val firstRequestId = "00000000-0000-0000-0000-000000000001"
         val secondRequestId = "00000000-0000-0000-0000-000000000002"

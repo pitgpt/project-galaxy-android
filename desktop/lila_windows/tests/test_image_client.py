@@ -66,6 +66,41 @@ class ImageClientTests(unittest.TestCase):
             self.client.get_image_asset(self.job)
 
 
+def test_export_verified_png_never_overwrites_or_writes_bad_digest(tmp_path):
+    import pytest
+    from desktop.lila_windows.image_window import export_verified_png
+    target=tmp_path/"fixture.png"
+    digest=hashlib.sha256(PNG).hexdigest()
+    with pytest.raises(ValueError):export_verified_png(target,PNG,"0"*64)
+    assert not target.exists()
+    export_verified_png(target,PNG,digest)
+    assert target.read_bytes()==PNG
+    with pytest.raises(FileExistsError):export_verified_png(target,PNG,digest)
+    assert target.read_bytes()==PNG
+
+
+def test_desktop_viewer_fit_is_bounded_and_original_dimensions_are_preserved():
+    import pytest
+    from desktop.lila_windows.image_window import preview_subsample
+    assert preview_subsample(1024,768)==3
+    assert preview_subsample(480,240)==1
+    assert preview_subsample(1,1)==1
+    for size in ((0,1),(8192,8192),(True,1)):
+        with pytest.raises(ValueError):preview_subsample(*size)
+
+
+def test_timeline_focus_keeps_fresh_job_and_rejects_another_conversation():
+    import pytest
+    from desktop.lila_windows.image_window import focused_image_job
+    job_id=str(uuid4())
+    snapshot={"job_id":job_id,"conversation_id":"chat-a","state":"queued"}
+    current={**snapshot,"state":"completed"}
+    assert focused_image_job("chat-a",snapshot,{job_id:current})==current
+    assert focused_image_job("chat-a",snapshot,{})==snapshot
+    with pytest.raises(ValueError):focused_image_job("chat-b",snapshot,{})
+    with pytest.raises(ValueError):focused_image_job("chat-a",{**snapshot,"job_id":"bad"},{})
+
+
 class ImageWindowScopeTests(unittest.TestCase):
     def test_scope_accepts_only_original_session_and_navigation(self):
         from desktop.lila_windows.image_window import ImageHistoryScope
@@ -81,6 +116,51 @@ class ImageWindowScopeTests(unittest.TestCase):
 
 
 class ImageSubmissionTests(unittest.TestCase):
+    def test_cancel_only_confirmed_queued_job_in_original_conversation(self):
+        job_id=str(uuid4())
+        queued={"job_id":job_id,"conversation_id":"chat-a","state":"queued","prompt":"fixture",
+                "negative_prompt":"","width":1024,"height":1024,"seed":None}
+        replies=[{**queued,"state":"cancelled"},{**queued,"state":"queued"},{**queued,"state":"cancelled","conversation_id":"chat-b"}]
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return Response(json.dumps(replies.pop(0)).encode())
+        client=LilaClient(ConnectionSettings("http://127.0.0.1:8000"),opener=opener)
+        client.session=AuthSession("fixture","owner-a")
+        with self.assertRaises(ValueError):client.cancel_queued_image("chat-a",queued,confirmed=False)
+        with self.assertRaises(ValueError):client.cancel_queued_image("chat-a",{**queued,"state":"running"},confirmed=True)
+        with self.assertRaises(LilaApiError):client.cancel_queued_image("chat-b",queued,confirmed=True)
+        self.assertEqual(calls,[])
+        self.assertEqual(client.cancel_queued_image("chat-a",queued,confirmed=True)["state"],"cancelled")
+        with self.assertRaises(LilaApiError):client.cancel_queued_image("chat-a",queued,confirmed=True)
+        with self.assertRaises(LilaApiError):client.cancel_queued_image("chat-a",queued,confirmed=True)
+        self.assertTrue(all(c.method=="POST" and c.full_url.endswith(f"/images/{job_id}/cancel") and
+                            c.get_header("Authorization")=="Bearer fixture" for c in calls))
+
+    def test_custom_image_parameters_bound_exact_request_and_receipt(self):
+        from desktop.lila_windows.image_window import make_image_draft
+        key=str(uuid4());job_id=str(uuid4())
+        draft=make_image_draft("chat-a","portrait","noise","1024","1536","42",key)
+        response={"job_id":job_id,"conversation_id":"chat-a","state":"queued","prompt":"portrait",
+            "negative_prompt":"noise","width":1024,"height":1536,"seed":42}
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return Response(json.dumps(response).encode())
+        client=LilaClient(ConnectionSettings("http://127.0.0.1:8000"),opener=opener)
+        client.session=AuthSession("fixture","owner-a")
+        result=client.submit_image("chat-a",draft.prompt,draft.key,negative_prompt=draft.negative_prompt,width=draft.width,height=draft.height,seed=draft.seed)
+        self.assertTrue(draft.matches(result))
+        self.assertEqual(json.loads(calls[0].data),{k:response[k] for k in ("conversation_id","prompt","negative_prompt","width","height","seed")})
+        self.assertEqual(calls[0].get_header("Idempotency-key"),key)
+        self.assertFalse(draft.matches({**response,"seed":43}))
+        auto=make_image_draft("chat-a","portrait","","1024","1536","",key)
+        self.assertEqual(auto.seed,int.from_bytes(hashlib.sha256(key.encode()).digest()[:4],"big"))
+        with self.assertRaises(ValueError):make_image_draft("chat-a","portrait","","2049","1536","",key)
+        with self.assertRaises(ValueError):make_image_draft("chat-a","portrait","","1024","1536","4294967296",key)
+        response["seed"]=43
+        with self.assertRaises(LilaApiError):client.submit_image("chat-a",draft.prompt,draft.key,negative_prompt=draft.negative_prompt,width=draft.width,height=draft.height,seed=draft.seed)
+
     def test_submit_with_same_key_and_status_cannot_change_conversation(self):
         job_id = str(uuid4())
         key = str(uuid4())

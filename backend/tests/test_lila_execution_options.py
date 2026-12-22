@@ -20,3 +20,8 @@ def test_owner_execution_options_names_and_supported_checks(tmp_path):
         assert set(result.json()["checks"])=={"directory","regular_file","sha256","git_head","git_status","git_diff"}
         assert str(workspace) not in result.text and str(other) not in result.text
         assert client.get(route,headers={"Authorization":"Bearer user-b-token"}).json()["workspaces"]==["other"]
+        a2=client.get(route,params={"autonomy":"A2"},headers={"Authorization":"Bearer user-a-token"})
+        assert a2.status_code==200
+        assert set(a2.json()["checks"])=={"directory","regular_file","sha256","git_head","git_status","git_diff","created_empty_file","exit_zero"}
+        assert a2.json()["workspaces"]==["fixture"]
+        assert client.get(route,params={"autonomy":"A0"},headers={"Authorization":"Bearer user-a-token"}).status_code==422

@@ -124,14 +124,17 @@ def task_router(current_user: Callable) -> APIRouter:
         })
 
     @router.get("/execution-options",response_model=TaskExecutionOptions)
-    async def execution_options(request:Request,response:Response,owner:Owner,store:Store):
+    async def execution_options(request:Request,response:Response,owner:Owner,store:Store,
+                                autonomy:Literal["A1","A2"]="A1"):
         runtime=require_runtime(request,owner)
-        # Android's executable task form creates A1 only. Match the planner's
-        # A1 capability restriction instead of advertising A2-only checks.
+        # Match the planner's mode-specific capabilities. Project tools require
+        # an already configured runner; no permissions are granted by discovery.
+        projects=runtime.execution.project_runner is not None
         response.headers["Cache-Control"]="no-store"
         return TaskExecutionOptions(workspaces=sorted(runtime.execution.roots[owner]),checks=sorted({
             check for contract in TOOL_CONTRACTS.values()
-            if contract.capability=="workspace.read"
+            if (autonomy=="A2" or contract.capability=="workspace.read")
+            and (projects or contract.capability!="workspace.project")
             for check in contract.verification
         }))
 

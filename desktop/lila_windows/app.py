@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import base64
 from ctypes import wintypes
 from collections.abc import Callable
 from inspect import signature
@@ -21,12 +22,13 @@ from .playback import SpeechPlayback
 from .credentials import load_desktop_token
 from .cold_recovery import RecoveryAttempt, check_saved_response
 from .client import (ConnectionSettings, LilaApiError, LilaClient, LilaRouteMismatch,
-                     LilaRouteUnsupported, stable_conversation_id)
+                     LilaRouteUnsupported, stable_conversation_id, present_core_route)
 from .task_window import TaskWindow
 from .review_window import IdentityReviewWindow
-from .image_window import ImageHistoryScope, ImageHistoryWindow
+from .image_window import ImageHistoryScope, ImageHistoryWindow, preview_subsample
 from .provider_window import ProviderSettingsWindow
 from .conversation_directory import ConversationDirectoryWindow
+from .conversation_timeline import merge_conversation_timeline, can_preview_image
 from .m01_backup_panel import M01BackupPanel
 from .m01_operator_composition import M01OperatorComposition, ROOT_ENV
 from .route_draft_slots import Attempt, Draft, Scope, Slots
@@ -56,6 +58,11 @@ class LilaDesktopApp:
         self.root.minsize(580, 420)
         self.history: list[dict] = []
         self.history_hidden = False
+        self._timeline_image_jobs: list[dict] = []
+        self._timeline_image_scope: ImageHistoryScope | None = None
+        self._timeline_image_serial=0
+        self._timeline_previews: dict = {}
+        self._timeline_preview_pending: set = set()
         self.events: queue.Queue = queue.Queue()
         self._m01_panel = M01BackupPanel(root, self.events)
         self._m01_selection = M01OperatorComposition(self, m01_trusted_root)
@@ -76,6 +83,9 @@ class LilaDesktopApp:
         self.last_answer = ''
         self.speaking = False
         self.playback: SpeechPlayback | None = None
+        self._auto_speech_enabled = tk.BooleanVar(root, value=False)
+        self._auto_speech_attempt: tuple | None = None
+        self._auto_playback: SpeechPlayback | None = None
         self.dictation_stop: threading.Event | None = None
         self.operation_busy = False
         self._connection_pending = False
@@ -87,6 +97,7 @@ class LilaDesktopApp:
         self.lesson_scope: str | None = None
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.bind("<FocusOut>", lambda _: self.root.after_idle(self._check_auto_speech_focus), add="+")
         self.root.after(50, self._apply_dark_frame, self.root)
         self.root.after(75, self._drain_events)
         self.root.after(0, self._connect_saved_token)
@@ -167,6 +178,8 @@ class LilaDesktopApp:
         menu.add_command(label="Показать историю", command=self._show_history)
         menu.add_command(label="Список диалогов Core", command=self._open_conversation_directory)
         menu.add_command(label="Изображения текущего чата", command=self._open_images)
+        menu.add_command(label="Обновить изображения в ленте", command=self._refresh_image_timeline)
+        menu.add_command(label="Скрыть изображения в ленте", command=self._hide_image_timeline)
         menu.add_command(label="Сверить учётную запись Core", command=self._check_client_identity)
         menu.add_command(label="Настройки текстовых провайдеров Core", command=self._open_provider_settings)
         menu.add_command(label="Состояние резервных копий", command=self._m01_panel.open)
@@ -290,6 +303,10 @@ class LilaDesktopApp:
             action_row, text="Озвучить ответ", command=self._speak_answer, state="disabled",
         )
         self.speech_button.pack(side="left")
+        ttk.Checkbutton(
+            action_row, text="Читать новые ответы", variable=self._auto_speech_enabled,
+            command=self._auto_speech_changed,
+        ).pack(side="left", padx=(8, 0))
 
     def _open_settings(self) -> None:
         self.settings_window.deiconify()
@@ -359,7 +376,7 @@ class LilaDesktopApp:
         self._busy(True,"Сверяю учётную запись Core…")
         self._run_api("client_identity_checked",lambda:(client,session,scope,client.get_client_identity()))
 
-    def _open_images(self) -> None:
+    def _open_images(self,job:dict|None=None) -> None:
         client = self.client
         if client is None or client.session is None or not self.conversation_id or not self.navigation_history_ready:
             messagebox.showinfo("Изображения", "Сначала открой чат Core.", parent=self.root)
@@ -368,6 +385,7 @@ class LilaDesktopApp:
         if existing is not None and existing.winfo_exists():
             if existing._active():
                 existing.lift()
+                if job is not None:existing.focus_job(job)
                 return
             existing.destroy()
         scope = ImageHistoryScope(client, client.session, self.conversation_id, self.navigation_generation)
@@ -375,8 +393,58 @@ class LilaDesktopApp:
             self.root, scope, lambda: (self.client, self.conversation_id, self.navigation_generation),
             self._image_drafts,
         )
+        if job is not None:self.image_history_window.focus_job(job)
+
+    def _refresh_image_timeline(self) -> None:
+        client=self.client
+        if client is None or client.session is None or not self.conversation_id or not self.navigation_history_ready or self.operation_busy or self.pending:
+            return
+        scope=ImageHistoryScope(client,client.session,self.conversation_id,self.navigation_generation)
+        serial=getattr(self,"_timeline_image_serial",0)+1
+        self._timeline_image_serial=serial
+        self._timeline_preview_pending=set()
+        def load():
+            try:
+                page=client.get_image_history(scope.conversation_id)
+                self.events.put(("image_timeline",serial,scope,page,None))
+            except Exception as error:
+                self.events.put(("image_timeline",serial,scope,None,_safe_message(error)))
+        self.status.set("Сверяю последние 10 заданий изображений Core…")
+        threading.Thread(target=load,daemon=True).start()
+
+    def _preview_timeline_image(self,scope,job:dict) -> None:
+        if (scope is None or scope!=getattr(self,"_timeline_image_scope",None) or
+            not scope.matches(self.client,self.conversation_id,self.navigation_generation) or
+            self.operation_busy or self.pending or not can_preview_image(job)):return
+        identity=job["job_id"]
+        if not any(row==job for row in self._timeline_image_jobs):return
+        if identity in self._timeline_previews or identity in self._timeline_preview_pending:return
+        serial=self._timeline_image_serial
+        if len(self._timeline_previews)+len(self._timeline_preview_pending)>=4:
+            self.status.set("До четырёх превью в ленте; обнови ленту или открой оригинал в каталоге.")
+            return
+        self._timeline_preview_pending.add(identity)
+        def load():
+            try:
+                data=scope.client.get_image_asset(job)
+                self.events.put(("image_timeline_preview",serial,scope,job,data,None))
+            except Exception:
+                self.events.put(("image_timeline_preview",serial,scope,job,None,"Превью недоступно; изображение не подтверждено."))
+        threading.Thread(target=load,daemon=True).start()
+
+    def _hide_image_timeline(self) -> None:
+        if self.operation_busy or self.pending:return
+        self._timeline_image_jobs=[]
+        self._timeline_image_scope=None
+        self._timeline_image_serial=getattr(self,"_timeline_image_serial",0)+1
+        self._timeline_previews={};self._timeline_preview_pending=set()
+        self._render_history(self.history)
 
     def _clear_images(self) -> None:
+        self._timeline_image_jobs=[]
+        self._timeline_image_scope=None
+        self._timeline_image_serial=getattr(self,"_timeline_image_serial",0)+1
+        self._timeline_previews={};self._timeline_preview_pending=set()
         existing = getattr(self, "image_history_window", None)
         self.image_history_window = None
         if existing is not None and existing.winfo_exists():
@@ -492,6 +560,11 @@ class LilaDesktopApp:
                                       or self._held_route_draft() or self.dictation_stop is not None or self.speaking) else "normal")
 
     def _reset_conversation(self, history: list[dict]) -> None:
+        self._auto_speech_attempt = None
+        enabled = getattr(self, "_auto_speech_enabled", None)
+        if enabled is not None:
+            enabled.set(False)
+        self._stop_auto_speech()
         self._clear_cold_preview()
         self.pending = None
         self.route_slots = Slots()
@@ -717,6 +790,38 @@ class LilaDesktopApp:
             self.dictation_stop.set()
         self.root.destroy()
 
+    def _auto_speech_foreground(self) -> bool:
+        focused = self.root.focus_get()
+        return focused is not None and focused.winfo_toplevel() is self.root
+
+    def _stop_auto_speech(self) -> None:
+        playback = getattr(self, "_auto_playback", None)
+        if playback is not None and playback is self.playback:
+            playback.stop()
+
+    def _check_auto_speech_focus(self) -> None:
+        if not self._auto_speech_foreground():
+            self._stop_auto_speech()
+
+    def _auto_speech_changed(self) -> None:
+        if not self._auto_speech_enabled.get():
+            self._auto_speech_attempt = None
+            self._stop_auto_speech()
+
+    def _maybe_auto_speak(self, attempt, result, replay) -> None:
+        if attempt is None or attempt is not getattr(self, "_auto_speech_attempt", None):
+            return
+        self._auto_speech_attempt = None
+        client, scope, _ = attempt
+        if (client is not self.client or scope != Scope(self.navigation_generation, self.conversation_id)
+                or replay is not None or not result or not self.last_answer
+                or result.get("text") != self.last_answer or self.history_hidden
+                or not self._auto_speech_enabled.get() or self.playback is not None
+                or self.dictation_stop is not None or not self._auto_speech_foreground()):
+            return
+        self._speak_answer()
+        self._auto_playback = self.playback
+
     def _speak_answer(self) -> None:
         if self.playback is not None:
             self.playback.stop()
@@ -912,26 +1017,38 @@ class LilaDesktopApp:
             memory_id = item["memory_id"]
 
             def load():
-                return client.get_memory_evidence(memory_id), client.get_memory_revisions(memory_id)
+                current=client.get_memory_record(memory_id)
+                task_source=None
+                source_error=False
+                try:
+                    task_source=client.verify_memory_task_source(current)
+                except LilaApiError:
+                    source_error=True
+                return current,client.get_memory_evidence(memory_id),client.get_memory_revisions(memory_id),task_source,source_error
 
             def show(details) -> None:
-                evidence, revisions = details
+                current,evidence,revisions,task_source,source_error = details
                 detail_window = tk.Toplevel(window)
                 detail_window.title("Источники и версии")
                 detail_window.geometry("680x460")
                 display_text = ScrolledText(detail_window, wrap="word")
                 display_text.pack(fill="both", expand=True, padx=10, pady=10)
                 from datetime import datetime
-                meta=item.get("metadata") or {}
+                meta=current.get("metadata") or {}
                 def stamp(value):
                     if value is None:return "без границы"
                     try:return datetime.fromtimestamp(value/1000).strftime("%d.%m.%Y %H:%M")
                     except (ValueError,OverflowError,OSError,TypeError):return "неизвестно"
-                lines=[item["content"],"",
+                lines=[current["content"],"",
                        f"Тип: {meta.get('kind') or 'не задан'} · Слой: {meta.get('layer') or 'не задан'}",
                        f"Срок: {stamp(meta.get('valid_from_ms'))} — {stamp(meta.get('valid_until_ms'))} (конец не включён)"]
                 confidence=meta.get("confidence")
                 if isinstance(confidence,(int,float)) and 0<=confidence<=1:lines.append(f"Оценка уверенности Core: {confidence:.0%}")
+                if task_source:
+                    lines.extend(["",f"Источник задачи Core: {task_source['task_id']} · ревизия {task_source['revision']}",
+                                  f"Core подтвердил {task_source['criteria']} критериев связанной задачи; это не подтверждает последующие правки текста."])
+                elif source_error:
+                    lines.extend(["","Core не подтвердил источник задачи. Не считать его проверенным."])
                 lines.extend(["","Исходные сообщения"])
                 for source in evidence:
                     message = source["message"]
@@ -1168,12 +1285,18 @@ class LilaDesktopApp:
         )
         self._clear_report_attachment()
         self._clear_lesson_scope()
+        enabled = getattr(self, "_auto_speech_enabled", None)
+        self._auto_speech_attempt = (self.client, Scope(self.navigation_generation, self.conversation_id), key) if (
+            enabled is not None and enabled.get()
+        ) else None
+        self._stop_auto_speech()
         self.message.set("")
         self._transcript("Вы", message)
         self._submit_pending()
 
     def _retry(self) -> None:
         if self.pending and not self.operation_busy:
+            self._auto_speech_attempt = None
             self._submit_pending(reconcile=True)
 
     def _clear_cold_preview(self) -> None:
@@ -1261,12 +1384,16 @@ class LilaDesktopApp:
                 or origin[1] != Scope(self.navigation_generation, conversation_id) or origin[2] != key):
             origin = None
 
+        speech_attempt = getattr(self, "_auto_speech_attempt", None) if not reconcile else None
+
         def complete(result, history, replay=None):
             event = ("turn_complete", result, history, assistant_count_before)
             if origin is not None:
                 event += (replay, origin)
             elif replay is not None:
                 event += (replay,)
+            if speech_attempt is not None and result is not None:
+                event = (*event[:4], replay, origin, speech_attempt)
             self.events.put(event)
 
         self._busy(True, "Проверяю состояние ответа…" if reconcile else "Лила отвечает…")
@@ -1279,7 +1406,7 @@ class LilaDesktopApp:
                     status, receipt = client.get_turn_receipt(conversation_id, key)
                     if status == "completed":
                         if (strict_attempt is not None
-                                and (receipt.get("provider_id"), receipt.get("model_id")) != strict_attempt.route):
+                                and (receipt.get("fallback_used",False) or (receipt.get("provider_id"), receipt.get("model_id")) != strict_attempt.route)):
                             self.events.put(("strict_receipt_route_unconfirmed", key))
                             return
                         try:
@@ -1395,6 +1522,32 @@ class LilaDesktopApp:
                         self._busy(False, text)
                     else:
                         self._update_navigation_controls()
+                elif name == "image_timeline":
+                    _,serial,scope,page,error=event
+                    if serial!=getattr(self,"_timeline_image_serial",0) or not scope.matches(self.client,self.conversation_id,self.navigation_generation):continue
+                    if error:
+                        self.status.set("Изображения в ленте временно недоступны; текстовый чат не затронут.")
+                    else:
+                        self._timeline_image_scope=scope
+                        self._timeline_image_jobs=page["jobs"]
+                        self._timeline_previews={};self._timeline_preview_pending=set()
+                        if not self.operation_busy and not self.pending:self._render_history(self.history)
+                        self.status.set(f"В ленте {len(page['jobs'])} последних заданий изображений; остальное — в каталоге.")
+                elif name == "image_timeline_preview":
+                    _,serial,scope,job,data,error=event
+                    if serial!=getattr(self,"_timeline_image_serial",0) or not scope.matches(self.client,self.conversation_id,self.navigation_generation):continue
+                    self._timeline_preview_pending.discard(job["job_id"])
+                    if error or job not in self._timeline_image_jobs or not can_preview_image(job):
+                        self.status.set(error or "Задание изменилось, превью не показано.")
+                    else:
+                        try:
+                            photo=tk.PhotoImage(master=self.root,data=base64.b64encode(data),format="png")
+                            if photo.width()!=job["asset"]["width"] or photo.height()!=job["asset"]["height"]:raise ValueError()
+                            self._timeline_previews[job["job_id"]]=photo.subsample(preview_subsample(photo.width(),photo.height()))
+                            if not self.operation_busy and not self.pending:self._render_history(self.history)
+                            self.status.set("Проверенное превью из Core добавлено в ленту.")
+                        except (tk.TclError,ValueError):
+                            self.status.set("Не удалось отобразить проверенное превью.")
                 elif name == "client_identity_checked":
                     client, session, scope, identity = event[1]
                     if (client is self.client and client.session is session
@@ -1448,6 +1601,8 @@ class LilaDesktopApp:
                     if finished_playback is not self.playback:
                         continue
                     self.playback = None
+                    if finished_playback is getattr(self, "_auto_playback", None):
+                        self._auto_playback = None
                     self.speaking = False
                     self._update_navigation_controls()
                     self.speech_button.configure(
@@ -1553,6 +1708,8 @@ class LilaDesktopApp:
                                 observer(*origin, text)
                             except (DatabaseError, OSError, ValueError, RuntimeError):
                                 self.status.set("Ответ показан, но запись попытки пока не закрыта.")
+                    if len(event) > 6:
+                        self._maybe_auto_speak(event[6], result, replay)
                     # For valid observation during streaming, marker is temporary and will be replaced on next manual history refresh.
                 elif name == "turn_outcome_unknown":
                     if self.pending is not None and event[1] == self.pending[1]:
@@ -1713,10 +1870,42 @@ class LilaDesktopApp:
             return
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
-        for item in history:
+        scope=getattr(self,"_timeline_image_scope",None)
+        images=getattr(self,"_timeline_image_jobs",[]) if scope and scope.matches(self.client,self.conversation_id,self.navigation_generation) else []
+        for kind,item in merge_conversation_timeline(history,images):
+            if kind=="image":
+                state={"prepared":"подготовлено","queued":"в очереди","running":"выполняется","completed":"готово","failed":"ошибка","cancelled":"отменено",
+                       "submitting":"отправляется","submission_unknown":"отправка не подтверждена","provider_completed":"провайдер завершил","result_pending":"результат ожидается"}.get(item.get("state"),"состояние неизвестно")
+                self.transcript.insert("end","Изображение Core · "+state+"\n","speaker")
+                self.transcript.insert("end",str(item.get("prompt",""))[:300]+"\n")
+                preview=getattr(self,"_timeline_previews",{}).get(item["job_id"])
+                if preview is not None:
+                    self.transcript.image_create("end",image=preview)
+                    self.transcript.insert("end","\n")
+                elif can_preview_image(item):
+                    preview_tag="preview_"+item["job_id"].replace("-","")
+                    self.transcript.insert("end","Показать здесь · ",preview_tag)
+                    self.transcript.tag_configure(preview_tag,underline=True)
+                    def preview_scoped(_event,expected=scope,job=item):
+                        self._preview_timeline_image(expected,job)
+                    self.transcript.tag_bind(preview_tag,"<Button-1>",preview_scoped)
+                tag="image_"+item["job_id"].replace("-","")
+                self.transcript.insert("end","Открыть это изображение\n\n",tag)
+                self.transcript.tag_configure(tag,underline=True)
+                def open_scoped(_event,expected=scope,job=item):
+                    if expected and expected.matches(self.client,self.conversation_id,self.navigation_generation):self._open_images(job)
+                self.transcript.tag_bind(tag,"<Button-1>",open_scoped)
+                continue
             speaker = "Вы" if item.get("role") == "user" else "Лила"
             self.transcript.insert("end", f"{speaker}\n", "speaker")
             self.transcript.insert("end", f"{item.get('content', '')}\n\n")
+            if item.get("role")=="assistant":
+                try:
+                    actual,fallback=present_core_route(item)
+                    if actual:self.transcript.insert("end",f"  Ответ: {actual}\n")
+                    if fallback:self.transcript.insert("end",f"  {fallback}\n")
+                except LilaApiError:
+                    self.transcript.insert("end","  Core не подтвердил сведения о маршруте ответа.\n")
             obs = item.get("lesson_observation")
             if obs and obs.get("observed_matches_format"):
                 scope = obs.get("scope", "?")
