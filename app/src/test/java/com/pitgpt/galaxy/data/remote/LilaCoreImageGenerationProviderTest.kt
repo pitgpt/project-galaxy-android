@@ -220,6 +220,31 @@ class LilaCoreImageGenerationProviderTest {
         LilaCoreImageGenerationProvider(api,store).cancel(JOB)
         assertEquals("GET",api.calls[0].method);assertEquals("POST",api.calls[1].method);assertTrue(store.get(JOB)?.cancelled==true)
     }
+    @Test fun queuedCancellationDoesNotPostAfterScopeOrOwnerChanges()=runBlocking{
+        val other="00000000-0000-0000-0000-000000000005"
+        for(actual in listOf(other,CONV)) {
+            val api=FakeApi().apply{json.add(job("queued").put("conversation_id",actual))}
+            val adapter=LilaCoreImageGenerationProvider(api,FakeStore())
+            var calls=0
+            var refused=false
+            try{adapter.cancelQueuedForConversation(CONV,JOB){++calls==1}}
+            catch(_:GalaxyApiException){refused=true}
+            assertTrue(refused)
+            assertEquals(listOf("GET"),api.calls.map{it.method})
+        }
+    }
+
+    @Test fun queuedCancellationNeedsAnExactConfirmationBeforeUpdatingLocalState()=runBlocking{
+        val api=FakeApi().apply{json.add(job("queued"));json.add(job("cancelled").put("job_id",PREVIOUS_JOB))}
+        val store=FakeStore().apply{put(ComfyUiJobRecord(JOB,REQ,1234L,submissionStarted=true))}
+        var refused=false
+        try{LilaCoreImageGenerationProvider(api,store).cancelQueuedForConversation(CONV,JOB){true}}
+        catch(_:GalaxyApiException){refused=true}
+        assertTrue(refused)
+        assertTrue(store.get(JOB)?.cancelled==false)
+        assertEquals(listOf("GET","POST"),api.calls.map{it.method})
+    }
+
     private fun historyJob(jobId: String, prompt: String, createdAt: Long) = JSONObject()
         .put("job_id", jobId)
         .put("conversation_id", CONV)

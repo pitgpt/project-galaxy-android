@@ -15,6 +15,28 @@ import java.util.UUID
 
 data class LilaLessonObservation(val lessonId:String,val revision:Long,val scope:String,val format:String,val matched:Boolean)
 
+internal data class LilaRoutePresentation(val actual:String,val fallbackNotice:String?)
+private fun safeRoutePart(value:String)=buildString{
+    value.take(256).forEach{c->if(c.isISOControl()||c.category==CharCategory.FORMAT)append("\\u"+c.code.toString(16).padStart(4,'0'))else append(c)}
+}
+private fun routeLabel(provider:String?,model:String?):String?{
+    if(provider==null||model==null)return null
+    return "${safeRoutePart(provider)} · ${safeRoutePart(model)}"
+}
+internal fun routePresentation(provider:String?,model:String?,used:Boolean,fromProvider:String?,fromModel:String?,reason:String?):LilaRoutePresentation?{
+    val actual=routeLabel(provider,model) ?: return null
+    val fallback=if(used){
+        val from=routeLabel(fromProvider,fromModel) ?: return null
+        val explanation=when(reason){
+            "primary_connection_unavailable"->"нет соединения с основной моделью"
+            "primary_provider_unavailable"->"основной провайдер недоступен"
+            else->return null
+        }
+        "Резервная модель: вместо $from ($explanation)."
+    }else null
+    return LilaRoutePresentation(actual,fallback)
+}
+
 data class LilaTurnResult(
     val conversationId: String,
     val text: String,
@@ -26,9 +48,10 @@ data class LilaTurnResult(
     val fallbackReason: String? = null,
     val lessonObservation:LilaLessonObservation?=null
 ) {
+    internal val routePresentation get()=routePresentation(providerId,modelId,fallbackUsed,fallbackFromProviderId,fallbackFromModelId,fallbackReason)
     val displayModel: String
         get() = listOfNotNull(providerId, modelId)
-            .joinToString(" · ")
+            .map(::safeRoutePart).joinToString(" · ")
             .take(96)
             .ifBlank { "модель не указана" }
 }
@@ -49,9 +72,10 @@ data class LilaHistoryMessage(
     val fallbackFromModelId: String? = null,
     val fallbackReason: String? = null
 ) {
+    internal val routePresentation get()=if(role=="assistant")routePresentation(providerId,modelId,fallbackUsed,fallbackFromProviderId,fallbackFromModelId,fallbackReason)else null
     val displayModelLabel: String?
         get() = listOfNotNull(providerId, modelId)
-            .joinToString(" · ")
+            .map(::safeRoutePart).joinToString(" · ")
             .take(96)
             .takeIf { it.isNotBlank() }
 }
@@ -125,7 +149,8 @@ class HttpLilaTurnProvider(
     }
 
     suspend fun sendTurn(conversationId: String, message: String, idempotencyKey: String,
-                         expectedRoute: LilaModelSelection? = null, lessonScope:String?=null): LilaTurnResult =
+                         expectedRoute: LilaModelSelection? = null, lessonScope:String?=null,
+                         reportReviewId:String?=null): LilaTurnResult =
         withContext(Dispatchers.IO) {
             require(conversationId.isNotBlank() && conversationId.length <= 128)
             require(message.isNotBlank() && message.length <= 12_000)
@@ -136,6 +161,9 @@ class HttpLilaTurnProvider(
 
             if(lessonScope!=null&&!Regex("[a-zA-Z0-9._-]{1,96}").matches(lessonScope))
                 throw GalaxyApiException(422,"Некорректная область урока. Запрос не отправлен.",requestNotSent=true)
+            if(reportReviewId!=null&&!runCatching{UUID.fromString(reportReviewId).toString()==reportReviewId}.getOrDefault(false))
+                throw GalaxyApiException(422,"Некорректный ID проверки. Запрос не отправлен.",requestNotSent=true)
+
 
             configurationError?.let { error ->
                 throw GalaxyApiException(null, error)
@@ -185,6 +213,7 @@ class HttpLilaTurnProvider(
                 if(expectedRoute!=null) body.put("expected_route",JSONObject()
                     .put("provider_id",expectedRoute.providerId).put("model_id",expectedRoute.modelId))
                 if(lessonScope!=null)body.put("lesson_scope",lessonScope)
+                if(reportReviewId!=null)body.put("report_review_id",reportReviewId)
                 requestBytes = body.toString().toByteArray(Charsets.UTF_8)
                 connection.setFixedLengthStreamingMode(requestBytes.size)
                 connection.executeCancellable {

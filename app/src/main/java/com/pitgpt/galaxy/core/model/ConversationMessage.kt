@@ -12,5 +12,7 @@ data class ConversationMessage(
     val characterId: String,
     val role: MessageRole,
     val content: String,
-    val createdAtEpochMillis: Long
+    val createdAtEpochMillis: Long,
+    val coreModelAttribution:String?=null,
+    val coreFallbackNotice:String?=null
 )

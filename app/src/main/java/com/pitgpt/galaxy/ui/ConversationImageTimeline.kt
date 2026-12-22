@@ -112,7 +112,7 @@ internal fun coreImageJobStatusLabel(state: String): String = when (state) {
 }
 
 @Composable
-internal fun ImageJobTimelineBubble(job: LilaImageHistoryJob) {
+internal fun ImageJobTimelineBubble(job: LilaImageHistoryJob, onCancel: (() -> Unit)? = null) {
     val statusColor = when (job.state) {
         "completed" -> Color(0xFF75E2BD)
         "failed" -> Color(0xFFFF9B9B)
@@ -164,6 +164,9 @@ internal fun ImageJobTimelineBubble(job: LilaImageHistoryJob) {
             detail?.let {
                 Spacer(Modifier.height(5.dp))
                 Text(it, color = statusColor, fontSize = 10.sp, lineHeight = 14.sp)
+            }
+            if(onCancel!=null) TextButton(onClick=onCancel){
+                Text("ОТМЕНИТЬ ИЗ ОЧЕРЕДИ",color=Ice,fontSize=11.sp)
             }
         }
     }

@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -338,6 +339,18 @@ internal suspend fun syncCoreImageHistory(
     )
 }
 
+internal fun buildCoreImageRequest(id:String,conversationId:String,characterId:String,prompt:String,negativePrompt:String,
+                                   width:String,height:String,seed:String,createdAt:Long):ImageGenerationRequest{
+    val w=requireNotNull(width.toIntOrNull())
+    val h=requireNotNull(height.toIntOrNull())
+    require(w in 64..2048&&h in 64..2048&&negativePrompt.length<=4000)
+    val chosen=if(seed.isBlank())stableImageGenerationSeed(id)else requireNotNull(seed.toLongOrNull())
+    require(chosen in 0..4_294_967_295L)
+    return ImageGenerationRequest(id=id,conversationId=conversationId,characterId=characterId,prompt=prompt.trim(),
+        negativePrompt=negativePrompt.takeIf{it.isNotBlank()},preferredMimeType="image/png",
+        width=w,height=h,seed=chosen,createdAtEpochMillis=createdAt)
+}
+
 @Composable
 internal fun ImageGenerationPanel(
     provider: LilaCoreImageGenerationProvider,
@@ -357,7 +370,11 @@ internal fun ImageGenerationPanel(
     var retryKey by remember { mutableStateOf(0) }
     var statusRetryKey by remember { mutableStateOf(0) }
     var statusNeedsRetry by remember { mutableStateOf(false) }
-    var prompt by remember { mutableStateOf("") }
+    var prompt by remember(conversationId) { mutableStateOf("") }
+    var negativePrompt by remember(conversationId){mutableStateOf("")}
+    var widthText by remember(conversationId){mutableStateOf("1024")}
+    var heightText by remember(conversationId){mutableStateOf("1024")}
+    var seedText by remember(conversationId){mutableStateOf("")}
     var request by remember { mutableStateOf<ImageGenerationRequest?>(null) }
     var jobId by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<ImageGenerationStatus?>(null) }
@@ -399,6 +416,9 @@ internal fun ImageGenerationPanel(
                     if (restored != null) {
                         request = restored.request
                         prompt = restored.request.prompt
+                        negativePrompt=restored.request.negativePrompt.orEmpty()
+                        widthText=restored.request.width.toString();heightText=restored.request.height.toString()
+                        seedText=restored.request.seed?.toString().orEmpty()
                         if (restored.canResumeSafely) {
                             isPreparedRecovery = true
                             confirmedPreparedJob = restored.job?.promptId
@@ -496,24 +516,26 @@ internal fun ImageGenerationPanel(
             maxLines = 5,
             enabled = providerConfigured && request == null && !isSubmitting && !isRestoring
         )
+        val parametersEnabled=providerConfigured&&request==null&&!isSubmitting&&!isRestoring
+        OutlinedTextField(negativePrompt,{if(it.length<=4000)negativePrompt=it},label={Text("Негативный промпт (необязательно)")},
+            modifier=Modifier.fillMaxWidth(),maxLines=3,enabled=parametersEnabled)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            OutlinedTextField(widthText,{if(it.length<=4&&it.all(Char::isDigit))widthText=it},
+                label={Text("Ширина")},modifier=Modifier.weight(1f),singleLine=true,enabled=parametersEnabled)
+            OutlinedTextField(heightText,{if(it.length<=4&&it.all(Char::isDigit))heightText=it},
+                label={Text("Высота")},modifier=Modifier.weight(1f),singleLine=true,enabled=parametersEnabled)
+        }
+        OutlinedTextField(seedText,{if(it.length<=10&&it.all(Char::isDigit))seedText=it},
+            label={Text("Seed (пусто — автоматически)")},modifier=Modifier.fillMaxWidth(),singleLine=true,enabled=parametersEnabled)
+        Text("Размер 64–2048 по каждой стороне; seed 0–4294967295. Возможности workflow определяет Core.",fontSize=10.sp)
         Button(
             enabled = providerConfigured && prompt.isNotBlank() && request == null && !isSubmitting && !isRestoring,
             onClick = {
                 val requestToSubmit = try {
                     val requestId = UUID.randomUUID().toString()
-                    ImageGenerationRequest(
-                        id = requestId,
-                        conversationId = conversationId,
-                        characterId = characterId,
-                        prompt = prompt.trim(),
-                        preferredMimeType = "image/png",
-                        width = 1024,
-                        height = 1024,
-                        seed = stableImageGenerationSeed(requestId),
-                        createdAtEpochMillis = System.currentTimeMillis()
-                    )
+                    buildCoreImageRequest(requestId,conversationId,characterId,prompt,negativePrompt,widthText,heightText,seedText,System.currentTimeMillis())
                 } catch (_: IllegalArgumentException) {
-                    panelError = "Проверь описание изображения."
+                    panelError = "Проверь описание, размеры (64–2048) и seed (0–4294967295)."
                     return@Button
                 }
                 request = requestToSubmit
@@ -691,6 +713,7 @@ internal fun ImageGenerationPanel(
                     image = null
                     panelError = null
                     prompt = ""
+                    seedText=""
                 }
             ) { Text("НОВАЯ ГЕНЕРАЦИЯ") }
         }

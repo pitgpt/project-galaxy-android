@@ -1,5 +1,7 @@
 package com.pitgpt.galaxy.ui
 
+import com.pitgpt.galaxy.data.remote.LilaTaskReportEvidence
+import com.pitgpt.galaxy.data.remote.reportEvidence
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -20,10 +22,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 
+private data class CriterionEditor(val id:String=UUID.randomUUID().toString(),val acceptance:String="",
+                                   val path:String=".",val check:String="",val expected:String=""){
+    fun criterion():LilaExecutableCriterion=LilaExecutableCriterion(acceptance.trim(),path.trim(),check,
+        expected.trim().takeIf{it.isNotEmpty()&&check=="sha256"},
+        expected.trim().takeIf{it.isNotEmpty()&&check in setOf("git_head","project_build","project_tests")})
+}
+
 /** Task state belongs to Core. This client cannot approve or execute any task. */
 @Composable
 internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:String,conversationId:String,
-                                    isCurrentOwner:()->Boolean,onBack:()->Unit){
+                                    isCurrentOwner:()->Boolean,onBack:()->Unit,
+                                    onProjectReport:((LilaTaskReportEvidence)->Unit)?=null){
     val appContext=LocalContext.current.applicationContext
     val attempts=remember(appContext){appContext.getSharedPreferences("galaxy_core_plan_attempts",Context.MODE_PRIVATE)}
     var showCreate by remember{mutableStateOf(false)}
@@ -45,9 +55,17 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
     var expected by remember{mutableStateOf("")}
     var pendingA1 by remember{mutableStateOf<LilaExecutableDraft?>(null)}
     var a1Error by remember{mutableStateOf<String?>(null)}
-    fun fingerprintA1(draft:LilaExecutableDraft)=coreDigest(listOf(ownerId,"A1",draft.conversationId,draft.objective,
-        draft.deliverable,draft.acceptance,draft.workspaceId,draft.path,draft.check,
-        draft.expectedSha256.orEmpty(),draft.expectedGitCommit.orEmpty()).joinToString(""){ "${it.length}:$it" })
+    var a2Acknowledged by remember{mutableStateOf(false)}
+    var rememberOutcome by remember{mutableStateOf(false)}
+    var extraCriteria by remember{mutableStateOf<List<CriterionEditor>>(emptyList())}
+    fun fingerprintA1(draft:LilaExecutableDraft):String{
+        val fields=listOf(ownerId,draft.autonomy,draft.conversationId,draft.objective,draft.deliverable,draft.acceptance,
+            draft.workspaceId,draft.path,draft.check,draft.expectedSha256.orEmpty(),draft.expectedGitCommit.orEmpty())
+        val optIn=if(draft.rememberVerifiedOutcome)listOf("remember_verified_outcome") else emptyList()
+        val extras=if(draft.additionalCriteria.isEmpty())emptyList() else listOf("additional_criteria",draft.additionalCriteria.size.toString())+
+            draft.additionalCriteria.flatMap{listOf(it.acceptance,it.path,it.check,it.expectedSha256.orEmpty(),it.expectedGitCommit.orEmpty())}
+        return coreDigest((fields+optIn+extras).joinToString(""){ "${it.length}:$it" })
+    }
 
     val scope=rememberCoroutineScope()
     var tasks by remember{mutableStateOf<List<LilaTaskSummary>>(emptyList())}
@@ -132,19 +150,28 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
             }
             Text("ЗАДАЧИ LILA CORE",style=MaterialTheme.typography.titleLarge)
             OutlinedButton(onClick={showCreate=true},enabled=!busy&&isCurrentOwner()){Text("НОВАЯ ЗАДАЧА · ПЛАН A0")}
-            OutlinedButton(onClick={
-                if(pendingA1!=null){showA1=true}
-                else run{
-                    val options=client.executionOptions()
+            fun openExecutable(mode:String){
+                if(pendingA1?.autonomy==mode){showA1=true;return}
+                if(pendingA1!=null)return
+                run{
+                    val options=client.executionOptions(mode)
                     if(isCurrentOwner()){
                         a1Options=options
                         workspace=workspace.takeIf{it in options.workspaces} ?: options.workspaces.firstOrNull().orEmpty()
                         check=check.takeIf{it in options.checks} ?: options.checks.firstOrNull().orEmpty()
-                        showA1=true;a1Error=null
-                        status=if(options.workspaces.isEmpty()||options.checks.isEmpty())"Нет доступных областей или проверок A1." else "Core сообщил доступные области и проверки."
+                        expected="";a2Acknowledged=false;rememberOutcome=false;showA1=true;a1Error=null
+                        status=if(options.workspaces.isEmpty()||options.checks.isEmpty())"Нет доступных областей или проверок $mode." else "Core сообщил доступные области и проверки $mode."
                     }
                 }
-            },enabled=!busy&&isCurrentOwner()){Text("НОВАЯ ЗАДАЧА · ПЛАН A1")}
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                OutlinedButton(onClick={openExecutable("A1")},enabled=!busy&&isCurrentOwner()&&(pendingA1==null||pendingA1?.autonomy=="A1")){
+                    Text("НОВАЯ · A1")
+                }
+                OutlinedButton(onClick={openExecutable("A2")},enabled=!busy&&isCurrentOwner()&&(pendingA1==null||pendingA1?.autonomy=="A2")){
+                    Text("НОВАЯ · A2")
+                }
+            }
             Text("Просмотр задач и явные решения владельца; выполнение остаётся в Core.",style=MaterialTheme.typography.bodySmall)
             Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
                 Checkbox(checked=currentOnly,onCheckedChange={currentOnly=it;detail=null;monitor=false;clearEvents()},enabled=!busy)
@@ -190,6 +217,11 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
                     if(result.summary.state=="outcome_unknown")Text("Core не подтвердил исход. Не считать задачу выполненной.")
                     Text("Результаты",style=MaterialTheme.typography.titleMedium)
                     result.deliverables.forEach{Text("• "+safe(it))}
+                    result.reportEvidence()?.let{proof->
+                        if(onProjectReport!=null) OutlinedButton(onClick={
+                            if(isCurrentOwner() && detail?.summary==result.summary)onProjectReport(proof)
+                        },enabled=!busy){Text("ПРОВЕРКА ПРОЕКТА ПО ЗАДАЧЕ")}
+                    }
                     Text("Критерии приёмки",style=MaterialTheme.typography.titleMedium)
                     result.acceptance.forEach{Text("• "+safe(it))}
                     if(client.canReviewExecutablePlan(result.summary)||client.canRevokePlan(result.summary)){
@@ -206,6 +238,11 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
                         val action=if(client.canPause(result.summary))"pause" else "resume"
                         OutlinedButton(onClick={controlRequested=result to action},enabled=!busy&&result.summary.id !in approvalUnknown){
                             Text(if(action=="pause")"ПАУЗА" else "ВОЗОБНОВИТЬ")
+                        }
+                    }
+                    if(client.canReplan(result.summary)){
+                        OutlinedButton(onClick={controlRequested=result to "replan"},enabled=!busy&&result.summary.id !in approvalUnknown){
+                            Text("ПЕРЕСОСТАВИТЬ ПЛАН")
                         }
                     }
                     if(client.canCancel(result.summary)){
@@ -315,11 +352,20 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
             val options=a1Options
             if(showA1&&options!=null&&isCurrentOwner()){
                 val editable=!busy&&pendingA1==null
-                val gitCheck=check=="git_head"
+                val mode=options.autonomy
+                val projectCheck=check in setOf("project_build","project_tests")
+                val gitCheck=check=="git_head"||projectCheck
                 AlertDialog(onDismissRequest={if(!busy)showA1=false},
-                    title={Text("Новая задача A1")},
+                    title={Text("Новая задача $mode")},
                     text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                        Text("A1: только проверки чтением. Core может использовать настроенную модель для плана; исполнение требует отдельного решения владельца.")
+                        if(mode=="A1")Text("A1: только проверки чтением. Core может использовать настроенную модель для плана; исполнение требует отдельного решения владельца.")
+                        else{
+                            Text("A2: Core может предложить создание файла, проверку Python или изолированную сборку/тесты, если они настроены. Это только план, не разрешение на выполнение.")
+                            Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+                                Checkbox(checked=a2Acknowledged,onCheckedChange={a2Acknowledged=it},enabled=editable)
+                                Text("Понимаю, что A2 может предложить действия с рабочей областью. Одобрю отдельно после просмотра.")
+                            }
+                        }
                         if(pendingA1!=null)Text("Исход отправки не подтверждён. Повторится тот же запрос с прежним ключом.")
                         a1Error?.let{Text(it,color=MaterialTheme.colorScheme.error)}
                         OutlinedTextField(a1Objective,{if(it.length<=2048)a1Objective=it},label={Text("Цель")},enabled=editable,maxLines=4)
@@ -343,8 +389,40 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
                         }
                         OutlinedTextField(path,{if(it.length<=240)path=it},label={Text("Относительный путь ( . = корень )")},enabled=editable,singleLine=true)
                         if(check=="sha256"||gitCheck)OutlinedTextField(expected,{if(it.length<=64)expected=it},
-                            label={Text(if(check=="sha256")"Ожидаемый SHA-256 (необязательно)" else "Ожидаемый Git commit (необязательно)")},
+                            label={Text(if(check=="sha256")"Ожидаемый SHA-256 (необязательно)" else if(projectCheck)"Точный Git commit" else "Ожидаемый Git commit (необязательно)")},
                             enabled=editable,singleLine=true)
+                        extraCriteria.forEachIndexed{index,row->
+                            key(row.id){
+                                fun update(next:CriterionEditor){extraCriteria=extraCriteria.map{if(it.id==next.id)next else it}}
+                                HorizontalDivider()
+                                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                                    Text("Доп. критерий ${index+2}",style=MaterialTheme.typography.titleSmall)
+                                    TextButton(onClick={extraCriteria=extraCriteria.filterNot{it.id==row.id}},enabled=editable){Text("УБРАТЬ")}
+                                }
+                                OutlinedTextField(row.acceptance,{if(it.length<=512)update(row.copy(acceptance=it))},
+                                    label={Text("Критерий результата")},enabled=editable,maxLines=2)
+                                var open by remember{mutableStateOf(false)}
+                                Box{
+                                    OutlinedButton(onClick={open=true},enabled=editable&&options.checks.isNotEmpty()){
+                                        Text(row.check.ifBlank{"Выбрать проверку"})
+                                    }
+                                    DropdownMenu(expanded=open,onDismissRequest={open=false}){
+                                        options.checks.forEach{item->DropdownMenuItem(text={Text(item)},onClick={update(row.copy(check=item,expected=""));open=false})}
+                                    }
+                                }
+                                OutlinedTextField(row.path,{if(it.length<=240)update(row.copy(path=it))},
+                                    label={Text("Относительный путь")},enabled=editable,singleLine=true)
+                                if(row.check in setOf("sha256","git_head","project_build","project_tests"))
+                                    OutlinedTextField(row.expected,{if(it.length<=64)update(row.copy(expected=it))},
+                                        label={Text(if(row.check=="sha256")"Ожидаемый SHA-256" else "Ожидаемый Git commit")},enabled=editable,singleLine=true)
+                            }
+                        }
+                        TextButton(onClick={extraCriteria=extraCriteria+CriterionEditor(check=options.checks.firstOrNull().orEmpty())},
+                            enabled=editable&&extraCriteria.size<7&&options.checks.isNotEmpty()){Text("ДОБАВИТЬ КРИТЕРИЙ (${extraCriteria.size+1}/8)")}
+                        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+                            Checkbox(checked=rememberOutcome,onCheckedChange={rememberOutcome=it},enabled=editable)
+                            Text("Сохранить в памяти Core только проверенный итог. Core запишет краткое свидетельство выполненных шагов; неудачу как факт не сохранит.")
+                        }
                     }},
                     dismissButton={TextButton(onClick={showA1=false},enabled=!busy){Text("НАЗАД")}},
                     confirmButton={Button(onClick={
@@ -352,9 +430,9 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
                             val draft=pendingA1 ?: kotlin.run{
                                 val provisional=LilaExecutableDraft(a1Objective.trim(),a1Deliverable.trim(),a1Acceptance.trim(),conversationId,
                                     workspace,path.trim(),check,expected.trim().takeIf{it.isNotEmpty()&&check=="sha256"},
-                                    expected.trim().takeIf{it.isNotEmpty()&&gitCheck},UUID.randomUUID().toString())
-                                if(!client.validA1Draft(provisional,options)){
-                                    a1Error="Проверь относительный путь и ожидаемый отпечаток. Запрос не отправлен.";return@send
+                                    expected.trim().takeIf{it.isNotEmpty()&&gitCheck},UUID.randomUUID().toString(),mode,rememberOutcome,extraCriteria.map{it.criterion()})
+                                if(!client.validExecutableDraft(provisional,options)){
+                                    a1Error="Проверь все критерии, относительные пути и отпечатки. Повтор одинаковой проверки и разные Git commit проекта не разрешены. Запрос не отправлен.";return@send
                                 }
                                 a1Error=null
                                 val key=fingerprintA1(provisional)
@@ -369,14 +447,14 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
                             val created=client.createExecutable(draft,options,confirmed=true)
                             if(isCurrentOwner()){
                                 attempts.edit().remove(fingerprintA1(draft)).commit()
-                                pendingA1=null;showA1=false;a1Error=null;a1Objective="";a1Deliverable="";a1Acceptance="";path=".";expected=""
+                                pendingA1=null;showA1=false;a1Error=null;rememberOutcome=false;extraCriteria=emptyList();a1Objective="";a1Deliverable="";a1Acceptance="";path=".";expected=""
                                 detail=created;clearEvents();tasks=(listOf(created.summary)+tasks).distinctBy{it.id}
-                                status="Core подтвердил задачу A1. Открой актуальный план для отдельного решения."
+                                status="Core подтвердил задачу $mode. Открой актуальный план для отдельного решения."
                             }
                         }
                     },enabled=!busy&&(pendingA1!=null||(a1Objective.isNotBlank()&&a1Deliverable.isNotBlank()&&a1Acceptance.isNotBlank()&&
-                        workspace in options.workspaces&&check in options.checks&&path.isNotBlank()))){
-                        Text(if(pendingA1==null)"СОЗДАТЬ ПЛАН A1 (НЕ ЗАПУСКАТЬ)" else "ПОВТОРИТЬ ИСХОДНЫЙ")
+                        workspace in options.workspaces&&check in options.checks&&path.isNotBlank()&&(mode=="A1"||a2Acknowledged)))){
+                        Text(if(pendingA1==null)"СОЗДАТЬ ПЛАН $mode (НЕ ЗАПУСКАТЬ)" else "ПОВТОРИТЬ ИСХОДНЫЙ")
                     }})
             }
             val reviewed=reviewedPlan
@@ -432,20 +510,25 @@ internal fun CoreTaskDirectoryScreen(client:LilaTaskDirectoryClient,ownerId:Stri
                     enabled=reviewChecked&&!busy){Text(if(client.canReviewExecutablePlan(reviewed.task))"ОДОБРИТЬ НА 120 С" else "ОТОЗВАТЬ РАЗРЕШЕНИЕ")}})
             controlRequested?.let{(task,action)->
                 if(isCurrentOwner())AlertDialog(onDismissRequest={if(!busy)controlRequested=null},
-                    title={Text(if(action=="pause")"Приостановить задачу?" else "Возобновить задачу?")},
+                    title={Text(when(action){"pause"->"Приостановить задачу?";"replan"->"Пересоставить план?";else->"Возобновить задачу?"})},
                     text={Text(safe(task.summary.objective)+"\nРевизия ${task.summary.revision} · "+
-                        if(action=="pause")"Уже начатое действие может иметь неизвестный исход." else "Core проверит действующее разрешение; новое автоматически не выдаётся.")},
+                        when(action){
+                            "pause"->"Уже начатое действие может иметь неизвестный исход."
+                            "replan"->"Core проверит, что повторное планирование допустимо, и при необходимости обратится к модели. Старое разрешение не сохраняется; новый план потребуется отдельно одобрить."
+                            else->"Core проверит действующее разрешение; новое автоматически не выдаётся."
+                        })},
                     dismissButton={TextButton(onClick={controlRequested=null},enabled=!busy){Text("НАЗАД")}},
                     confirmButton={Button(onClick={
                         controlRequested=null
                         run{
                             approvalUnknown=approvalUnknown+task.summary.id
-                            val updated=client.control(task,action,true)
+                            val updated=if(action=="replan")client.replan(task,true)else client.control(task,action,true)
                             if(isCurrentOwner()){
                                 approvalUnknown=approvalUnknown-task.summary.id
                                 detail=updated;clearEvents();tasks=tasks.map{if(it.id==updated.summary.id)updated.summary else it}
                                 status=when(updated.summary.state){"outcome_unknown"->"Исход не установлен; выполнение не считать завершённым."
                                     "paused"->"Core подтвердил паузу."
+                                    "planning"->"Core подтвердил перепланирование; исполнение не разрешено."
                                     "awaiting_approval"->"Для продолжения потребуется новое разрешение."
                                     else->"Core подтвердил возврат в очередь."}
                             }
