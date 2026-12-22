@@ -35,10 +35,17 @@ jobs:
           if [[ ! -f "$dir/$artifact" ]] || ! (cd "$dir" && printf '%s  %s\n' "$sha256" "$artifact" | sha256sum --check --status); then
             tmp=$(mktemp "$dir/.android-sdk.XXXXXX")
             trap 'rm -f -- "$tmp"' EXIT
-            curl --fail --silent --show-error --location \
+            url="https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented/$version/$artifact"
+            if http_status=$(curl --fail --silent --show-error --location \
               --retry 4 --retry-all-errors --retry-max-time 120 --max-time 150 \
-              --output "$tmp" \
-              "https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented/$version/$artifact"
+              --write-out '%{http_code}' --output "$tmp" "$url"); then
+              :
+            else
+              curl_status=$?
+              printf 'Robolectric runtime download failed: URL=%s HTTP=%s curl_exit=%s\n' \
+                "$url" "${http_status:-000}" "$curl_status" >&2
+              exit "$curl_status"
+            fi
             printf '%s  %s\n' "$sha256" "$tmp" | sha256sum --check
             mv -- "$tmp" "$dir/$artifact"
           fi
