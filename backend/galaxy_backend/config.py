@@ -114,6 +114,7 @@ class Settings:
     lila_memory_consolidation_min_sources: int = 2
     lila_memory_extraction_base_url: str | None = None
     lila_memory_extraction_model_id: str | None = None
+    lila_image_generation_enabled: bool = False
 
     @property
     def lila_storage_is_configured(self) -> bool:
@@ -281,6 +282,11 @@ class Settings:
                 "Lila provider storage is incomplete; set LILA_DATABASE_PATH "
                 "and LILA_STORAGE_ENCRYPTION_KEY or LILA_STORAGE_ENCRYPTION_KEY_FILE together"
             )
+        image_enabled = os.getenv("LILA_IMAGE_GENERATION_ENABLED", "false").strip().lower()
+        if image_enabled not in {"true", "false"}:
+            raise RuntimeError("LILA_IMAGE_GENERATION_ENABLED must be true or false")
+        if image_enabled == "true" and not lila_storage_complete:
+            raise RuntimeError("Lila image generation requires encrypted persistent storage")
         if lila_provider_requested and not (
             lila_provider_complete and lila_storage_complete
         ):
@@ -353,4 +359,5 @@ class Settings:
             lila_memory_consolidation_min_sources=consolidation_min_sources,
             lila_memory_extraction_base_url=os.getenv("LILA_MEMORY_EXTRACTION_BASE_URL") or None,
             lila_memory_extraction_model_id=os.getenv("LILA_MEMORY_EXTRACTION_MODEL_ID") or None,
+            lila_image_generation_enabled=image_enabled == "true",
         )

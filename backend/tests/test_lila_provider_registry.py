@@ -2267,3 +2267,50 @@ def test_memory_api_rejects_blank_content_and_obeys_per_user_rate_limit(tmp_path
 
     assert invalid.status_code == 422
     assert rate_limited.status_code == 429
+
+
+def test_provider_endpoint_change_requires_explicit_key_decision(tmp_path):
+    client, store=make_client(tmp_path)
+    with client:
+        assert client.post("/v1/lila/providers",headers=auth(),json=create_payload()).status_code==200
+        update={"provider_type":"cloud","base_url":"https://other.vendor.com/v1","model_id":"model-b"}
+        ambiguous=client.put("/v1/lila/providers/cloud-main",headers=auth(),json=update)
+        assert ambiguous.status_code==409
+        listing=client.get("/v1/lila/providers",headers=auth()).json()["providers"]
+        assert listing[0]["model_id"]=="model-a" and listing[0]["has_api_key"]
+        cleared=client.put("/v1/lila/providers/cloud-main",headers=auth(),json={**update,"clear_api_key":True})
+        assert cleared.status_code==200 and cleared.json()["has_api_key"] is False
+
+
+def test_identity_proposal_directory_filters_owner_and_pages_latest_reviews(tmp_path):
+    client, _ = make_client(tmp_path)
+    owner, other = auth(), auth("b")
+    path = "/v1/lila/identity/proposals"
+    data = {"expected_identity_revision": 1, "origin": "owner",
+            "rationale": "Owner suggestion", "attributes": {"communication_style": ["Be precise"]},
+            "significance": "minor", "lifetime": "persistent"}
+    with client:
+        assert client.get(path).status_code == 401
+        first = client.post(path, headers=owner, json=data).json()
+        second = client.post(path, headers=owner, json={**data,"rationale":"Another suggestion"}).json()
+        assert client.put("/v1/lila/continuity/state", headers=owner, json={"changes":[{
+            "record_id":"unrelated-goal","expected_revision":0,
+            "value":{"kind":"goal","title":"Private goal","scope":"fixture","status":"active"}
+        }]}).status_code == 200
+        assert client.post(path+f"/{first['record_id']}/review",headers=owner,json={"accept":False}).status_code==200
+        page = client.get(path,headers=owner,params={"limit":1})
+        assert page.status_code==200 and page.headers["cache-control"]=="no-store"
+        page_data=page.json()
+        rows=list(page_data["proposals"])
+        cursors=set()
+        while page_data["next_after"] is not None:
+            cursor=page_data["next_after"]
+            assert cursor not in cursors
+            cursors.add(cursor)
+            assert len(cursors)<=2
+            page_data=client.get(path,headers=owner,params={"limit":1,"after":cursor}).json()
+            rows.extend(page_data["proposals"])
+        assert {r["record_id"] for r in rows}=={first["record_id"],second["record_id"]}
+        assert {r["value"]["status"] for r in rows}=={"pending","rejected"}
+        assert client.get(path,headers=other).json()=={"proposals":[],"next_after":None}
+        assert client.get("/v1/lila/identity",headers=owner).json()["revision"]==1

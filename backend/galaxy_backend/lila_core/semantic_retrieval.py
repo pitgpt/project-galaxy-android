@@ -15,6 +15,11 @@ class HybridMemoryReader:
         self._store = store
         self._adapter = adapter
 
+    @property
+    def consolidation_cache_namespace(self)->str:
+        """Review reads only vectors already cached for this exact adapter profile."""
+        return self._adapter.cache_namespace
+
     async def backfill_once(self) -> None:
         namespace = self._adapter.cache_namespace
         batch = await self._store.load_vector_index_batch(namespace)

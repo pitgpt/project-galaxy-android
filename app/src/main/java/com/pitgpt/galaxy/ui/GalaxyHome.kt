@@ -6,12 +6,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -28,6 +32,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -51,8 +57,15 @@ import com.pitgpt.galaxy.GalaxyApplication
 import com.pitgpt.galaxy.core.model.ConversationMessage
 import com.pitgpt.galaxy.core.model.MessageRole
 import com.pitgpt.galaxy.core.model.CharacterProfile
+import com.pitgpt.galaxy.core.model.StoredGeneratedImage
+import com.pitgpt.galaxy.data.remote.LilaImageHistoryJob
+import com.pitgpt.galaxy.core.repository.GeneratedImageRepository
 import com.pitgpt.galaxy.core.usecase.SendMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import io.github.jan.supabase.auth.status.SessionStatus
+import com.pitgpt.galaxy.data.remote.GalaxyApiException
+import com.pitgpt.galaxy.data.remote.HttpLilaProviderCatalog
 import java.util.UUID
 
 private val Night = Color(0xFF080B18)
@@ -72,6 +85,13 @@ fun GalaxyHome() {
     var loadError by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var showChat by remember { mutableStateOf(false) }
+    var showCoreChat by remember { mutableStateOf(false) }
+    val coreAuth = app.auth
+    val coreSession = coreAuth?.sessionStatus?.collectAsState()?.value as? SessionStatus.Authenticated
+    val coreOwnerId = coreSession?.session?.user?.id
+    val coreConfigured = remember { isCoreTextConfigured(BuildConfig.GALAXY_API_BASE_URL) }
+    val canOpenCore = coreOwnerId != null && coreConfigured
+    var showCoreProviders by remember(coreOwnerId, activeCharacterId) { mutableStateOf(false) }
     var showProfile by remember { mutableStateOf(false) }
     var showCharacters by remember { mutableStateOf(false) }
     var showCreateCharacter by remember { mutableStateOf(false) }
@@ -232,6 +252,45 @@ fun GalaxyHome() {
                 }
             }
         )
+    } else if (showCoreProviders && canOpenCore) {
+        key(coreOwnerId, activeCharacterId) {
+            val catalog = remember(coreAuth, coreOwnerId) {
+                HttpLilaProviderCatalog(BuildConfig.GALAXY_API_BASE_URL,
+                    coreOwnerAccessTokenProvider(coreAuth, coreOwnerId))
+            }
+            var coreIdentityVerified by remember(coreOwnerId,activeCharacterId){mutableStateOf(false)}
+            var coreIdentityError by remember(coreOwnerId,activeCharacterId){mutableStateOf<String?>(null)}
+            var verifyAgain by remember(coreOwnerId,activeCharacterId){mutableStateOf(0)}
+            LaunchedEffect(catalog,activeCharacterId,verifyAgain) {
+                coreIdentityVerified=false
+                coreIdentityError=null
+                try {
+                    catalog.verifyClientSession(coreOwnerId,activeCharacterId,coreConversationId(coreOwnerId,activeCharacterId))
+                    coreIdentityVerified=true
+                } catch(cancelled:CancellationException){throw cancelled}
+                catch(failure:GalaxyApiException){coreIdentityError=failure.message}
+            }
+            if(coreIdentityVerified) LilaProviderSettingsScreen(
+                catalog = catalog,
+                conversationId = coreConversationId(coreOwnerId, activeCharacterId),
+                onBack = { showCoreProviders = false },
+                onModelSelected = { /* Core saves the selection for the next turn. */ }
+            ) else Column(Modifier.fillMaxSize().padding(24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                Text(coreIdentityError ?: "Проверяю учётную запись Lila Core…")
+                if(coreIdentityError!=null) Button(onClick={verifyAgain++}){Text("Повторить проверку")}
+                TextButton(onClick={showCoreProviders=false}){Text("Назад")}
+            }
+        }
+    } else if (showCoreChat && coreAuth != null && coreOwnerId != null) {
+        key(coreOwnerId, activeCharacterId) {
+            CoreTextConversation(
+                characterName = characterName,
+                characterId = activeCharacterId,
+                ownerId = coreOwnerId,
+                auth = coreAuth,
+                onBack = { showCoreChat = false }
+            )
+        }
     } else if (showChat) {
         ConversationScreen(
             characterName = characterName,
@@ -254,6 +313,9 @@ fun GalaxyHome() {
             loadError = loadError,
             onRetry = { reloadKey += 1 },
             onOpenChat = { showChat = true },
+            onOpenCoreChat = if (canOpenCore && initialized) ({ showCoreChat = true }) else null,
+            coreChatStatus = coreChatHomeStatus(coreConfigured, coreOwnerId != null, initialized),
+            onOpenCoreProviders = if (canOpenCore && initialized) ({ showCoreProviders = true }) else null,
             onOpenProfile = { showProfile = true },
             onOpenCharacters = { showCharacters = true }
         )
@@ -269,16 +331,24 @@ private fun HomeScreen(
     loadError: String?,
     onRetry: () -> Unit,
     onOpenChat: () -> Unit,
+    onOpenCoreChat: (() -> Unit)?,
+    coreChatStatus: String,
+    onOpenCoreProviders: (() -> Unit)?,
     onOpenProfile: () -> Unit,
     onOpenCharacters: () -> Unit
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = Modifier.fillMaxSize().background(
             Brush.verticalGradient(listOf(Color(0xFF111A35), Night, Color(0xFF100D25)))
         )
     ) {
+        val viewportHeight = maxHeight
         Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 26.dp, vertical = 22.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = viewportHeight)
+                .padding(horizontal = 26.dp, vertical = 22.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -340,7 +410,7 @@ private fun HomeScreen(
                     Text(loadError, color = Color(0xFFFF9B9B), fontSize = 11.sp)
                     TextButton(onClick = onRetry) { Text("ПОВТОРИТЬ", color = Ice) }
                 }
-                StatusLine("AI и голос", "Подключение на следующих этапах", Color(0xFFE9BD70))
+                StatusLine("AI", coreChatStatus, Color(0xFFE9BD70))
             }
             Spacer(Modifier.height(18.dp))
             Button(
@@ -370,6 +440,18 @@ private fun HomeScreen(
             ) {
                 Text("ОТКРЫТЬ ДИАЛОГ", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
             }
+            if (onOpenCoreChat != null) {
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onOpenCoreChat, modifier = Modifier.fillMaxWidth()) {
+                    Text("ДИАЛОГ С LILA CORE")
+                }
+            }
+            if (onOpenCoreProviders != null) {
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onOpenCoreProviders, modifier = Modifier.fillMaxWidth()) {
+                    Text("ПРОВАЙДЕРЫ И МОДЕЛИ LILA CORE")
+                }
+            }
             Spacer(Modifier.height(16.dp))
             Text("MADE FOR ONE UNIVERSE", color = Color(0x667F91B8),
                 fontSize = 9.sp, letterSpacing = 2.5.sp)
@@ -378,13 +460,35 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun ConversationScreen(
+internal fun ConversationScreen(
     characterName: String,
     messages: List<ConversationMessage>,
     isLoading: Boolean,
     loadError: String?,
     onRetryLoad: () -> Unit,
     onBack: () -> Unit,
+    statusLabel: String = "ЛОКАЛЬНЫЙ ДИАЛОГ · AI НЕ ПОДКЛЮЧЁН",
+    inputAllowed: Boolean = true,
+    configuredModelLabel: String? = null,
+    modelLoadWarning: String? = null,
+    onRetryModelLoad: (() -> Unit)? = null,
+    openCoreChats: (() -> Unit)? = null,
+    newCoreChat: (() -> Unit)? = null,
+    openCoreModels: (() -> Unit)? = null,
+    openCoreMemory: (() -> Unit)? = null,
+    openCoreIdentity: (() -> Unit)? = null,
+    openCoreTasks: (() -> Unit)? = null,
+    emptyStateText: String = "Здесь можно записывать сообщения. Они сохраняются на телефоне и останутся после перезапуска приложения. Ответы AI появятся после подключения модели.",
+    imageEntries: List<StoredGeneratedImage> = emptyList(),
+    imageJobs: List<LilaImageHistoryJob> = emptyList(),
+    imageJobIds: Map<String,String> = emptyMap(),
+    imageRepository: GeneratedImageRepository? = null,
+    imagePanel: (@Composable () -> Unit)? = null,
+    toggleImages: (() -> Unit)? = null,
+    openImageSettings: (() -> Unit)? = null,
+    imageSubmitting: Boolean = false,
+    imageWarning: String? = null,
+    onRetryImageHistory: (() -> Unit)? = null,
     onSend: suspend (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
@@ -392,16 +496,21 @@ private fun ConversationScreen(
     var sendError by remember { mutableStateOf<String?>(null) }
     val sendScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val timeline=buildConversationTimeline(messages,imageEntries,imageJobs,imageJobIds)
 
     fun submitDraft() {
         val value = draft.trim()
-        if (value.isEmpty() || isSending) return
+        if (value.isEmpty() || isSending || !inputAllowed) return
+        isSending = true
         sendScope.launch {
-            isSending = true
             sendError = null
             try {
                 onSend(value)
                 draft = ""
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: GalaxyApiException) {
+                sendError = error.message ?: "Не удалось связаться с Lila Core."
             } catch (error: Exception) {
                 sendError = "Не удалось сохранить сообщение. Текст остался в поле, попробуй ещё раз."
             } finally {
@@ -409,8 +518,8 @@ private fun ConversationScreen(
             }
         }
     }
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(timeline.size) {
+        if (timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
     }
     Box(
         Modifier.fillMaxSize().background(
@@ -419,14 +528,42 @@ private fun ConversationScreen(
     ) {
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onBack) { Text("‹  НАЗАД", color = Ice) }
+                TextButton(onClick = onBack, enabled=!imageSubmitting) { Text("‹  НАЗАД", color = Ice) }
                 Spacer(Modifier.weight(1f))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(characterName, color = Color.White, fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold)
-                    Text("ЛОКАЛЬНЫЙ ДИАЛОГ · AI НЕ ПОДКЛЮЧЁН",
+                    if (configuredModelLabel != null) {
+                        Text(configuredModelLabel, color = Ice, fontSize = 10.sp, maxLines = 1)
+                    }
+                    Text(statusLabel,
                         color = Color(0xFFE9BD70), fontSize = 8.sp, letterSpacing = 0.7.sp)
                 }
+            }
+            if(openCoreChats!=null || newCoreChat!=null || openCoreModels!=null || openCoreMemory!=null) {
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                    if(openCoreChats!=null) TextButton(onClick=openCoreChats,enabled=!isSending&&!imageSubmitting){Text("ЧАТЫ",color=Ice)}
+                    if(newCoreChat!=null) TextButton(onClick=newCoreChat,enabled=!isSending&&!imageSubmitting){Text("НОВЫЙ",color=Ice)}
+                    if(openCoreModels!=null) TextButton(onClick=openCoreModels,enabled=!isSending&&!imageSubmitting){Text("МОДЕЛЬ",color=Ice)}
+                    if(openCoreMemory!=null) TextButton(onClick=openCoreMemory,enabled=!isSending&&!imageSubmitting){Text("ПАМЯТЬ",color=Ice)}
+                }
+            }
+            if(openCoreIdentity!=null || openCoreTasks!=null) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                if(openCoreIdentity!=null)TextButton(onClick=openCoreIdentity,enabled=!isSending&&!imageSubmitting){Text("ЛИЧНОСТЬ CORE",color=Ice)}
+                if(openCoreTasks!=null)TextButton(onClick=openCoreTasks,enabled=!isSending&&!imageSubmitting){Text("ЗАДАЧИ CORE",color=Ice)}
+            }
+            modelLoadWarning?.let { warning ->
+                Text(warning,color=Color(0xFFE9BD70),fontSize=11.sp)
+                if(onRetryModelLoad!=null) TextButton(onClick=onRetryModelLoad) { Text("ОБНОВИТЬ МОДЕЛЬ",color=Ice) }
+            }
+            if(toggleImages!=null) {
+                TextButton(onClick=toggleImages,enabled=!imageSubmitting) { Text(if(imagePanel==null) "ИЗОБРАЖЕНИЯ В ДИАЛОГЕ" else "СКРЫТЬ ПАНЕЛЬ ИЗОБРАЖЕНИЙ",color=Ice) }
+            }
+            if(openImageSettings!=null) TextButton(onClick=openImageSettings,enabled=!imageSubmitting) { Text("НАСТРОЙКИ COMFYUI",color=Ice) }
+            imagePanel?.invoke()
+            imageWarning?.let { warning ->
+                Text(warning,color=Color(0xFFE9BD70),fontSize=11.sp)
+                if(onRetryImageHistory!=null) TextButton(onClick=onRetryImageHistory) { Text("ОБНОВИТЬ ИЗОБРАЖЕНИЯ",color=Ice) }
             }
             Spacer(Modifier.height(12.dp))
             if (loadError != null) {
@@ -442,11 +579,11 @@ private fun ConversationScreen(
                         textAlign = TextAlign.Center)
                     TextButton(onClick = onRetryLoad) { Text("ПОВТОРИТЬ ЗАГРУЗКУ", color = Ice) }
                 }
-            } else if (isLoading && messages.isEmpty()) {
+            } else if (isLoading && timeline.isEmpty()) {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     Text("Загружаю историю…", color = Muted, fontSize = 14.sp)
                 }
-            } else if (messages.isEmpty()) {
+            } else if (timeline.isEmpty()) {
                 Column(
                     Modifier.fillMaxWidth().weight(1f).padding(horizontal = 18.dp),
                     verticalArrangement = Arrangement.Center,
@@ -456,7 +593,7 @@ private fun ConversationScreen(
                         fontWeight = FontWeight.Light, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "Здесь можно записывать сообщения. Они сохраняются на телефоне и останутся после перезапуска приложения. Ответы AI появятся после подключения модели.",
+                        emptyStateText,
                         color = Muted, fontSize = 14.sp, lineHeight = 21.sp,
                         textAlign = TextAlign.Center
                     )
@@ -468,7 +605,13 @@ private fun ConversationScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     reverseLayout = false
                 ) {
-                    items(messages, key = { it.id }) { message ->
+                    items(timeline, key = { it.key }) { entry ->
+                        val image=entry.image
+                        val job=entry.imageJob
+                        val message=entry.message
+                        if(image!=null && imageRepository!=null) { GeneratedImageTimelineBubble(imageRepository,image,characterName) }
+                        else if(job!=null) { ImageJobTimelineBubble(job) }
+                        else if(message!=null) {
                         val isUser = message.role == MessageRole.USER
                         Row(
                             Modifier.fillMaxWidth(),
@@ -487,6 +630,7 @@ private fun ConversationScreen(
                                 Text(message.content, color = Color.White, fontSize = 15.sp,
                                     lineHeight = 21.sp)
                             }
+                        }
                         }
                     }
                 }
@@ -516,12 +660,12 @@ private fun ConversationScreen(
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { submitDraft() }),
-                    enabled = !isSending
+                    enabled = !isSending && inputAllowed
                 )
                 Spacer(Modifier.size(6.dp))
                 Button(
                     onClick = { submitDraft() },
-                    enabled = draft.isNotBlank() && !isSending,
+                    enabled = draft.isNotBlank() && !isSending && inputAllowed,
                     modifier = Modifier.height(52.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6578D8))

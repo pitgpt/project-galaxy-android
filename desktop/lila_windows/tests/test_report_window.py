@@ -7,7 +7,7 @@ from uuid import UUID
 
 from desktop.lila_windows.client import ConnectionSettings, LilaClient
 from desktop.lila_windows.task_window import TaskWindow
-from desktop.lila_windows.tests.test_client import FakeResponse
+from desktop.lila_windows.tests.test_client import FakeResponse, fake_local_identity
 
 
 class ReportWindowTests(unittest.TestCase):
@@ -33,6 +33,8 @@ class ReportWindowTests(unittest.TestCase):
         def open_request(request, timeout):
             route = request.selector
             requests.append(route)
+            if "/client-session?" in route:
+                return fake_local_identity()
             if route.endswith("/providers"):
                 result = {"providers": []}
             elif route.endswith("/workspaces"):

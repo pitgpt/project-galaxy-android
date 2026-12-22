@@ -103,4 +103,8 @@ class HttpRealtimeSessionProvider(
         java.net.URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
 }
 
-class GalaxyApiException(val httpStatus: Int?, message: String) : Exception(message)
+class GalaxyApiException(
+    val httpStatus: Int?, message: String,
+    val routeMismatch: Boolean = false,
+    val requestNotSent: Boolean = false
+) : Exception(message)

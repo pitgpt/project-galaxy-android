@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import re
+import ssl
+from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,6 +23,10 @@ CHARACTER_ID = "galaxy.default"
 TASKS_ROUTE = "/v1/lila/tasks"
 REPORTS_ROUTE = "/v1/lila/experiences/test-receipts"
 TASK_PAGE_SIZE = 20
+IMAGE_ROUTE = "/v1/lila/images"
+IMAGE_PROVIDER_ROUTE = "/v1/lila/image-providers/comfyui"
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
+IMAGE_PAGE_SIZE = 10
 
 
 @dataclass(frozen=True)
@@ -27,6 +34,7 @@ class ConnectionSettings:
     core_url: str
     supabase_url: str = ""
     publishable_key: str = field(default="", repr=False)
+    local_ca_file: str = field(default="", repr=False)
 
     @property
     def is_local(self) -> bool:
@@ -38,7 +46,12 @@ class ConnectionSettings:
             parsed = urlsplit(core)
             if parsed.hostname not in {"127.0.0.1", "::1", "localhost"} or parsed.path:
                 raise ValueError("Для локального токена нужен адрес Core на этом ПК без пути.")
-            return ConnectionSettings(core)
+            ca_path = self.local_ca_file.strip()
+            if ca_path and (parsed.scheme!="https" or not Path(ca_path).is_absolute()):
+                raise ValueError("Частный CA разрешён только для HTTPS localhost и абсолютного пути публичного сертификата.")
+            return ConnectionSettings(core,local_ca_file=ca_path)
+        if self.local_ca_file.strip():
+            raise ValueError("Частный CA поддерживается только для локального Core, не для Supabase.")
         auth = _validate_url(self.supabase_url, "Supabase URL", allow_path=False)
         key = self.publishable_key.strip()
         if not key or len(key) > 4096 or any(ord(char) < 32 for char in key):
@@ -170,6 +183,28 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _local_core_ssl_context(certificate_file: str) -> ssl.SSLContext:
+    """Trust only a deliberately selected public certificate, never disable TLS checks."""
+    try:
+        with Path(certificate_file).open("rb") as file:
+            raw=file.read(65537)
+        if not 1<=len(raw)<=65536:
+            raise ValueError
+        if raw.lstrip().startswith(b"-----BEGIN"):
+            pem=raw.decode("ascii").strip()
+            if not re.fullmatch(r"-----BEGIN CERTIFICATE-----[\r\nA-Za-z0-9+/=]+-----END CERTIFICATE-----",pem):
+                raise ValueError
+            source=pem
+        else:
+            source=raw
+        context=ssl.create_default_context(cadata=source)
+        if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+            raise ValueError
+        return context
+    except (OSError,ValueError,UnicodeDecodeError):
+        raise ValueError("Выбери один корректный публичный CA-сертификат Core в PEM/DER, не приватный ключ.") from None
+
+
 class LilaClient:
     def __init__(
         self,
@@ -179,22 +214,29 @@ class LilaClient:
     ):
         self.settings = settings.validated()
         if opener is None and self.settings.is_local:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}), _NoRedirect(),
-            ).open
+            handlers=[urllib.request.ProxyHandler({}), _NoRedirect()]
+            if self.settings.local_ca_file:
+                handlers.append(urllib.request.HTTPSHandler(context=_local_core_ssl_context(self.settings.local_ca_file)))
+            opener = urllib.request.build_opener(*handlers).open
         self._opener = opener or urllib.request.urlopen
+        self._image_opener = opener or urllib.request.build_opener(_NoRedirect()).open
         self.session: AuthSession | None = None
 
     def connect_local(self, token: str) -> None:
         token = token.strip()
         if not self.settings.is_local or re.fullmatch(r"lila_[A-Za-z0-9_-]{43}", token) is None:
             raise ValueError("Укажи действительный локальный токен Lila Core.")
-        self.session = AuthSession(token, "local-owner")
+        # No client-side owner guess: the token authenticates a Core-owned
+        # identity, and only the validated session may be used for history.
+        self.session = AuthSession(token, "unverified")
         try:
-            self._read_json(self._api_request("GET", "/v1/lila/providers"))
-        except LilaApiError:
+            identity = self.get_client_identity()
+        except LilaApiError as error:
             self.session = None
+            if error.status == 404:
+                raise LilaApiError(404, "Core не поддерживает подтверждение владельца. Используй совместимую сборку Core.") from None
             raise
+        self.session = AuthSession(token, identity["owner_id"])
 
     def list_local_models(self) -> list[dict]:
         payload = self._read_json(self._api_request("GET", "/v1/lila/models"))
@@ -235,9 +277,9 @@ class LilaClient:
             headers["Content-Type"] = "application/json"
         return urllib.request.Request(self.settings.core_url + path, data=body, headers=headers, method=method)
 
-    def _read_json(self, request, *, auth_error: bool = False, expected_type=dict):
+    def _read_json(self, request, *, auth_error: bool = False, expected_type=dict, opener=None):
         try:
-            with self._opener(request, timeout=30) as response:
+            with (opener or self._opener)(request, timeout=30) as response:
                 raw = response.read(MAX_JSON_BYTES + 1)
         except urllib.error.HTTPError as error:
             with error:
@@ -254,6 +296,163 @@ class LilaClient:
         if not isinstance(value, expected_type):
             raise LilaApiError(None, "Сервис вернул некорректный ответ.")
         return value
+
+    def get_client_identity(self, character_id: str = CHARACTER_ID) -> dict:
+        if not isinstance(character_id,str) or not 1<=len(character_id)<=128 or not character_id.isprintable():
+            raise ValueError("Некорректный персонаж Core.")
+        path="/v1/lila/client-session?"+urllib.parse.urlencode({"character_id":character_id})
+        value=self._read_json(self._api_request("GET",path),opener=self._image_opener)
+        owner=value.get("owner_id")
+        if (not isinstance(owner,str) or not 1<=len(owner)<=128 or not owner.isprintable()
+                or value.get("character_id")!=character_id
+                or value.get("conversation_id")!=stable_conversation_id(owner,character_id)):
+            raise LilaApiError(None,"Core не подтвердил точную учётную запись и диалог.")
+        return {"owner_id":owner,"character_id":character_id,"conversation_id":value["conversation_id"]}
+
+    def _checked_image_provider(self, value:dict) -> dict:
+        if value.get("provider_id") != "comfyui" or "bearer_token" in value or "api_key" in value:
+            raise LilaApiError(None, "Core вернул недопустимые настройки ComfyUI.")
+        return value
+
+    def get_image_provider_config(self) -> dict:
+        request=self._api_request("GET", IMAGE_PROVIDER_ROUTE + "/config")
+        value=self._checked_image_provider(self._read_json(request,opener=self._image_opener))
+        if type(value.get("configured")) is not bool or type(value.get("has_bearer_token")) is not bool:
+            raise LilaApiError(None,"Core не подтвердил настройки ComfyUI.")
+        if value["configured"] and (not isinstance(value.get("base_url"),str)
+                                   or not isinstance(value.get("workflow"),dict)):
+            raise LilaApiError(None,"Core не подтвердил адрес или workflow.")
+        return value
+
+    def save_image_provider_config(self, base_url:str, workflow:dict, *,
+                                   bearer_token:str|None=None, clear_bearer_token:bool=False,
+                                   timeout_seconds:float=30.0) -> dict:
+        if not isinstance(base_url,str) or not 1<=len(base_url)<=2048 or not isinstance(workflow,dict):
+            raise ValueError("Укажи адрес ComfyUI и JSON настроек workflow.")
+        if not 1<=timeout_seconds<=30 or (bearer_token and clear_bearer_token):
+            raise ValueError("Проверь timeout и режим ключа ComfyUI.")
+        if bearer_token is not None and (not bearer_token.strip() or len(bearer_token)>4096):
+            raise ValueError("Некорректный ключ ComfyUI.")
+        payload={"base_url":base_url,"workflow":workflow,"timeout_seconds":timeout_seconds,
+                 "clear_bearer_token":clear_bearer_token}
+        if bearer_token is not None: payload["bearer_token"]=bearer_token
+        if len(json.dumps(payload,ensure_ascii=False).encode("utf-8"))>MAX_JSON_BYTES:
+            raise ValueError("Настройки ComfyUI слишком велики.")
+        request=self._api_request("PUT",IMAGE_PROVIDER_ROUTE,payload)
+        value=self._checked_image_provider(self._read_json(request,opener=self._image_opener))
+        if value.get("configured") is not True:
+            raise LilaApiError(None,"Core не подтвердил сохранение настроек.")
+        return value
+
+    def probe_image_provider(self) -> dict:
+        request=self._api_request("POST",IMAGE_PROVIDER_ROUTE + "/test")
+        value=self._checked_image_provider(self._read_json(request,opener=self._image_opener))
+        if type(value.get("connection_reachable")) is not bool:
+            raise LilaApiError(None,"Core не подтвердил проверку подключения.")
+        return value
+
+    def get_image_history(self, conversation_id: str, *, cursor: str | None = None) -> dict:
+        if not isinstance(conversation_id, str) or not 1 <= len(conversation_id) <= 128:
+            raise ValueError("Укажи текущий чат Core.")
+        query = {"conversation_id": conversation_id, "limit": IMAGE_PAGE_SIZE}
+        if cursor is not None:
+            if not isinstance(cursor, str) or not 1 <= len(cursor) <= 256:
+                raise ValueError("Некорректный указатель истории изображений.")
+            query["cursor"] = cursor
+        request = self._api_request("GET", f"{IMAGE_ROUTE}?{urllib.parse.urlencode(query)}")
+        page = self._read_json(request, opener=self._image_opener)
+        rows = page.get("jobs")
+        next_cursor = page.get("next_cursor")
+        if (page.get("conversation_id") != conversation_id or not isinstance(rows, list)
+                or len(rows) > IMAGE_PAGE_SIZE or (next_cursor is not None and
+                (not isinstance(next_cursor, str) or not 1 <= len(next_cursor) <= 256 or next_cursor == cursor))):
+            raise LilaApiError(None, "Core вернул некорректную страницу изображений.")
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("conversation_id") != conversation_id:
+                raise LilaApiError(None, "Core вернул изображение из другого чата.")
+            try:
+                identity = str(uuid.UUID(row["job_id"]))
+            except (KeyError, ValueError, TypeError, AttributeError):
+                raise LilaApiError(None, "Core вернул некорректный номер изображения.") from None
+            if identity in seen or identity != row["job_id"]:
+                raise LilaApiError(None, "Core вернул повтор или некорректный номер изображения.")
+            seen.add(identity)
+        return {"conversation_id": conversation_id, "jobs": rows, "next_cursor": next_cursor}
+
+    def _checked_image_job(self, job: dict, conversation_id: str, job_id: str | None = None) -> dict:
+        try:
+            identity = str(uuid.UUID(job["job_id"]))
+            known = {"prepared", "submitting", "submission_unknown", "queued", "running",
+                     "provider_completed", "result_pending", "completed", "failed", "cancelled"}
+            if (identity != job["job_id"] or (job_id is not None and identity != job_id)
+                    or job.get("conversation_id") != conversation_id or job.get("state") not in known):
+                raise ValueError
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise LilaApiError(None, "Core не подтвердил изображение этого чата.") from None
+        return job
+
+    def submit_image(self, conversation_id: str, prompt: str, idempotency_key: str) -> dict:
+        if (not isinstance(conversation_id, str) or not 1 <= len(conversation_id) <= 128
+                or not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000):
+            raise ValueError("Укажи запрос изображения в текущем чате.")
+        key = str(uuid.UUID(idempotency_key))
+        payload = {"conversation_id": conversation_id, "prompt": prompt,
+                   "negative_prompt": "", "width": 1024, "height": 1024}
+        request = self._api_request("POST", IMAGE_ROUTE, payload)
+        request.add_header("Idempotency-Key", key)
+        job = self._checked_image_job(self._read_json(request, opener=self._image_opener), conversation_id)
+        if any(job.get(field) != payload[field] for field in ("prompt", "negative_prompt", "width", "height")):
+            raise LilaApiError(None, "Core не подтвердил исходный запрос изображения.")
+        return job
+
+    def lookup_image_request(self, conversation_id: str, idempotency_key: str) -> dict:
+        if not isinstance(conversation_id, str) or not 1 <= len(conversation_id) <= 128:
+            raise ValueError("Укажи текущий чат Core.")
+        query = urllib.parse.urlencode({"conversation_id": conversation_id})
+        request = self._api_request("GET", f"/v1/lila/image-requests?{query}")
+        request.add_header("Idempotency-Key", str(uuid.UUID(idempotency_key)))
+        return self._checked_image_job(self._read_json(request, opener=self._image_opener), conversation_id)
+
+    def get_image_job(self, conversation_id: str, job_id: str) -> dict:
+        identity = str(uuid.UUID(job_id))
+        request = self._api_request("GET", f"{IMAGE_ROUTE}/{identity}")
+        return self._checked_image_job(self._read_json(request, opener=self._image_opener), conversation_id, identity)
+
+    def get_image_asset(self, job: dict) -> bytes:
+        try:
+            identity = str(uuid.UUID(job["job_id"]))
+            metadata = job["asset"]
+            size, width, height, digest = (
+                metadata["byte_size"], metadata["width"], metadata["height"], metadata["sha256"]
+            )
+            if (job["state"] != "completed" or metadata["mime_type"] != "image/png"
+                    or type(size) is not int or not 33 <= size <= MAX_IMAGE_BYTES
+                    or type(width) is not int or not 1 <= width <= 8192
+                    or type(height) is not int or not 1 <= height <= 8192
+                    or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+                raise ValueError
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise LilaApiError(None, "Core не подтвердил готовое изображение.") from None
+        request = self._api_request("GET", f"{IMAGE_ROUTE}/{identity}/asset")
+        request.add_header("Accept", "image/png")
+        try:
+            with self._image_opener(request, timeout=30) as response:
+                if response.headers.get("Content-Type", "").split(";")[0].strip().lower() != "image/png":
+                    raise LilaApiError(None, "Core вернул не PNG.")
+                data = response.read(size + 1)
+        except urllib.error.HTTPError as error:
+            with error:
+                detail = _error_detail(error)
+            raise LilaApiError(error.code, detail) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise LilaApiError(None, "Не удалось загрузить изображение из Core.") from None
+        if (len(data) != size or hashlib.sha256(data).hexdigest() != digest
+                or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                or int.from_bytes(data[16:20], "big") != width
+                or int.from_bytes(data[20:24], "big") != height):
+            raise LilaApiError(None, "Размер или контрольная сумма изображения не совпали.")
+        return data
 
     def list_task_workspaces(self) -> list[str]:
         values = self._read_json(self._api_request("GET", f"{TASKS_ROUTE}/workspaces"), expected_type=list)
@@ -399,6 +598,81 @@ class LilaClient:
         path = f"{_chat_lesson_path(scope)}/deactivate?{query}"
         return _chat_lesson(self._read_json(self._api_request("POST", path)), scope)
 
+    @staticmethod
+    def _provider_id(value: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+            raise ValueError("Укажи краткий ID провайдера.")
+        return value
+
+    def _checked_text_provider(self, value:dict, expected_id:str|None=None) -> dict:
+        try:
+            identifier=self._provider_id(value["provider_id"])
+            if (expected_id is not None and identifier!=expected_id or value.get("provider_type") not in {"local","cloud"}
+                    or not isinstance(value.get("model_id"),str) or not 1<=len(value["model_id"])<=256
+                    or type(value.get("enabled")) is not bool or type(value.get("has_api_key")) is not bool
+                    or "base_url" in value or "api_key" in value
+                    or type(value.get("timeout_seconds")) not in (int,float) or not 1<=value["timeout_seconds"]<=120):
+                raise ValueError
+        except (KeyError,ValueError,TypeError):
+            raise LilaApiError(None,"Core не подтвердил безопасную конфигурацию провайдера.") from None
+        return value
+
+    def list_provider_settings(self) -> list[dict]:
+        payload=self._read_json(self._api_request("GET","/v1/lila/providers"),opener=self._image_opener)
+        rows=payload.get("providers")
+        if not isinstance(rows,list) or len(rows)>20 or any(not isinstance(row,dict) for row in rows):
+            raise LilaApiError(None,"Core вернул некорректный каталог провайдеров.")
+        return [self._checked_text_provider(row) for row in rows]
+
+    def save_text_provider(self, provider_id:str, provider_type:str, base_url:str, model_id:str, *,
+                           api_key:str|None=None, clear_api_key:bool=False,
+                           timeout_seconds:float=30, enabled:bool=True, create:bool=False) -> dict:
+        identifier=self._provider_id(provider_id)
+        if (provider_type not in {"local","cloud"} or not isinstance(base_url,str)
+                or not 1<=len(base_url.strip())<=2048 or not isinstance(model_id,str)
+                or not 1<=len(model_id)<=256 or not model_id.isprintable()
+                or not 1<=timeout_seconds<=120 or (api_key and clear_api_key) or (create and clear_api_key)):
+            raise ValueError("Проверь параметры провайдера.")
+        if api_key is not None and (not api_key.strip() or len(api_key)>4096):
+            raise ValueError("Некорректный API key.")
+        payload={"provider_type":provider_type,"base_url":base_url.strip(),"model_id":model_id,
+                 "timeout_seconds":timeout_seconds,"capabilities":["chat"],"enabled":enabled}
+        if api_key is not None:payload["api_key"]=api_key
+        path="/v1/lila/providers"
+        if create:payload["provider_id"]=identifier
+        else:
+            path+="/"+identifier
+            payload["clear_api_key"]=clear_api_key
+        return self._checked_text_provider(self._read_json(self._api_request("POST" if create else "PUT",path,payload),
+                                                          opener=self._image_opener),identifier)
+
+    def probe_text_provider(self,provider_id:str)->dict:
+        identifier=self._provider_id(provider_id)
+        result=self._read_json(self._api_request("POST",f"/v1/lila/providers/{identifier}/probe"),opener=self._image_opener)
+        models=result.get("model_ids")
+        if (result.get("provider_id")!=identifier or not isinstance(models,list) or len(models)>500
+                or any(not isinstance(model,str) or not 1<=len(model)<=256 or not model.isprintable() for model in models)):
+            raise LilaApiError(None,"Core не подтвердил список моделей провайдера.")
+        return result
+
+    def delete_text_provider(self,provider_id:str)->None:
+        identifier=self._provider_id(provider_id)
+        response=self._read_json(self._api_request("DELETE",f"/v1/lila/providers/{identifier}"),opener=self._image_opener)
+        if response.get("deleted") is not True:
+            raise LilaApiError(None,"Core не подтвердил удаление провайдера.")
+
+    def select_text_provider_for_chat(self, conversation_id: str, provider_id: str, model_id: str) -> dict:
+        identifier = self._provider_id(provider_id)
+        if not isinstance(model_id, str) or not 1 <= len(model_id) <= 256 or not model_id.isprintable():
+            raise ValueError("Укажи корректный ID модели.")
+        path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/model"
+        result = self._read_json(self._api_request("PUT", path, {"provider_id": identifier, "model_id": model_id}),
+                                 opener=self._image_opener)
+        if (result.get("selected") is not True or result.get("conversation_id") != conversation_id
+                or result.get("provider_id") != identifier or result.get("model_id") != model_id):
+            raise LilaApiError(None, "Core не подтвердил точный выбор.")
+        return result
+
     def list_providers(self) -> list[dict]:
         value = self._read_json(self._api_request("GET", "/v1/lila/providers"))
         providers = value.get("providers")
@@ -420,6 +694,28 @@ class LilaClient:
     def select_model(self, conversation_id: str, provider_id: str, model_id: str) -> dict:
         path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/model"
         return self._read_json(self._api_request("PUT", path, {"provider_id": provider_id, "model_id": model_id}))
+
+    def list_conversations(self, *, limit:int=30,offset:int=0) -> dict:
+        if type(limit) is not int or type(offset) is not int or not 1<=limit<=50 or not 0<=offset<=10_000:
+            raise ValueError("Некорректная страница списка чатов.")
+        query=urllib.parse.urlencode({"limit":limit,"offset":offset})
+        value=self._read_json(self._api_request("GET","/v1/lila/conversations?"+query),opener=self._image_opener)
+        rows=value.get("conversations")
+        following=value.get("next_offset")
+        if (set(value)!={"conversations","next_offset"} or not isinstance(rows,list) or len(rows)>limit
+                or (following is not None and (type(following) is not int or following!=offset+limit
+                                               or following>10_000 or len(rows)!=limit))):
+            raise LilaApiError(None,"Core вернул некорректную страницу списка чатов.")
+        seen=set()
+        for row in rows:
+            if not isinstance(row,dict) or set(row)!={"conversation_id","last_activity_epoch_millis"}:
+                raise LilaApiError(None,"Core вернул некорректную запись чата.")
+            identifier,stamp=row["conversation_id"],row["last_activity_epoch_millis"]
+            if (not isinstance(identifier,str) or not 1<=len(identifier)<=128 or not identifier.isprintable()
+                    or identifier in seen or type(stamp) is not int or not 0<=stamp<=253402300799999):
+                raise LilaApiError(None,"Core вернул некорректную запись чата.")
+            seen.add(identifier)
+        return value
 
     def get_history(self, conversation_id: str) -> list[dict]:
         path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/messages?limit=20"
@@ -537,6 +833,38 @@ class LilaClient:
     def _validate_memory_state(state: str) -> None:
         if state not in {"active", "disputed", "superseded", "archived"}:
             raise ValueError("Некорректное состояние воспоминания.")
+
+    def list_memory_consolidation_proposals(self) -> dict:
+        value=self._read_json(self._api_request("GET","/v1/lila/memory/consolidation/proposals"),opener=self._image_opener)
+        rows=value.get("proposals")
+        count=value.get("candidate_count")
+        if (set(value)!={"candidate_count","proposals","truncated"} or type(count) is not int or not 0<=count<=128
+                or type(value.get("truncated")) is not bool or not isinstance(rows,list) or len(rows)>32):
+            raise LilaApiError(None,"Core вернул некорректный список предложений памяти.")
+        seen=set()
+        expected={"first_memory_id","second_memory_id","kind","layer","similarity","reason","requires_review","mutation_applied"}
+        for row in rows:
+            if not isinstance(row,dict) or set(row)!=expected:
+                raise LilaApiError(None,"Core вернул некорректное предложение памяти.")
+            first,second,score=row["first_memory_id"],row["second_memory_id"],row["similarity"]
+            if (not all(isinstance(item,str) and 1<=len(item)<=128 and item.isprintable() for item in (first,second))
+                    or first>=second or (first,second) in seen or type(score) not in (int,float)
+                    or not math.isfinite(score) or not -1<=score<=1
+                    or row["kind"] not in {"fact","hypothesis","preference","instruction","observation"}
+                    or row["layer"] not in {None,"working","episodic","semantic","autobiographical","procedural","index","archival"}
+                    or row["reason"] not in {"exact_text_duplicate","semantic_overlap"}
+                    or row["requires_review"] is not True or row["mutation_applied"] is not False):
+                raise LilaApiError(None,"Core не подтвердил безопасное предложение памяти.")
+            seen.add((first,second))
+        return value
+
+    def get_memory_record(self,memory_id:str)->dict:
+        data=self._read_json(self._api_request("GET",self._memory_path(memory_id)),opener=self._image_opener)
+        if (data.get("memory_id")!=memory_id or not isinstance(data.get("content"),str)
+                or not 1<=len(data["content"])<=4000 or data.get("state","active") not in
+                {"active","disputed","superseded","archived",None}):
+            raise LilaApiError(None,"Core вернул некорректное воспоминание.")
+        return data
 
     def get_memory_evidence(self, memory_id: str) -> list[dict]:
         data = self._read_json(self._api_request("GET", self._memory_path(memory_id) + "/evidence"))

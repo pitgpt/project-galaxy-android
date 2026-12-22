@@ -37,6 +37,11 @@ class FakeResponse:
         self._body.close()
 
 
+def fake_local_identity(owner="local-owner"):
+    return FakeResponse(json.dumps({"owner_id":owner,"character_id":"galaxy.default",
+        "conversation_id":stable_conversation_id(owner)}).encode())
+
+
 class ClientTests(unittest.TestCase):
     def settings(self):
         return ConnectionSettings(
@@ -81,8 +86,8 @@ class ClientTests(unittest.TestCase):
         def opener(request, timeout):
             self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
             calls.append(request.full_url)
-            if request.full_url.endswith("/providers"):
-                return FakeResponse(b'{"providers":[]}')
+            if "/client-session?" in request.full_url:
+                return fake_local_identity()
             return FakeResponse(b'{"provider_id":"lm-studio","models":[{"id":"qwen"}]}')
 
         client = LilaClient(ConnectionSettings("http://127.0.0.1:18766"), opener=opener)
@@ -209,6 +214,8 @@ class ClientTests(unittest.TestCase):
         def opener(request, timeout):
             requests.append(request)
             path = request.full_url
+            if "/client-session?" in path:
+                return fake_local_identity()
             if "/search?" in path:
                 body = {"memories": [{"memory_id": "record", "content": "Text", "state": "archived"}]}
             elif path.endswith("/evidence"):

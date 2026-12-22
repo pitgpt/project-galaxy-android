@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from dataclasses import replace
+from hashlib import sha256
 from uuid import UUID
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path as LocalPath
@@ -12,13 +14,14 @@ from typing import Annotated, Any
 
 import anyio
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .lila_core.contracts import (
     LilaCharacterProfile,
     ConversationHistoryPage,
+    ConversationDirectoryPage,
     IdempotentTurnStatusResponse,
     CoreTurnRequest,
     CoreTurnResponse,
@@ -70,6 +73,7 @@ from .lila_core.memory import (
     StoredMemoryRecord,
 )
 from .lila_core.memory_model_extraction import LocalModelMemoryExtractor
+from .lila_core.memory_consolidation import MemoryConsolidationPlan
 from .lila_core.provider_registry import validate_provider_endpoint
 from .lila_core.provider_egress import create_provider_http_client
 from .lila_core.service import CoreTurnService, ModelAdapterContractError
@@ -217,12 +221,21 @@ def create_app(
     lila_memory_writer: Any | None = None,
     *,
     recovery_installation_id: UUID | None = None,
+    lila_image_service: Any | None = None,
+    lila_image_read_rate_limiter: Any | None = None,
 ) -> FastAPI:
+    if lila_image_service is not None and (settings is None or settings.environment != "test"):
+        raise ValueError("The staged image service requires explicit test settings")
+    if lila_image_read_rate_limiter is not None and lila_image_service is None:
+        raise ValueError("An image test rate limiter requires an explicit test service")
     if recovery_installation_id is not None and not isinstance(recovery_installation_id, UUID):
         raise TypeError("recovery_installation_id must be a provisioned UUID")
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings or Settings.from_env()
+        if app.state.settings.lila_image_generation_enabled and not app.state.settings.lila_storage_is_configured:
+            raise RuntimeError("Lila image generation requires encrypted persistent storage")
+        app.state.lila_image_service = lila_image_service
         app.state.http_client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0))
         app.state.owns_http_client = http_client is None
         app.state.lila_operator_http_client = app.state.http_client
@@ -442,6 +455,27 @@ def create_app(
             app.state.lila_core_service = None
             app.state.lila_provider_adapter = lila_provider_adapter
 
+        if app.state.settings.lila_image_generation_enabled and lila_image_service is None:
+            from .lila_core.image_generation import LilaImageGenerationService
+            from .lila_core.image_api import register_image_routes
+            image_core_store = app.state.lila_store
+            if not isinstance(image_core_store, SqliteLilaStore):
+                raise RuntimeError("Lila images require the configured encrypted Core store")
+            image_store = await image_core_store.enable_image_storage()
+            app.state.lila_image_service = LilaImageGenerationService(image_store)
+            if app.state.redis is not None:
+                app.state.lila_image_read_rate_limiter = RedisLilaTurnRateLimiter(
+                    app.state.redis, limit=60, daily_limit=5_000, action="image reads",
+                )
+            else:
+                app.state.lila_image_read_rate_limiter = InMemoryLilaTurnRateLimiter(
+                    limit=60, daily_limit=5_000, action="image reads",
+                )
+            if not app.state.lila_image_routes_registered:
+                register_image_routes(app, current_user)
+                app.state.lila_image_routes_registered = True
+                app.openapi_schema = None
+
         agent_worker = None
         agent_config = app.state.settings.lila_agent_workspaces_json
         if agent_config:
@@ -617,6 +651,36 @@ def create_app(
             )
         return request.app.state.authenticator.authenticate(authorization[7:])
 
+    @app.get("/v1/lila/client-session")
+    async def lila_client_session(
+        user_id: Annotated[str, Depends(current_user)],
+        character_id: str = Query(default="galaxy.default", min_length=1, max_length=128),
+    ):
+        """Report the authenticated owner and deterministic client conversation.
+        No provider is called and there is no state change.
+        """
+        if not 1 <= len(user_id) <= 128 or "\0" in user_id or "\0" in character_id:
+            raise HTTPException(status_code=422, detail="Invalid client session scope")
+        partition=sha256(user_id.encode("utf-8")).hexdigest()[:32]
+        raw=bytearray(sha256(f"lila-conversation-v1\0{partition}\0{character_id}".encode("utf-8")).digest()[:16])
+        raw[6]=(raw[6] & 15) | 80
+        raw[8]=(raw[8] & 63) | 128
+        return JSONResponse({"owner_id":user_id,"character_id":character_id,
+                             "conversation_id":str(UUID(bytes=bytes(raw)))},
+                            headers={"Cache-Control":"no-store"})
+
+    # Explicit test injection remains available; normal composition is gated
+    # by the opt-in setting after the encrypted store has initialized.
+    app.state.lila_image_routes_registered = False
+    if lila_image_service is not None:
+        from .lila_core.image_api import register_image_routes
+        app.state.lila_image_service = lila_image_service
+        app.state.lila_image_read_rate_limiter = lila_image_read_rate_limiter or InMemoryLilaTurnRateLimiter(
+            limit=60, daily_limit=5_000, action="image reads",
+        )
+        register_image_routes(app, current_user)
+        app.state.lila_image_routes_registered = True
+
     @app.get("/health")
     async def health():
         return {"status": "ok"}
@@ -630,6 +694,26 @@ def create_app(
             except Exception as exc:
                 raise HTTPException(status_code=503, detail="Redis readiness check failed") from exc
         return {"status": "ready"}
+
+    @app.get("/v1/lila/conversations", response_model=ConversationDirectoryPage)
+    async def list_lila_conversations(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        limit: int = Query(default=30,ge=1,le=50),
+        offset: int = Query(default=0,ge=0,le=10_000),
+    ):
+        store=request.app.state.lila_store
+        if store is None or not hasattr(store,"list_recent_conversations"):
+            raise HTTPException(status_code=503,detail="Lila conversation directory is unavailable")
+        try:
+            await request.app.state.lila_turn_result_rate_limiter.check(user_id)
+            entries,following=await store.list_recent_conversations(principal_id=user_id,limit=limit,offset=offset)
+            return ConversationDirectoryPage(conversations=entries,next_offset=following)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=503,detail="Lila conversation directory is temporarily unavailable",
+                                headers={"Retry-After":"5"}) from None
 
     @app.get(
         "/v1/lila/conversations/{conversation_id}/messages",
@@ -673,6 +757,30 @@ def create_app(
             messages=[message.model_dump() for message in messages],
             next_before_sequence=next_cursor,
         )
+
+    @app.get("/v1/lila/memory/consolidation/proposals",response_model=MemoryConsolidationPlan)
+    async def get_lila_memory_consolidation_proposals(
+        request: Request,response: Response,
+        user_id: Annotated[str,Depends(current_user)],min_similarity:float=Query(default=.985),
+    ):
+        if not math.isfinite(min_similarity) or not .95<=min_similarity<=1:
+            raise HTTPException(status_code=422,detail="Lila memory consolidation request is invalid")
+        store=request.app.state.lila_store
+        if store is None or not hasattr(store,"propose_memory_consolidation"):
+            raise HTTPException(status_code=503,detail="Lila memory consolidation review is unavailable")
+        try:
+            await request.app.state.lila_turn_result_rate_limiter.check(user_id)
+            reader=request.app.state.lila_context_memory_reader
+            namespace=reader.consolidation_cache_namespace if isinstance(reader,HybridMemoryReader) else None
+            plan=await store.propose_memory_consolidation(principal_id=user_id,cache_namespace=namespace,
+                                                          min_similarity=min_similarity)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=503,detail="Lila memory consolidation review is temporarily unavailable",
+                                headers={"Retry-After":"5"}) from None
+        response.headers["Cache-Control"]="no-store"
+        return plan
 
     async def require_lila_memory_component(
         request: Request,
@@ -1116,6 +1224,16 @@ def create_app(
                 api_key = payload.api_key.get_secret_value()
             else:
                 api_key = existing.get("api_key")
+                # A stored provider credential belongs to its original endpoint.
+                # Never silently forward it when the owner edits the URL/type.
+                if api_key and (
+                    existing.get("provider_type") != payload.provider_type
+                    or str(existing.get("base_url", "")).rstrip("/") != payload.base_url.rstrip("/")
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Changing the provider endpoint requires replacing or explicitly clearing its API key.",
+                    )
             record = validated_provider_config(
                 provider_id=provider_id,
                 provider_type=payload.provider_type,
@@ -1907,6 +2025,29 @@ def create_app(
             raise HTTPException(409, "Lila identity revision has changed") from None
         except (OSError, sqlite3.Error, ValueError, RuntimeError):
             raise HTTPException(503, "Lila identity is temporarily unavailable") from None
+
+    @app.get("/v1/lila/identity/proposals")
+    async def list_lila_identity_proposals(
+        request: Request,
+        user_id: Annotated[str, Depends(current_user)],
+        limit: Annotated[int, Query(ge=1, le=50)] = 50,
+        after: Annotated[str | None, Query(min_length=1, max_length=80)] = None,
+    ):
+        """Owner-only review directory; bounded scan, no inference or mutation.
+
+        An empty page may still have a continuation because some continuity
+        records are not proposals. Do not equate that page with an empty archive.
+        """
+        store = await require_lila_profile_store(request, user_id)
+        try:
+            rows = await store.load_continuity_records(user_id, limit=limit + 1, after=after)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "Lila identity proposals are temporarily unavailable") from None
+        visible = rows[:limit]
+        return JSONResponse({
+            "proposals": [r.model_dump(mode="json") for r in visible if r.value.kind == "identity_proposal"],
+            "next_after": visible[-1].record_id if len(rows) > limit else None,
+        }, headers={"Cache-Control": "no-store"})
 
     @app.post("/v1/lila/identity/proposals", response_model=ContinuityRevision)
     async def propose_lila_identity(

@@ -45,6 +45,9 @@ class FakeCore:
             raise self.history_errors[conversation_id]
         return deepcopy(self.histories.get(conversation_id, []))
 
+    def list_provider_settings(self):
+        return []
+
     def list_local_models(self):
         return [PROVIDER.copy()]
 

@@ -173,3 +173,29 @@ def test_task_api_requires_authenticated_owner_and_revisions(tmp_path):
         assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
         assert client.post(f"{task}/cancel", headers=a, json={"revision": 1}).status_code == 409
         assert [x["state"] for x in client.get(f"{task}/events", headers=a).json()] == ["created", "cancelled"]
+
+
+def test_task_directory_is_paged_owner_only_and_does_not_expose_execution_grants(tmp_path):
+    app = create_app(settings=make_settings(), authenticator=FakeAuthenticator(),
+        http_client=FakeHttpClient(),lila_store=SqliteLilaStore(tmp_path/"core.sqlite3",KEY))
+    a={"Authorization":"Bearer user-a-token"};b={"Authorization":"Bearer user-b-token"}
+    base="/v1/lila/tasks"
+    with TestClient(app) as client:
+        assert client.get(base+"/directory").status_code==401
+        ids=set()
+        for title in ("Fixture A","Fixture B"):
+            result=client.post(base,headers={**a,"Idempotency-Key":str(uuid4())},json={
+                "objective":title,"deliverables":["fixture"],"acceptance":["check"]})
+            assert result.status_code==201
+            ids.add(result.json()["task_id"])
+        page=client.get(base+"/directory",headers=a,params={"limit":1})
+        assert page.status_code==200 and page.headers["cache-control"]=="no-store"
+        first=page.json();assert len(first["tasks"])==1
+        assert first["next_cursor"]==first["tasks"][0]["task_id"]
+        second=client.get(base+"/directory",headers=a,params={"limit":1,"cursor":first["next_cursor"]}).json()
+        assert second["next_cursor"] is None
+        rows=first["tasks"]+second["tasks"]
+        assert {r["task_id"] for r in rows}==ids
+        assert all(r["state"]=="created" and r["checkpoint_count"]==0 and r["plan_steps"]==0 for r in rows)
+        assert all("grant" not in r and "lease_id" not in r and "goal" not in r for r in rows)
+        assert client.get(base+"/directory",headers=b).json()=={"tasks":[],"next_cursor":None}
