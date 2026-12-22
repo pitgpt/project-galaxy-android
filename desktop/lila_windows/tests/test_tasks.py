@@ -12,6 +12,27 @@ DIGEST = "1" * 64
 
 
 class TaskClientTests(unittest.TestCase):
+    def test_exact_task_reflection_read_is_owner_bound_and_inconclusive(self):
+        from desktop.lila_windows.client import AuthSession
+        task={"task_id":TASK_ID,"revision":3,"identity_revision":2,"state":"outcome_unknown"}
+        ident=str(UUID(int=4))
+        outcome={"experience":{"source_id":TASK_ID,"source_revision":3,"identity_revision":2,"state":"outcome_unknown",
+                   "protocol_version":1,"experience_id":ident,"assessment":"inconclusive","checks":[]},
+                 "reflection":{"experience_id":ident,"protocol_version":1,"status":"completed",
+                               "findings":["missing_verification","cause_unconfirmed"],"mismatch_criteria":[]}}
+        calls=[]
+        def opener(request,timeout):
+            calls.append(request)
+            return FakeResponse(json.dumps(outcome).encode())
+        client=LilaClient(ConnectionSettings("http://127.0.0.1:8000"),opener=opener)
+        client.session=AuthSession("test-token","owner-a")
+        self.assertEqual(client.read_task_review(task),outcome)
+        self.assertEqual(calls[0].selector,f"/v1/lila/experiences/tasks/{TASK_ID}/3")
+        self.assertEqual(calls[0].method,"GET")
+        self.assertEqual(calls[0].get_header("Authorization"),"Bearer test-token")
+        outcome["experience"]["assessment"]="verified"
+        with self.assertRaises(LilaApiError):client.read_task_review(task)
+
     def test_chat_correction_and_lesson_controls_use_authenticated_core(self):
         requests = []
         evidence = str(UUID(int=4))

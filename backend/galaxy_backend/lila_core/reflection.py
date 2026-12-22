@@ -21,6 +21,11 @@ class TaskReflection(AgentContract):
     recorded_at_ms: int = Field(ge=0)
 
 
+class TaskExperienceReview(AgentContract):
+    experience: TaskExperience
+    reflection: TaskReflection | None = None
+
+
 def reflect_task(experience: TaskExperience, recorded_at_ms: int, *, cancel: bool = False) -> TaskReflection:
     if cancel:
         return TaskReflection(

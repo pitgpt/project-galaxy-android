@@ -27,13 +27,14 @@ internal fun CoreConversationDirectoryScreen(catalog:HttpLilaProviderCatalog,mai
     var nextOffset by remember { mutableStateOf<Int?>(0) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    fun load(reset:Boolean=false) {
+    var imageChats by remember { mutableStateOf(false) }
+    fun load(reset:Boolean=false,images:Boolean=imageChats) {
         if(loading || !isCurrentOwner()) return
         val pageOffset=if(reset) 0 else nextOffset ?: return
         loading=true;error=null
         scope.launch {
             try {
-                val page=catalog.listConversations(offset=pageOffset)
+                val page=catalog.listConversations(offset=pageOffset,imageChats=images)
                 if(!isCurrentOwner()) return@launch
                 entries=((if(reset) emptyList() else entries)+page.conversations)
                     .filter { isCoreChatId(it.conversationId) && it.conversationId!=mainId }
@@ -54,7 +55,11 @@ internal fun CoreConversationDirectoryScreen(catalog:HttpLilaProviderCatalog,mai
             }
             Text("ДИАЛОГИ LILA CORE",style=MaterialTheme.typography.titleLarge)
             Button(onClick={if(isCurrentOwner()) onOpen(mainId)},modifier=Modifier.fillMaxWidth()){Text("ОСНОВНОЙ ЧАТ")}
-            Text("Недавние диалоги с сохранёнными текстовыми ответами.",style=MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected=!imageChats,onClick={if(!loading && imageChats){imageChats=false;entries=emptyList();nextOffset=0;load(reset=true,images=false)}},label={Text("ТЕКСТ")},enabled=!loading)
+                FilterChip(selected=imageChats,onClick={if(!loading && !imageChats){imageChats=true;entries=emptyList();nextOffset=0;load(reset=true,images=true)}},label={Text("ИЗОБРАЖЕНИЯ")},enabled=!loading)
+            }
+            Text(if(imageChats) "Недавние диалоги с заданиями изображений." else "Недавние диалоги с сохранёнными текстовыми ответами.",style=MaterialTheme.typography.bodySmall)
             if(error!=null) {
                 Text(error.orEmpty(),color=MaterialTheme.colorScheme.error)
                 TextButton(onClick={load(reset=true)},enabled=!loading){Text("ОБНОВИТЬ")}

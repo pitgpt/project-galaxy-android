@@ -82,6 +82,13 @@ def test_experience_api_exposes_only_authenticated_owner_outcomes(tmp_path):
         other = client.get(path, headers={"Authorization": "Bearer user-b-token"})
         assert other.status_code == 200
         assert other.json() == []
+        review = f"{path}/tasks/{outcome.task_id}/{outcome.revision}"
+        auth = {"Authorization": "Bearer user-a-token"}
+        pending = client.get(review, headers=auth)
+        assert pending.status_code == 200 and pending.headers["cache-control"] == "no-store"
+        assert pending.json() == {"experience": response.json()[0], "reflection": None}
+        assert client.get(review, headers={"Authorization":"Bearer user-b-token"}).status_code == 404
+        assert client.get(f"{path}/tasks/{outcome.task_id}/{outcome.revision+1}", headers=auth).status_code == 404
         reflection = f"{path}/{response.json()[0]['experience_id']}/reflection"
         assert client.get(reflection, headers={"Authorization": "Bearer user-a-token"}).status_code == 404
         assert client.post(reflection, headers={"Authorization": "Bearer user-b-token"}).status_code == 404
@@ -90,6 +97,9 @@ def test_experience_api_exposes_only_authenticated_owner_outcomes(tmp_path):
         assert first.json()["findings"] == ["missing_verification", "cause_unconfirmed"]
         second = client.post(reflection, headers={"Authorization": "Bearer user-a-token"})
         assert second.json() == first.json()
+        resolved=client.get(review,headers=auth)
+        assert resolved.json()=={"experience":response.json()[0],"reflection":first.json()}
+
 
 
 def test_goal_forbids_client_owned_identity_and_permissions():
@@ -182,12 +192,13 @@ def test_task_directory_is_paged_owner_only_and_does_not_expose_execution_grants
     base="/v1/lila/tasks"
     with TestClient(app) as client:
         assert client.get(base+"/directory").status_code==401
-        ids=set()
+        ids=set(); chats={}
         for title in ("Fixture A","Fixture B"):
+            conversation=str(uuid4())
             result=client.post(base,headers={**a,"Idempotency-Key":str(uuid4())},json={
-                "objective":title,"deliverables":["fixture"],"acceptance":["check"]})
+                "objective":title,"deliverables":["fixture"],"acceptance":["check"],"conversation_id":conversation})
             assert result.status_code==201
-            ids.add(result.json()["task_id"])
+            ids.add(result.json()["task_id"]);chats[result.json()["task_id"]]=conversation
         page=client.get(base+"/directory",headers=a,params={"limit":1})
         assert page.status_code==200 and page.headers["cache-control"]=="no-store"
         first=page.json();assert len(first["tasks"])==1
@@ -196,6 +207,31 @@ def test_task_directory_is_paged_owner_only_and_does_not_expose_execution_grants
         assert second["next_cursor"] is None
         rows=first["tasks"]+second["tasks"]
         assert {r["task_id"] for r in rows}==ids
+        assert {r["task_id"]:r["conversation_id"] for r in rows}==chats
         assert all(r["state"]=="created" and r["checkpoint_count"]==0 and r["plan_steps"]==0 for r in rows)
         assert all("grant" not in r and "lease_id" not in r and "goal" not in r for r in rows)
         assert client.get(base+"/directory",headers=b).json()=={"tasks":[],"next_cursor":None}
+
+
+def test_task_event_directory_preserves_owner_revisions_and_does_not_expose_execution_grants(tmp_path):
+    app = create_app(settings=make_settings(), authenticator=FakeAuthenticator(),
+        http_client=FakeHttpClient(),lila_store=SqliteLilaStore(tmp_path/"core.sqlite3",KEY))
+    a={"Authorization":"Bearer user-a-token"};b={"Authorization":"Bearer user-b-token"}
+    base="/v1/lila/tasks"
+    with TestClient(app) as client:
+        created=client.post(base,headers={**a,"Idempotency-Key":str(uuid4())},json={
+            "objective":"Event fixture","deliverables":["plan"],"acceptance":["check"]}).json()
+        task=f"{base}/{created['task_id']}"
+        assert client.post(task+"/cancel",headers=a,json={"revision":1}).status_code==200
+        route=task+"/event-directory"
+        assert client.get(route).status_code==401
+        assert client.get(route,headers=b).status_code==404
+        first=client.get(route,headers=a,params={"limit":1})
+        assert first.status_code==200 and first.headers["cache-control"]=="no-store"
+        page=first.json()
+        assert page["task_id"]==created["task_id"] and page["next_after"]==1
+        second=client.get(route,headers=a,params={"limit":1,"after":page["next_after"]}).json()
+        assert second["next_after"] is None
+        rows=page["events"]+second["events"]
+        assert [(x["revision"],x["state"]) for x in rows]==[(1,"created"),(2,"cancelled")]
+        assert all("grant" not in x and "lease_id" not in x and "goal" not in x for x in rows)

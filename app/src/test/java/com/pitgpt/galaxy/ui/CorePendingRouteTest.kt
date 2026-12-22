@@ -44,4 +44,20 @@ class CorePendingRouteTest {
         assertFalse(recovered.mayResend(first))
         assertTrue(recovered.confirms(LilaTurnResult("chat","answer","operator","model-default")))
     }
+    @Test fun changingLessonNeverResendsAnUnresolvedAttemptAndOldVersionMeansNoLesson(){
+        val scope="project-notes"
+        val attempt=CorePendingRoute.decode(CorePendingRoute.create(key,first,scope).encode())!!
+        assertFalse(attempt.encode().contains(scope))
+        assertTrue(attempt.mayResend(first,scope))
+        assertFalse(attempt.mayResend(first,"other"))
+        assertFalse(attempt.mayResend(first,null))
+        val unexpected=com.pitgpt.galaxy.data.remote.LilaLessonObservation(UUID.randomUUID().toString(),1,"other","single_line",true)
+        assertFalse(attempt.confirms(LilaTurnResult("chat","answer","cloud-a","model-x",lessonObservation=unexpected)))
+        assertTrue(attempt.confirms(LilaTurnResult("chat","answer","cloud-a","model-x",lessonObservation=unexpected.copy(scope=scope))))
+        val oldJson=org.json.JSONObject(CorePendingRoute.create(key,first).encode()).put("v",1).also{it.remove("lesson")}
+        val old=CorePendingRoute.decode(oldJson.toString())!!
+        assertTrue(old.mayResend(first))
+        assertFalse(old.mayResend(first,scope))
+    }
+
 }

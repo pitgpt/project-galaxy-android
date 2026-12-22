@@ -12,6 +12,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -33,6 +35,10 @@ import com.pitgpt.galaxy.data.remote.LilaModelSelection
 import com.pitgpt.galaxy.data.remote.LilaSharedMemoryClient
 import com.pitgpt.galaxy.data.remote.LilaCoreIdentityClient
 import com.pitgpt.galaxy.data.remote.LilaTaskDirectoryClient
+import com.pitgpt.galaxy.data.voice.OfflineReplySpeech
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.pitgpt.galaxy.data.remote.LilaTurnStatus
 import com.pitgpt.galaxy.data.remote.stableLilaConversationId
 import io.github.jan.supabase.auth.status.SessionStatus
@@ -86,11 +92,23 @@ internal fun CoreTextConversation(
     val mainConversationId=remember(ownerId,characterId){coreConversationId(ownerId,characterId)}
     var activeConversationId by remember(ownerId,characterId){mutableStateOf(mainConversationId)}
     val conversationId=activeConversationId
+    val currentOwnerState=rememberUpdatedState(isCurrentOwner)
+    val speech=remember(ownerId,conversationId){OfflineReplySpeech(context){currentOwnerState.value()}}
+    val lifecycleOwner=LocalLifecycleOwner.current
+    DisposableEffect(speech,lifecycleOwner){
+        val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_STOP)speech.stop()}
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose{lifecycleOwner.lifecycle.removeObserver(observer);speech.close()}
+    }
     var showDirectory by remember(ownerId,characterId){mutableStateOf(false)}
     var showTextProviders by remember(conversationId){mutableStateOf(false)}
     var showSharedMemory by remember(ownerId,characterId){mutableStateOf(false)}
     var showCoreIdentity by remember(ownerId,characterId,conversationId){mutableStateOf(false)}
-    var showCoreTasks by remember(ownerId,characterId){mutableStateOf(false)}
+    var showCoreTasks by remember(ownerId,characterId,conversationId){mutableStateOf(false)}
+    var showCoreLessons by remember(ownerId,conversationId){mutableStateOf(false)}
+    var selectedLessonScope by remember(ownerId,conversationId){mutableStateOf<String?>(null)}
+    var lessonOutcome by remember(ownerId,conversationId){mutableStateOf<String?>(null)}
+
     val provider = remember(tokenProvider, ownerId) {
         HttpLilaTurnProvider(BuildConfig.GALAXY_API_BASE_URL, tokenProvider)
     }
@@ -219,6 +237,13 @@ internal fun CoreTextConversation(
                 onBack={showDirectory=false})
         }
     }
+    if(showCoreLessons&&identityReady){
+        Dialog(onDismissRequest={showCoreLessons=false},properties=DialogProperties(usePlatformDefaultWidth=false,dismissOnBackPress=false,dismissOnClickOutside=false)){
+            val client=remember(coreCatalog){com.pitgpt.galaxy.data.remote.LilaChatLessonClient(coreCatalog)}
+            CoreChatLessonScreen(client,conversationId,messages.toList(),{currentOwnerMatches()},{showCoreLessons=false},
+                onAttach={lesson->if(currentOwnerMatches()&&lesson.status=="validated"){selectedLessonScope=lesson.scope;lessonOutcome=null;showCoreLessons=false}})
+        }
+    }
     if(showSharedMemory && identityReady) {
         Dialog(onDismissRequest={showSharedMemory=false},properties=DialogProperties(usePlatformDefaultWidth=false,dismissOnBackPress=false,dismissOnClickOutside=false)) {
             val memoryClient=remember(coreCatalog){LilaSharedMemoryClient(coreCatalog)}
@@ -234,7 +259,7 @@ internal fun CoreTextConversation(
     if(showCoreTasks && identityReady && currentOwnerMatches()) {
         Dialog(onDismissRequest={showCoreTasks=false},properties=DialogProperties(usePlatformDefaultWidth=false)) {
             val tasksClient=remember(coreCatalog){LilaTaskDirectoryClient(coreCatalog)}
-            CoreTaskDirectoryScreen(tasksClient,{currentOwnerMatches()},{showCoreTasks=false})
+            CoreTaskDirectoryScreen(tasksClient,ownerId,conversationId,{currentOwnerMatches()},{showCoreTasks=false})
         }
     }
     if(showTextProviders && identityReady) {
@@ -252,17 +277,35 @@ internal fun CoreTextConversation(
         isLoading = loading,
         loadError = loadError,
         onRetryLoad = { reload += 1 },
-        onBack = onBack,
+        onBack = {speech.stop();onBack()},
         inputAllowed = identityReady && routeReady && !loading && loadError == null,
         statusLabel = displayModel?.let { "Ответила: $it" } ?: "ТЕКСТОВЫЙ ДИАЛОГ · LILA CORE",
         configuredModelLabel = configuredModel,
         modelLoadWarning=routeWarning, onRetryModelLoad={reload++},
-        openCoreChats={if(identityReady && currentOwnerMatches())showDirectory=true},
-        newCoreChat={if(identityReady && currentOwnerMatches())activeConversationId=UUID.randomUUID().toString()},
-        openCoreModels={if(identityReady && currentOwnerMatches())showTextProviders=true},
-        openCoreMemory={if(identityReady && currentOwnerMatches())showSharedMemory=true},
-        openCoreIdentity={if(identityReady && currentOwnerMatches())showCoreIdentity=true},
-        openCoreTasks={if(identityReady && currentOwnerMatches())showCoreTasks=true},
+        openCoreChats={if(identityReady && currentOwnerMatches()){speech.stop();showDirectory=true}},
+        newCoreChat={if(identityReady && currentOwnerMatches()){speech.stop();activeConversationId=UUID.randomUUID().toString()}},
+        openCoreModels={if(identityReady && currentOwnerMatches()){speech.stop();showTextProviders=true}},
+        openCoreMemory={if(identityReady && currentOwnerMatches()){speech.stop();showSharedMemory=true}},
+        openCoreIdentity={if(identityReady && currentOwnerMatches()){speech.stop();showCoreIdentity=true}},
+        openCoreTasks={if(identityReady && currentOwnerMatches()){speech.stop();showCoreTasks=true}},
+        openCoreLessons={if(identityReady&&currentOwnerMatches()){speech.stop();showCoreLessons=true}},
+        attachedLessonScope=selectedLessonScope,lessonOutcome=lessonOutcome,
+        onClearLesson={selectedLessonScope=null},
+
+        onCoreFeedback={message,helpful->
+            if(!identityReady||!currentOwnerMatches()||messages.none{it==message})throw GalaxyApiException(401,"Сеанс или сообщение изменились.")
+            com.pitgpt.galaxy.data.remote.LilaChatFeedbackClient(coreCatalog).record(conversationId,message,helpful,confirmed=true)
+        },
+        onCoreCorrection={assistant,correction->
+            if(!identityReady||!currentOwnerMatches()||messages.none{it==assistant}||messages.none{it==correction})
+                throw GalaxyApiException(401,"Сеанс или сообщение изменились.")
+            com.pitgpt.galaxy.data.remote.LilaChatFeedbackClient(coreCatalog).recordCorrection(conversationId,assistant,correction,confirmed=true)
+        },
+        onSpeakCoreReply={message->if(identityReady&&currentOwnerMatches()&&message.role==MessageRole.CHARACTER)speech.play(message.id,message.content)},
+        speakingReplyId=speech.playingId,
+        speechStatus=speech.status,
+        isCoreVoiceOwner={identityReady&&currentOwnerMatches()},
+        onBeforeCoreDictation={speech.stop()},
         emptyStateText = "Отправь первое сообщение. История этого диалога хранится в Lila Core.",
         imageEntries=if(identityReady) images else emptyList(),
         imageJobs=if(identityReady) imageJobs else emptyList(),
@@ -281,22 +324,23 @@ internal fun CoreTextConversation(
             if (!identityReady || !currentOwnerMatches()) throw GalaxyApiException(401, "Сеанс Galaxy изменился. Войди снова.")
             if(!routeReady) throw GalaxyApiException(409,"Сначала подтверди выбранную модель. Запрос не отправлен.")
             val route=expectedRoute
+            val lessonScope=selectedLessonScope
             val fingerprint = coreDigest("$conversationId\u0000$text")
             val previous = attempts.getString(fingerprint, null)
             val attempt=if(previous!=null) CorePendingRoute.decode(previous)
                 ?: throw GalaxyApiException(null,"Сохранённая попытка повреждена. Новый запрос не отправлен.")
-            else CorePendingRoute.create(UUID.randomUUID().toString(),route)
+            else CorePendingRoute.create(UUID.randomUUID().toString(),route,lessonScope)
             val encoded=attempt.encode()
             if(previous==null && !attempts.edit().putString(fingerprint,encoded).commit())
                 throw GalaxyApiException(null,"Не удалось сохранить идентификатор и маршрут отправки. Запрос не отправлен.")
             val requestId=attempt.key
-            val result=if(previous!=null && !attempt.mayResend(route)) {
+            val result=if(previous!=null && !attempt.mayResend(route,lessonScope)) {
                 val receipt=provider.getTurnStatus(conversationId,requestId)
                 val recovered=receipt?.result
                 if(receipt?.status==LilaTurnStatus.COMPLETED && recovered!=null && attempt.confirms(recovered)) recovered
-                else throw GalaxyApiException(409,"Исход прошлой попытки не подтверждён для нового выбора. Запрос не повторён; верни прежнюю модель или проверь историю.")
+                else throw GalaxyApiException(409,"Исход прошлой попытки не подтверждён для нового выбора. Запрос не повторён; верни прежнюю модель и выбранный урок или проверь историю.")
             } else try {
-                provider.sendTurn(conversationId,text,requestId,expectedRoute=route)
+                provider.sendTurn(conversationId,text,requestId,expectedRoute=route,lessonScope=lessonScope)
             } catch(error:GalaxyApiException) {
                 // Only a new request with a proven pre-send refusal can discard its key.
                 // A retry might refer to an older accepted operation; retain it.
@@ -308,6 +352,11 @@ internal fun CoreTextConversation(
             if(!attempt.confirms(result))
                 throw GalaxyApiException(null,"Core не подтвердил точный маршрут ответа. Исходный ключ сохранён.")
             if (currentOwnerMatches()) {
+                lessonOutcome=result.lessonObservation?.let{observation->
+                    "Урок ${observation.scope}, ревизия ${observation.revision}: "+
+                        if(observation.matched)"формат подтверждён" else "формат не соблюдён"
+                } ?: if(lessonScope!=null)"Core не подтвердил применение урока." else null
+                selectedLessonScope=null
                 val timestamp = System.currentTimeMillis()
                 if (messages.none { it.id == "$requestId:assistant" }) {
                     messages.add(ConversationMessage("$requestId:user", characterId, MessageRole.USER, text, timestamp))

@@ -493,6 +493,41 @@ class LilaClient:
         path = _task_path(task_id)
         return _task_snapshot(self._read_json(self._api_request("GET", path)), task_id)
 
+    def read_task_review(self, task: dict) -> dict:
+        task_id=str(uuid.UUID(task["task_id"])); revision=task["revision"]; state=task["state"]
+        if type(revision) is not int or revision<1 or state not in {
+                "completed","failed","cancelled","interrupted","outcome_unknown"}:
+            raise ValueError("Для этой ревизии нет итогового опыта.")
+        value=self._read_json(self._api_request("GET",f"/v1/lila/experiences/tasks/{task_id}/{revision}"))
+        try:
+            exp=value["experience"]; reflection=value["reflection"]
+            if not (exp["source_id"]==task_id and exp["source_revision"]==revision): raise ValueError("invalid review")
+            if not (exp["state"]==state and exp["identity_revision"]==task["identity_revision"]): raise ValueError("invalid review")
+            if not (exp["protocol_version"]==1 and str(uuid.UUID(exp["experience_id"]))==exp["experience_id"]): raise ValueError("invalid review")
+            assessment=exp["assessment"]; checks=exp["checks"]
+            if not (assessment in {"verified","discrepancy","inconclusive"}): raise ValueError("invalid review")
+            if not (isinstance(checks,list) and len(checks)<=8): raise ValueError("invalid review")
+            indices=[]
+            for check in checks:
+                index=check["criterion_index"]
+                if not (type(index) is int and 0<=index<=7 and index not in indices): raise ValueError("invalid review")
+                indices.append(index)
+                if not (isinstance(check["check"],str) and check["check"].isprintable() and 1<=len(check["check"])<=80): raise ValueError("invalid review")
+                if not (check["assessment"] in {"satisfied","mismatch","not_observed"}): raise ValueError("invalid review")
+            mismatches=[check["criterion_index"] for check in checks if check["assessment"]=="mismatch"]
+            if not (assessment!="verified" or (state=="completed" and all(c["assessment"]=="satisfied" for c in checks))): raise ValueError("invalid review")
+            if not (assessment!="discrepancy" or mismatches): raise ValueError("invalid review")
+            if reflection is not None:
+                if not (reflection["experience_id"]==exp["experience_id"] and reflection["protocol_version"]==1): raise ValueError("invalid review")
+                status=reflection["status"]
+                if not (status in {"completed","cancelled"}): raise ValueError("invalid review")
+                expected=[] if status=="cancelled" else ["verified_outcome"] if assessment=="verified" else (
+                    ["criterion_mismatch","cause_unconfirmed"] if mismatches else ["missing_verification","cause_unconfirmed"])
+                if not (reflection["findings"]==expected and reflection["mismatch_criteria"]==([] if status=="cancelled" else mismatches)): raise ValueError("invalid review")
+        except (AssertionError, KeyError, TypeError, ValueError, AttributeError):
+            raise LilaApiError(None,"Core не подтвердил опыт указанной ревизии.") from None
+        return value
+
     def list_task_events(self, task_id: str, *, after: int = 0) -> list[dict]:
         return self._task_page(f"{_task_path(task_id)}/events?after={int(after)}&limit={TASK_PAGE_SIZE}", task_id)
 
@@ -695,11 +730,12 @@ class LilaClient:
         path = "/v1/lila/conversations/" + urllib.parse.quote(conversation_id, safe="") + "/model"
         return self._read_json(self._api_request("PUT", path, {"provider_id": provider_id, "model_id": model_id}))
 
-    def list_conversations(self, *, limit:int=30,offset:int=0) -> dict:
+    def list_conversations(self, *, limit:int=30,offset:int=0,image_chats:bool=False) -> dict:
         if type(limit) is not int or type(offset) is not int or not 1<=limit<=50 or not 0<=offset<=10_000:
             raise ValueError("Некорректная страница списка чатов.")
         query=urllib.parse.urlencode({"limit":limit,"offset":offset})
-        value=self._read_json(self._api_request("GET","/v1/lila/conversations?"+query),opener=self._image_opener)
+        path="/v1/lila/image-conversations" if image_chats else "/v1/lila/conversations"
+        value=self._read_json(self._api_request("GET",path+"?"+query),opener=self._image_opener)
         rows=value.get("conversations")
         following=value.get("next_offset")
         if (set(value)!={"conversations","next_offset"} or not isinstance(rows,list) or len(rows)>limit
@@ -803,7 +839,7 @@ class LilaClient:
             raise LilaApiError(None, "Core не подтвердил точный исход сохранённой попытки.")
         return result
 
-    def search_memories(self, query: str, limit: int = 8, *, state: str | None = None) -> list[dict]:
+    def search_memories(self, query: str, limit: int = 8, *, state: str | None = None, kind:str|None=None, layer:str|None=None, valid_at_ms:int|None=None) -> list[dict]:
         value = query.strip()
         if not value or len(value) > 512 or not 1 <= limit <= 20:
             raise ValueError("Введи запрос от 1 до 512 символов.")
@@ -811,17 +847,39 @@ class LilaClient:
         if state is not None:
             self._validate_memory_state(state)
             filters["state"] = state
+        if kind is not None:
+            if kind not in {"fact","hypothesis","preference","instruction","observation"}:raise ValueError("Некорректный тип памяти.")
+            filters["kind"]=kind
+        if layer is not None:
+            if layer not in {"working","episodic","semantic","autobiographical","procedural","index","archival"}:raise ValueError("Некорректный слой памяти.")
+            filters["layer"]=layer
+        if valid_at_ms is not None:
+            if type(valid_at_ms) is not int or valid_at_ms<0:raise ValueError("Некорректная дата.")
+            filters["valid_at_ms"]=valid_at_ms
         path = "/v1/lila/memories/search?" + urllib.parse.urlencode(filters)
         payload = self._read_json(self._api_request("GET", path))
         memories = payload.get("memories")
         if not isinstance(memories, list) or len(memories) > 20:
             raise LilaApiError(None, "Core вернул некорректный список воспоминаний.")
-        return [
+        selected=[
             item for item in memories
             if isinstance(item, dict) and isinstance(item.get("memory_id"), str)
             and isinstance(item.get("content"), str)
             and (state is None or item.get("state", "active") == state)
         ]
+        for item in selected:
+            metadata=item.get("metadata") or {}
+            try:
+                if not isinstance(metadata,dict):raise ValueError()
+                if kind is not None and metadata.get("kind")!=kind or layer is not None and metadata.get("layer")!=layer:raise ValueError()
+                start,end=metadata.get("valid_from_ms"),metadata.get("valid_until_ms")
+                for boundary in (start,end):
+                    if boundary is not None and (type(boundary) is not int or boundary<0):raise ValueError()
+                if start is not None and end is not None and start>=end:raise ValueError()
+                if valid_at_ms is not None and (start is not None and valid_at_ms<start or end is not None and valid_at_ms>=end):raise ValueError()
+            except (TypeError,ValueError):
+                raise LilaApiError(None,"Core вернул память вне выбранных фильтров.") from None
+        return selected
 
     @staticmethod
     def _memory_path(memory_id: str) -> str:
@@ -936,6 +994,26 @@ class LilaClient:
         data = self._read_json(request)
         if data.get("memory_id") != memory_id or data.get("saved") is not True:
             raise LilaApiError(None, "Core не подтвердил исправление воспоминания.")
+
+    def resolve_memory_dispute(self,keep_id:str,reject_id:str,keep_marker:str,reject_marker:str,*,confirmed:bool=False) -> dict:
+        if not confirmed or keep_id==reject_id or any(not isinstance(marker,str) or re.fullmatch(r"[a-f0-9]{64}",marker) is None
+            for marker in (keep_marker,reject_marker)):
+            raise ValueError("Подтверди обе точные версии связанных спорных воспоминаний.")
+        body={"keep_memory_id":keep_id,"reject_memory_id":reject_id,"keep_edit_token":keep_marker,"reject_edit_token":reject_marker}
+        result=self._read_json(self._api_request("POST","/v1/lila/memory/resolve-dispute",body))
+        kept,rejected=result.get("kept"),result.get("superseded")
+        if (not isinstance(kept,dict) or not isinstance(rejected,dict)
+            or kept.get("memory_id")!=keep_id or kept.get("state")!="active"
+            or rejected.get("memory_id")!=reject_id or rejected.get("state")!="superseded"):
+            raise LilaApiError(None,"Core не подтвердил решение обеих записей. Обнови их.")
+        return result
+
+    def forget_guarded_memory(self,memory_id:str,marker:str,*,confirmed:bool=False) -> None:
+        if not confirmed or not isinstance(marker,str) or re.fullmatch(r"[a-f0-9]{64}",marker) is None:
+            raise ValueError("Подтверди точную версию воспоминания.")
+        result=self._read_json(self._api_request("POST",self._memory_path(memory_id)+"/forget",{"edit_token":marker}))
+        if result.get("memory_id")!=memory_id or result.get("deleted") is not True:
+            raise LilaApiError(None,"Core не подтвердил удаление из памяти. Обнови поиск.")
 
     def delete_memory(self, memory_id: str) -> bool:
         payload = self._read_json(self._api_request("DELETE", self._memory_path(memory_id)))

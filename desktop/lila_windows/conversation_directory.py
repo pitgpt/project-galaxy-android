@@ -16,7 +16,9 @@ class ConversationDirectoryWindow(tk.Toplevel):
         self.scope,self.current,self.main_chat,self.on_open=scope,current,main_chat,on_open
         self.title("Диалоги Lila Core");self.geometry("640x450");self.transient(parent);self.grab_set()
         self.events=queue.Queue();self.rows={};self.offset=0;self.busy=False
-        ttk.Label(self,text="Недавние текстовые диалоги этой учётной записи").pack(padx=12,pady=8,anchor="w")
+        self.image_chats=tk.BooleanVar(value=False)
+        self.mode_button=ttk.Checkbutton(self,text="Диалоги с заданиями изображений",variable=self.image_chats,command=self._refresh)
+        self.mode_button.pack(padx=12,pady=8,anchor="w")
         self.list=ttk.Treeview(self,columns=("time",),selectmode="browse",height=11)
         self.list.heading("#0",text="Диалог");self.list.heading("time",text="Последняя активность")
         self.list.column("#0",width=270);self.list.column("time",width=270)
@@ -42,10 +44,12 @@ class ConversationDirectoryWindow(tk.Toplevel):
     def _more(self):
         if self.busy or self.offset is None or not self._active():return
         offset=self.offset
+        images=self.image_chats.get()
+        self.mode_button.configure(state="disabled")
         self.busy=True;self.more_button.configure(state="disabled");self.refresh_button.configure(state="disabled")
         self.status.set("Читаю список Core…")
         def read():
-            try:self.events.put((self.scope.client.list_conversations(offset=offset),None))
+            try:self.events.put((self.scope.client.list_conversations(offset=offset,image_chats=images),None))
             except LilaApiError as e:self.events.put((None,e.detail))
             except Exception:self.events.put((None,"Не удалось получить список диалогов."))
         threading.Thread(target=read,daemon=True).start()
@@ -62,7 +66,7 @@ class ConversationDirectoryWindow(tk.Toplevel):
         if not self._active():self.destroy();return
         try:value,error=self.events.get_nowait()
         except queue.Empty:self.after(75,self._drain);return
-        self.busy=False;self.refresh_button.configure(state="normal")
+        self.busy=False;self.refresh_button.configure(state="normal");self.mode_button.configure(state="normal")
         if error:
             self.status.set(error)
         else:
@@ -75,6 +79,6 @@ class ConversationDirectoryWindow(tk.Toplevel):
                 name="Основной чат" if identifier==self.main_chat else "Чат "+identifier[:12]
                 self.list.insert("","end",iid=key,text=name,values=(stamp,))
             self.offset=value["next_offset"]
-            self.status.set(f"Диалогов: {len(self.rows)}. Список включает чаты с сохранённым текстовым ответом.")
+            self.status.set(f"Диалогов: {len(self.rows)}. " + ("Чаты с заданиями изображений." if self.image_chats.get() else "Чаты с сохранённым текстовым ответом."))
         self.more_button.configure(state="normal" if self.offset is not None else "disabled")
         self.after(75,self._drain)

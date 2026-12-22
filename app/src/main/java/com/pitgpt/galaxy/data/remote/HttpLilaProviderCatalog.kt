@@ -124,9 +124,10 @@ class HttpLilaProviderCatalog(
             throw GalaxyApiException(409,"Core не подтвердил текущую учётную запись и диалог.")
     }
 
-    suspend fun listConversations(limit:Int=30,offset:Int=0):LilaConversationDirectoryPage {
+    suspend fun listConversations(limit:Int=30,offset:Int=0,imageChats:Boolean=false):LilaConversationDirectoryPage {
         require(limit in 1..50 && offset in 0..10_000)
-        val payload=requestJson("GET","/v1/lila/conversations?limit=$limit&offset=$offset",maxResponseBytes=32768)
+        val path=if(imageChats) "/v1/lila/image-conversations" else "/v1/lila/conversations"
+        val payload=requestJson("GET","$path?limit=$limit&offset=$offset",maxResponseBytes=32768)
         fun invalid():Nothing=throw GalaxyApiException(null,"Core вернул некорректный список диалогов.")
         if(payload.keys().asSequence().toSet()!=setOf("conversations","next_offset")) invalid()
         val rows=payload.optJSONArray("conversations") ?: invalid()

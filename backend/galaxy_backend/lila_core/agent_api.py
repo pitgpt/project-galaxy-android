@@ -24,6 +24,7 @@ class TaskDirectorySummary(AgentContract):
     state: TaskState
     objective: str = Field(min_length=1,max_length=2048)
     autonomy: Literal["A0","A1","A2"]
+    conversation_id: str | None = Field(default=None,max_length=128)
     checkpoint_count: int = Field(ge=0,le=16)
     plan_steps: int = Field(ge=0,le=16)
     active_step: str | None = None
@@ -33,6 +34,26 @@ class TaskDirectorySummary(AgentContract):
 class TaskDirectoryPage(AgentContract):
     tasks: list[TaskDirectorySummary] = Field(max_length=50)
     next_cursor: UUID | None = None
+
+
+class TaskEventSummary(AgentContract):
+    revision: int = Field(ge=1)
+    recorded_at_ms: int = Field(ge=0)
+    state: TaskState
+    active_step: str | None = None
+    checkpoint_count: int = Field(ge=0,le=16)
+    error_code: str | None = None
+
+
+class TaskEventPage(AgentContract):
+    task_id: UUID
+    events: list[TaskEventSummary] = Field(max_length=50)
+    next_after: int | None = Field(default=None,ge=1)
+
+
+class TaskExecutionOptions(AgentContract):
+    workspaces: list[str] = Field(max_length=8)
+    checks: list[str] = Field(max_length=32)
 
 
 class TaskRevisionRequest(AgentContract):
@@ -102,6 +123,18 @@ def task_router(current_user: Callable) -> APIRouter:
             for check in contract.verification
         })
 
+    @router.get("/execution-options",response_model=TaskExecutionOptions)
+    async def execution_options(request:Request,response:Response,owner:Owner,store:Store):
+        runtime=require_runtime(request,owner)
+        # Android's executable task form creates A1 only. Match the planner's
+        # A1 capability restriction instead of advertising A2-only checks.
+        response.headers["Cache-Control"]="no-store"
+        return TaskExecutionOptions(workspaces=sorted(runtime.execution.roots[owner]),checks=sorted({
+            check for contract in TOOL_CONTRACTS.values()
+            if contract.capability=="workspace.read"
+            for check in contract.verification
+        }))
+
     @router.post("", response_model=TaskView, status_code=201)
     async def create_task(
         request: Request, goal: AgentGoal, owner: Owner, store: Store,
@@ -136,7 +169,7 @@ def task_router(current_user: Callable) -> APIRouter:
         return TaskDirectoryPage(tasks=[
             TaskDirectorySummary(task_id=row.task_id,revision=row.revision,identity_revision=row.identity_revision,
                 recorded_at_ms=row.recorded_at_ms,state=row.state,objective=row.goal.objective,
-                autonomy=row.goal.autonomy,checkpoint_count=len(row.checkpoints),
+                autonomy=row.goal.autonomy,conversation_id=row.goal.conversation_id,checkpoint_count=len(row.checkpoints),
                 plan_steps=len(row.plan.steps) if row.plan is not None else 0,
                 active_step=row.active_step,error_code=row.error_code)
             for row in shown],next_cursor=shown[-1].task_id if len(rows)>limit else None)
@@ -156,6 +189,21 @@ def task_router(current_user: Callable) -> APIRouter:
     ):
         await inspect_task(task_id, owner, store)
         return await store.list_agent_task_events(owner, task_id, after=after, limit=limit)
+
+    @router.get("/{task_id}/event-directory", response_model=TaskEventPage)
+    async def task_event_directory(
+        task_id: UUID, owner: Owner, store: Store, response: Response,
+        after: Annotated[int, Query(ge=0,le=2**63-1)] = 0,
+        limit: Annotated[int, Query(ge=1,le=50)] = 25,
+    ):
+        await inspect_task(task_id,owner,store)
+        rows=await store.list_agent_task_events(owner,task_id,after=after,limit=limit+1)
+        shown=rows[:limit]
+        response.headers["Cache-Control"]="no-store"
+        return TaskEventPage(task_id=task_id,events=[
+            TaskEventSummary(revision=row.revision,recorded_at_ms=row.recorded_at_ms,state=row.state,
+                active_step=row.active_step,checkpoint_count=len(row.checkpoints),error_code=row.error_code)
+            for row in shown],next_after=shown[-1].revision if len(rows)>limit else None)
 
     @router.post("/{task_id}/cancel", response_model=TaskView)
     async def cancel_task(task_id: UUID, change: TaskRevisionRequest, owner: Owner, store: Store):

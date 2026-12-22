@@ -13,6 +13,8 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 
+data class LilaLessonObservation(val lessonId:String,val revision:Long,val scope:String,val format:String,val matched:Boolean)
+
 data class LilaTurnResult(
     val conversationId: String,
     val text: String,
@@ -21,7 +23,8 @@ data class LilaTurnResult(
     val fallbackUsed: Boolean = false,
     val fallbackFromProviderId: String? = null,
     val fallbackFromModelId: String? = null,
-    val fallbackReason: String? = null
+    val fallbackReason: String? = null,
+    val lessonObservation:LilaLessonObservation?=null
 ) {
     val displayModel: String
         get() = listOfNotNull(providerId, modelId)
@@ -122,7 +125,7 @@ class HttpLilaTurnProvider(
     }
 
     suspend fun sendTurn(conversationId: String, message: String, idempotencyKey: String,
-                         expectedRoute: LilaModelSelection? = null): LilaTurnResult =
+                         expectedRoute: LilaModelSelection? = null, lessonScope:String?=null): LilaTurnResult =
         withContext(Dispatchers.IO) {
             require(conversationId.isNotBlank() && conversationId.length <= 128)
             require(message.isNotBlank() && message.length <= 12_000)
@@ -130,6 +133,9 @@ class HttpLilaTurnProvider(
             if (expectedRoute != null && (!safeRouteId(expectedRoute.providerId,64) || !safeRouteId(expectedRoute.modelId,256))) {
                 throw GalaxyApiException(422,"Некорректный выбор модели. Запрос не отправлен.",requestNotSent=true)
             }
+
+            if(lessonScope!=null&&!Regex("[a-zA-Z0-9._-]{1,96}").matches(lessonScope))
+                throw GalaxyApiException(422,"Некорректная область урока. Запрос не отправлен.",requestNotSent=true)
 
             configurationError?.let { error ->
                 throw GalaxyApiException(null, error)
@@ -178,6 +184,7 @@ class HttpLilaTurnProvider(
                     .put("message", message)
                 if(expectedRoute!=null) body.put("expected_route",JSONObject()
                     .put("provider_id",expectedRoute.providerId).put("model_id",expectedRoute.modelId))
+                if(lessonScope!=null)body.put("lesson_scope",lessonScope)
                 requestBytes = body.toString().toByteArray(Charsets.UTF_8)
                 connection.setFixedLengthStreamingMode(requestBytes.size)
                 connection.executeCancellable {
@@ -216,7 +223,7 @@ class HttpLilaTurnProvider(
                             conversationId, idempotencyKey, token
                         )
                         if (reconciliation?.status == LilaTurnStatus.COMPLETED) {
-                            return@withContext confirmExpectedRoute(reconciliation.result!!,expectedRoute)
+                            return@withContext confirmExpectedRoute(reconciliation.result!!,expectedRoute,lessonScope)
                         }
                         if (reconciliation.hasUnresolvedOutcome()) {
                             throw GalaxyApiException(status, OUTCOME_UNKNOWN_MESSAGE)
@@ -252,15 +259,16 @@ class HttpLilaTurnProvider(
                     fallbackUsed = fallback.used,
                     fallbackFromProviderId = fallback.fromProviderId,
                     fallbackFromModelId = fallback.fromModelId,
-                    fallbackReason = fallback.reason
-                ),expectedRoute)
+                    fallbackReason = fallback.reason,
+                    lessonObservation=parseLessonObservation(payload)
+                ),expectedRoute,lessonScope)
             } catch (exception: GalaxyApiException) {
                 if (requestMayHaveReachedCore && exception.httpStatus == null) {
                     val reconciliation = reconcileTurnResultBlocking(
                         conversationId, idempotencyKey, token
                     )
                     if (reconciliation?.status == LilaTurnStatus.COMPLETED) {
-                        return@withContext confirmExpectedRoute(reconciliation.result!!,expectedRoute)
+                        return@withContext confirmExpectedRoute(reconciliation.result!!,expectedRoute,lessonScope)
                     }
                     if (reconciliation.hasUnresolvedOutcome()) {
                         throw GalaxyApiException(null, OUTCOME_UNKNOWN_MESSAGE)
@@ -275,7 +283,7 @@ class HttpLilaTurnProvider(
                         conversationId, idempotencyKey, token
                     )
                     if (reconciliation?.status == LilaTurnStatus.COMPLETED) {
-                        return@withContext confirmExpectedRoute(reconciliation.result!!,expectedRoute)
+                        return@withContext confirmExpectedRoute(reconciliation.result!!,expectedRoute,lessonScope)
                     }
                     if (reconciliation.hasUnresolvedOutcome()) {
                         throw GalaxyApiException(null, OUTCOME_UNKNOWN_MESSAGE)
@@ -291,10 +299,26 @@ class HttpLilaTurnProvider(
     private fun safeRouteId(value:String,max:Int):Boolean =
         value.isNotBlank() && value.length<=max && value.none{it.isISOControl()}
 
-    private fun confirmExpectedRoute(result:LilaTurnResult,expected:LilaModelSelection?):LilaTurnResult {
+    private fun confirmExpectedRoute(result:LilaTurnResult,expected:LilaModelSelection?,lessonScope:String?):LilaTurnResult {
+        if(result.lessonObservation!=null&&result.lessonObservation.scope!=lessonScope)
+            throw GalaxyApiException(null,"Core вернул наблюдение другого урока. Исходный ключ сохранён.")
         if(expected!=null && (result.providerId!=expected.providerId || result.modelId!=expected.modelId || result.fallbackUsed))
             throw GalaxyApiException(null,"Core не подтвердил точный маршрут ответа. Исходный ключ запроса сохранён.")
         return result
+    }
+
+    private fun parseLessonObservation(payload:JSONObject):LilaLessonObservation? {
+        if(!payload.has("chat_lesson_observation")||payload.isNull("chat_lesson_observation"))return null
+        fun invalid():Nothing=throw GalaxyApiException(null,"Core вернул некорректное наблюдение урока.")
+        val row=payload.optJSONObject("chat_lesson_observation") ?: invalid()
+        val id=row.opt("lesson_id") as? String ?: invalid()
+        if(!runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false))invalid()
+        val rev=when(val value=row.opt("revision")){is Int->value.toLong();is Long->value;else->invalid()}
+        val scope=row.opt("scope") as? String ?: invalid()
+        val format=row.opt("response_format") as? String ?: invalid()
+        val matched=row.opt("observed_matches_format") as? Boolean ?: invalid()
+        if(rev<1||!Regex("[a-zA-Z0-9._-]{1,96}").matches(scope)||format !in setOf("single_line","bullet_list"))invalid()
+        return LilaLessonObservation(id,rev,scope,format,matched)
     }
 
     private suspend fun requireExpectedRouteCapability(token:String) {
@@ -414,7 +438,8 @@ class HttpLilaTurnProvider(
                             fallbackUsed = fallback.used,
                             fallbackFromProviderId = fallback.fromProviderId,
                             fallbackFromModelId = fallback.fromModelId,
-                            fallbackReason = fallback.reason
+                            fallbackReason = fallback.reason,
+                            lessonObservation=parseLessonObservation(response)
                         )
                     )
                 }

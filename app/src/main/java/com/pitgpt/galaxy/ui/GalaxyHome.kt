@@ -1,5 +1,7 @@
 package com.pitgpt.galaxy.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -32,11 +34,19 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.pitgpt.galaxy.data.voice.OfflineDictation
+import com.pitgpt.galaxy.data.voice.appendDictation
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -478,6 +488,17 @@ internal fun ConversationScreen(
     openCoreMemory: (() -> Unit)? = null,
     openCoreIdentity: (() -> Unit)? = null,
     openCoreTasks: (() -> Unit)? = null,
+    openCoreLessons: (() -> Unit)? = null,
+    attachedLessonScope:String?=null,
+    lessonOutcome:String?=null,
+    onClearLesson:(()->Unit)?=null,
+    onSpeakCoreReply: ((ConversationMessage) -> Unit)? = null,
+    onCoreFeedback: (suspend (ConversationMessage,Boolean) -> Unit)? = null,
+    onCoreCorrection: (suspend (ConversationMessage,ConversationMessage) -> Unit)? = null,
+    speakingReplyId: String? = null,
+    speechStatus: String? = null,
+    isCoreVoiceOwner: (() -> Boolean)? = null,
+    onBeforeCoreDictation: (() -> Unit)? = null,
     emptyStateText: String = "Здесь можно записывать сообщения. Они сохраняются на телефоне и останутся после перезапуска приложения. Ответы AI появятся после подключения модели.",
     imageEntries: List<StoredGeneratedImage> = emptyList(),
     imageJobs: List<LilaImageHistoryJob> = emptyList(),
@@ -493,6 +514,41 @@ internal fun ConversationScreen(
 ) {
     var draft by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
+    val feedbackScope=rememberCoroutineScope()
+    val feedbackPending=remember{mutableStateMapOf<String,Boolean>()}
+    val feedbackResult=remember{mutableStateMapOf<String,String>()}
+    var correctionSource by remember{mutableStateOf<ConversationMessage?>(null)}
+    var correctionChosen by remember{mutableStateOf<ConversationMessage?>(null)}
+
+    val voiceContext=LocalContext.current.applicationContext
+    val voiceOwner=rememberUpdatedState(isCoreVoiceOwner)
+    val beforeDictation=rememberUpdatedState(onBeforeCoreDictation)
+    var dictationOverflow by remember{mutableStateOf(false)}
+    val dictation=remember(isCoreVoiceOwner!=null){
+        if(isCoreVoiceOwner==null)null else OfflineDictation(voiceContext,
+            isCurrentOwner={voiceOwner.value?.invoke()==true},
+            onTranscript={text->
+                if(voiceOwner.value?.invoke()==true){
+                    val updated=appendDictation(draft,text)
+                    if(updated==null)dictationOverflow=true else{draft=updated;dictationOverflow=false}
+                }
+            })
+    }
+    val voiceLifecycle=LocalLifecycleOwner.current
+    var permissionRequested by remember{mutableStateOf(false)}
+    val microphonePermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){granted->
+        if(permissionRequested&&voiceOwner.value?.invoke()==true){
+            if(granted){beforeDictation.value?.invoke();dictation?.start()}else dictation?.permissionDenied()
+        }
+        permissionRequested=false
+    }
+    DisposableEffect(dictation,voiceLifecycle){
+        val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_STOP){
+            permissionRequested=false;dictation?.cancel()
+        }}
+        voiceLifecycle.lifecycle.addObserver(observer)
+        onDispose{permissionRequested=false;voiceLifecycle.lifecycle.removeObserver(observer);dictation?.close()}
+    }
     var sendError by remember { mutableStateOf<String?>(null) }
     val sendScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -501,6 +557,7 @@ internal fun ConversationScreen(
     fun submitDraft() {
         val value = draft.trim()
         if (value.isEmpty() || isSending || !inputAllowed) return
+        dictation?.cancel()
         isSending = true
         sendScope.launch {
             sendError = null
@@ -528,7 +585,7 @@ internal fun ConversationScreen(
     ) {
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onBack, enabled=!imageSubmitting) { Text("‹  НАЗАД", color = Ice) }
+                TextButton(onClick = {dictation?.cancel();onBack()}, enabled=!imageSubmitting) { Text("‹  НАЗАД", color = Ice) }
                 Spacer(Modifier.weight(1f))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(characterName, color = Color.White, fontSize = 18.sp,
@@ -542,24 +599,25 @@ internal fun ConversationScreen(
             }
             if(openCoreChats!=null || newCoreChat!=null || openCoreModels!=null || openCoreMemory!=null) {
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                    if(openCoreChats!=null) TextButton(onClick=openCoreChats,enabled=!isSending&&!imageSubmitting){Text("ЧАТЫ",color=Ice)}
-                    if(newCoreChat!=null) TextButton(onClick=newCoreChat,enabled=!isSending&&!imageSubmitting){Text("НОВЫЙ",color=Ice)}
-                    if(openCoreModels!=null) TextButton(onClick=openCoreModels,enabled=!isSending&&!imageSubmitting){Text("МОДЕЛЬ",color=Ice)}
-                    if(openCoreMemory!=null) TextButton(onClick=openCoreMemory,enabled=!isSending&&!imageSubmitting){Text("ПАМЯТЬ",color=Ice)}
+                    if(openCoreChats!=null) TextButton(onClick={dictation?.cancel();openCoreChats()},enabled=!isSending&&!imageSubmitting){Text("ЧАТЫ",color=Ice)}
+                    if(newCoreChat!=null) TextButton(onClick={dictation?.cancel();newCoreChat()},enabled=!isSending&&!imageSubmitting){Text("НОВЫЙ",color=Ice)}
+                    if(openCoreModels!=null) TextButton(onClick={dictation?.cancel();openCoreModels()},enabled=!isSending&&!imageSubmitting){Text("МОДЕЛЬ",color=Ice)}
+                    if(openCoreMemory!=null) TextButton(onClick={dictation?.cancel();openCoreMemory()},enabled=!isSending&&!imageSubmitting){Text("ПАМЯТЬ",color=Ice)}
                 }
             }
+            if(openCoreLessons!=null)TextButton(onClick={dictation?.cancel();openCoreLessons()},enabled=!isSending&&!imageSubmitting){Text("УРОКИ ИЗ ИСПРАВЛЕНИЙ",color=Ice)}
             if(openCoreIdentity!=null || openCoreTasks!=null) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-                if(openCoreIdentity!=null)TextButton(onClick=openCoreIdentity,enabled=!isSending&&!imageSubmitting){Text("ЛИЧНОСТЬ CORE",color=Ice)}
-                if(openCoreTasks!=null)TextButton(onClick=openCoreTasks,enabled=!isSending&&!imageSubmitting){Text("ЗАДАЧИ CORE",color=Ice)}
+                if(openCoreIdentity!=null)TextButton(onClick={dictation?.cancel();openCoreIdentity()},enabled=!isSending&&!imageSubmitting){Text("ЛИЧНОСТЬ CORE",color=Ice)}
+                if(openCoreTasks!=null)TextButton(onClick={dictation?.cancel();openCoreTasks()},enabled=!isSending&&!imageSubmitting){Text("ЗАДАЧИ CORE",color=Ice)}
             }
             modelLoadWarning?.let { warning ->
                 Text(warning,color=Color(0xFFE9BD70),fontSize=11.sp)
                 if(onRetryModelLoad!=null) TextButton(onClick=onRetryModelLoad) { Text("ОБНОВИТЬ МОДЕЛЬ",color=Ice) }
             }
             if(toggleImages!=null) {
-                TextButton(onClick=toggleImages,enabled=!imageSubmitting) { Text(if(imagePanel==null) "ИЗОБРАЖЕНИЯ В ДИАЛОГЕ" else "СКРЫТЬ ПАНЕЛЬ ИЗОБРАЖЕНИЙ",color=Ice) }
+                TextButton(onClick={dictation?.cancel();toggleImages()},enabled=!imageSubmitting) { Text(if(imagePanel==null) "ИЗОБРАЖЕНИЯ В ДИАЛОГЕ" else "СКРЫТЬ ПАНЕЛЬ ИЗОБРАЖЕНИЙ",color=Ice) }
             }
-            if(openImageSettings!=null) TextButton(onClick=openImageSettings,enabled=!imageSubmitting) { Text("НАСТРОЙКИ COMFYUI",color=Ice) }
+            if(openImageSettings!=null) TextButton(onClick={dictation?.cancel();openImageSettings()},enabled=!imageSubmitting) { Text("НАСТРОЙКИ COMFYUI",color=Ice) }
             imagePanel?.invoke()
             imageWarning?.let { warning ->
                 Text(warning,color=Color(0xFFE9BD70),fontSize=11.sp)
@@ -609,7 +667,7 @@ internal fun ConversationScreen(
                         val image=entry.image
                         val job=entry.imageJob
                         val message=entry.message
-                        if(image!=null && imageRepository!=null) { GeneratedImageTimelineBubble(imageRepository,image,characterName) }
+                        if(image!=null && imageRepository!=null) { GeneratedImageTimelineBubble(imageRepository,image,characterName,isCoreVoiceOwner) }
                         else if(job!=null) { ImageJobTimelineBubble(job) }
                         else if(message!=null) {
                         val isUser = message.role == MessageRole.USER
@@ -629,11 +687,101 @@ internal fun ConversationScreen(
                                 Spacer(Modifier.height(5.dp))
                                 Text(message.content, color = Color.White, fontSize = 15.sp,
                                     lineHeight = 21.sp)
+                                if(message.role==MessageRole.CHARACTER && onCoreFeedback!=null){
+                                    if(com.pitgpt.galaxy.data.remote.committedAssistantSequence(message)!=null){
+                                        Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                                            for(helpful in listOf(true,false)){
+                                                TextButton(onClick={
+                                                    if(voiceOwner.value?.invoke()==true&&feedbackPending[message.id]!=true){
+                                                        feedbackPending[message.id]=true
+                                                        feedbackScope.launch{
+                                                            try{
+                                                                onCoreFeedback(message,helpful)
+                                                                if(voiceOwner.value?.invoke()==true)feedbackResult[message.id]=if(helpful)"Записано: полезно" else "Записано: не помогло"
+                                                            }catch(cancelled:kotlinx.coroutines.CancellationException){throw cancelled}
+                                                            catch(_:Exception){if(voiceOwner.value?.invoke()==true)feedbackResult[message.id]="Core не подтвердил запись. Можно повторить ту же оценку."}
+                                                            finally{feedbackPending[message.id]=false}
+                                                        }
+                                                    }
+                                                },enabled=feedbackPending[message.id]!=true&&voiceOwner.value?.invoke()==true){
+                                                    Text(if(helpful)"ПОЛЕЗНО" else "НЕ ПОМОГЛО",color=Ice,fontSize=10.sp)
+                                                }
+                                            }
+                                        }
+                                        if(onCoreCorrection!=null&&messages.any{com.pitgpt.galaxy.data.remote.committedCorrectionSequence(message,it)!=null})
+                                            TextButton(onClick={if(voiceOwner.value?.invoke()==true){correctionSource=message;correctionChosen=null}},
+                                                enabled=feedbackPending[message.id]!=true){Text("СВЯЗАТЬ С ИСПРАВЛЕНИЕМ",color=Ice,fontSize=10.sp)}
+                                        feedbackResult[message.id]?.let{Text(it,color=Muted,fontSize=10.sp)}
+                                    } else TextButton(onClick=onRetryLoad,enabled=!isSending&&!isLoading){Text("ОБНОВИТЬ ИСТОРИЮ ДЛЯ ОЦЕНКИ",color=Ice,fontSize=10.sp)}
+                                }
+                                if(!isUser && onSpeakCoreReply!=null)TextButton(onClick={dictation?.cancel();onSpeakCoreReply(message)}){
+                                    Text(if(speakingReplyId==message.id)"ОСТАНОВИТЬ ОЗВУЧКУ" else "ОЗВУЧИТЬ ЛОКАЛЬНО",color=Ice,fontSize=11.sp)
+                                }
                             }
                         }
                         }
                     }
                 }
+            }
+            val source=correctionSource
+            if(source!=null&&onCoreCorrection!=null&&voiceOwner.value?.invoke()==true){
+                val choices=messages.filter{com.pitgpt.galaxy.data.remote.committedCorrectionSequence(source,it)!=null}
+                AlertDialog(onDismissRequest={correctionSource=null;correctionChosen=null},
+                    title={Text("Связать исправление с ответом")},
+                    text={Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Text("Выбери более позднюю свою реплику. Core запишет связь, а не изменит личность или память автоматически.")
+                        LazyColumn(Modifier.heightIn(max=240.dp)){
+                            items(choices,key={it.id}){choice->
+                                TextButton(onClick={correctionChosen=choice}){
+                                    Text((if(correctionChosen==choice)"✓ " else "")+choice.content.take(300))
+                                }
+                            }
+                        }
+                    }},
+                    dismissButton={TextButton(onClick={correctionSource=null;correctionChosen=null}){Text("ОТМЕНА")}},
+                    confirmButton={TextButton(onClick={
+                        val chosen=correctionChosen
+                        if(chosen!=null&&chosen in choices&&voiceOwner.value?.invoke()==true){
+                            correctionSource=null;correctionChosen=null;feedbackPending[source.id]=true
+                            feedbackScope.launch{
+                                try{
+                                    onCoreCorrection(source,chosen)
+                                    if(voiceOwner.value?.invoke()==true)feedbackResult[source.id]="Связь с исправлением записана."
+                                }catch(cancelled:kotlinx.coroutines.CancellationException){throw cancelled}
+                                catch(_:Exception){if(voiceOwner.value?.invoke()==true)feedbackResult[source.id]="Core не подтвердил исправление. Можно выбрать ту же реплику снова."}
+                                finally{feedbackPending[source.id]=false}
+                            }
+                        }
+                    },enabled=correctionChosen!=null&&correctionChosen in choices){Text("СОХРАНИТЬ СВЯЗЬ")}})
+            }
+            attachedLessonScope?.let{scope->
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalAlignment=Alignment.CenterVertically){
+                    Text("Следующий ответ · урок: "+scope,color=Ice,fontSize=11.sp,modifier=Modifier.weight(1f))
+                    TextButton(onClick={onClearLesson?.invoke()},enabled=!isSending){Text("УБРАТЬ",color=Ice,fontSize=10.sp)}
+                }
+                Text("Core проверит актуальную доступность урока и сообщит наблюдение.",color=Muted,fontSize=10.sp)
+            }
+            lessonOutcome?.let{Text(it,color=Ice,fontSize=11.sp)}
+            speechStatus?.let{Text(it,color=Ice,fontSize=11.sp)}
+            if(dictation!=null){
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    TextButton(onClick={
+                        if(dictation.active){dictation.finish()}
+                        else if(voiceOwner.value?.invoke()==true){
+                            dictationOverflow=false
+                            if(voiceContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED){
+                                beforeDictation.value?.invoke();dictation.start()
+                            } else if(dictation.available()){
+                                permissionRequested=true;microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                            } else dictation.start()
+                        }
+                    },enabled=!isSending&&!imageSubmitting&&!dictation.finishing&&voiceOwner.value?.invoke()==true){
+                        Text(if(dictation.active)"ЗАВЕРШИТЬ ДИКТОВКУ" else "ДИКТОВКА ЛОКАЛЬНО",color=Ice,fontSize=11.sp)
+                    }
+                    if(dictation.active)TextButton(onClick={dictation.cancel()}){Text("ОТМЕНА",color=Ice,fontSize=11.sp)}
+                }
+                dictation.status?.let{Text(it,color=Ice,fontSize=11.sp)}
+                if(dictationOverflow)Text("Диктовка превысила лимит; исходный черновик сохранён.",color=Ice,fontSize=11.sp)
             }
             Spacer(Modifier.height(12.dp))
             Row(

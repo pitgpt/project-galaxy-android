@@ -140,6 +140,8 @@ class TaskWindow(tk.Toplevel):
             self.action_buttons[action] = button
         self.events_button = ttk.Button(controls, text="Журнал", command=self._show_events)
         self.events_button.grid(row=1, column=3, sticky="ew", pady=2)
+        self.experience_button=ttk.Button(controls,text="Опыт и рефлексия",command=self._show_experience)
+        self.experience_button.grid(row=3,column=0,columnspan=4,sticky="ew",pady=2)
         self.notify_enabled = tk.BooleanVar(self, value=False)
         self.notify_button = ttk.Checkbutton(
             controls, text="Уведомить о завершении", variable=self.notify_enabled,
@@ -335,6 +337,9 @@ class TaskWindow(tk.Toplevel):
         self.previous_button.configure(state="normal" if not self._busy and self.cursor_stack else "disabled")
         self.next_button.configure(state="normal" if not self._busy and self.next_cursor else "disabled")
         self.events_button.configure(state="normal" if not self._busy and self.selected else "disabled")
+        if hasattr(self,"experience_button"):
+            self.experience_button.configure(state="normal" if not self._busy and state in {
+                "completed","failed","cancelled","interrupted","outcome_unknown"} else "disabled")
         self.reports_button.configure(state="disabled" if self._busy else "normal")
         self.chat_lessons_button.configure(state="disabled" if self._busy else "normal")
         self.listing.state(["disabled"] if self._busy else ["!disabled"])
@@ -527,6 +532,28 @@ class TaskWindow(tk.Toplevel):
             request = lambda: self.client.control_task(task["task_id"], task["revision"], action)
         self._cancel_timer()
         self._request(request, self._display)
+
+    def _show_experience(self):
+        if self._busy or self.selected is None:return
+        task=self.selected; session=self.client.session
+        def display(review):
+            if self.client.session!=session or self.selected_id!=task["task_id"] or self.selected["revision"]!=task["revision"]:return
+            evidence=review["experience"];reflection=review["reflection"]
+            lines=[f"Ревизия опыта: {evidence['source_revision']}",
+                   {"verified":"Результат подтверждён","discrepancy":"Обнаружено расхождение",
+                    "inconclusive":"Недостаточно свидетельств"}[evidence["assessment"]]]
+            labels={"satisfied":"подтверждён","mismatch":"расхождение","not_observed":"не наблюдался"}
+            for c in evidence["checks"]:
+                lines.append(f"Критерий {c['criterion_index']+1} · {c['check']}: {labels[c['assessment']]}")
+            if reflection is None:lines.append("Рефлексия ещё не зарегистрирована.")
+            elif reflection["status"]=="cancelled":lines.append("Рефлексия отменена.")
+            else:
+                findings={"verified_outcome":"Итог проверен по свидетельствам","criterion_mismatch":"Критерий не совпал с наблюдением",
+                    "missing_verification":"Не хватает проверки результата","cause_unconfirmed":"Причина не установлена"}
+                lines.extend(findings[f] for f in reflection["findings"])
+            messagebox.showinfo("Опыт и рефлексия Core","\n".join(lines),parent=self)
+        self._cancel_timer()
+        self._request(lambda:self.client.read_task_review(task),display)
 
     def _show_events(self):
         task_id = self.selected_id
