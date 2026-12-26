@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -51,6 +52,8 @@ class Live2DBundle:
     motions: dict
     poses: dict
     files: frozenset[str]
+    parameter_expressions: dict
+    walk_parameters: dict
 
     @classmethod
     def load(cls, root: Path):
@@ -59,7 +62,8 @@ class Live2DBundle:
         if manifest.stat().st_size > 65536:
             raise ValueError("Manifest too large")
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or set(data) != {"version", "look_id", "model", "expressions", "motions", "poses"}:
+        required = {"version", "look_id", "model", "expressions", "motions", "poses"}
+        if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"parameter_expressions", "walk_parameters"}:
             raise ValueError("Invalid manifest")
         if type(data["version"]) is not int or data["version"] != 1 or not _identifier(data["look_id"]):
             raise ValueError("Unsupported manifest")
@@ -78,6 +82,17 @@ class Live2DBundle:
             raise ValueError("Invalid motions")
         if not all(_identifier(k) and _motion(v) for k, v in poses.items()):
             raise ValueError("Invalid poses")
+        parameter_expressions = data.get("parameter_expressions", {})
+        walk_parameters = data.get("walk_parameters", {})
+        def parameters(value):
+            return (isinstance(value, dict) and len(value) <= 16 and
+                    all(isinstance(k, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", k)
+                        and type(v) in (int, float) and math.isfinite(v) and abs(v) <= 100
+                        for k, v in value.items()))
+        if (not isinstance(parameter_expressions, dict) or
+            not all(k in EMOTIONS and parameters(v) for k, v in parameter_expressions.items()) or
+            not parameters(walk_parameters)):
+            raise ValueError("Invalid parameter controls")
         model_data = json.loads(model_file.read_text(encoding="utf-8"))
         refs = model_data.get("FileReferences") if isinstance(model_data, dict) else None
         if not isinstance(refs, dict) or not isinstance(refs.get("Moc"), str):
@@ -105,7 +120,8 @@ class Live2DBundle:
             file = _file(root, str(relative), _EXTENSIONS)
             files.add(file.relative_to(root).as_posix())
         verify(refs)
-        return cls(root, data["look_id"], model, expressions, motions, poses, frozenset(files))
+        return cls(root, data["look_id"], model, expressions, motions, poses, frozenset(files),
+                   parameter_expressions, walk_parameters)
 
 
 _HTML = """<!doctype html><html><head><meta charset="utf-8">
@@ -125,8 +141,28 @@ _SCENE = r"""
       autoDensity: true, resolution: Math.min(devicePixelRatio || 1, 2)});
     document.body.appendChild(app.view);
     const model = await PIXI.live2d.Live2DModel.from(config.model);
-    let speaking = false;
+    // Cubism Core R6 exposes render orders on the model instead of drawables.
+    // Adapt the older Pixi framework wrapper without changing the Core runtime.
+    const wrapper = model.internalModel.coreModel;
+    const raw = wrapper.getModel();
+    if (!raw.drawables.renderOrders && typeof raw.getRenderOrders === "function") {
+      wrapper.getDrawableRenderOrders = () => raw.getRenderOrders();
+    }
+    window.addEventListener("error", () => { window.lilaSceneStatus = "error"; });
+    let speaking = false, currentState = {};
     model.internalModel.on("beforeModelUpdate", () => {
+      const core = model.internalModel.coreModel;
+      const expression = config.parameter_expressions[currentState.emotion] || {};
+      const intensity = Math.max(0, Math.min(1, currentState.intensity || 0));
+      for (const [id, value] of Object.entries(expression)) {
+        core.setParameterValueById(id, value, intensity);
+      }
+      if (currentState.motion === "walk") {
+        const phase = Math.sin(performance.now() / 190);
+        for (const [id, amplitude] of Object.entries(config.walk_parameters)) {
+          core.addParameterValueById(id, amplitude * phase);
+        }
+      }
       if (speaking) {
         const open = 0.15 + 0.7 * Math.abs(Math.sin(performance.now() / 105));
         model.internalModel.coreModel.setParameterValueById("ParamMouthOpenY", open);
@@ -144,6 +180,7 @@ _SCENE = r"""
     let revision = -1, emotion = null, motion = null, pose = null;
     const apply = async state => {
       speaking = state.speaking === true;
+      currentState = state;
       if (state.revision === revision) return;
       revision = state.revision;
       if (state.emotion !== emotion) {
@@ -165,9 +202,9 @@ _SCENE = r"""
       setTimeout(poll, 120);
     };
     status.textContent = ""; await poll();
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      window.lilaSceneStatus = "ready";
-    }));
+    app.renderer.runners.postrender.add({postrender: () => {
+      if (window.lilaSceneStatus !== "error") window.lilaSceneStatus = "ready";
+    }});
     window.addEventListener("unload", () => {model.destroy(); app.destroy(true);});
   } catch (_) { window.lilaSceneStatus = "error"; status.textContent = "Не удалось загрузить локальную модель Live2D."; }
 })();
@@ -179,7 +216,8 @@ class Live2DSceneServer:
     def __init__(self, bundle: Live2DBundle):
         self.bundle = bundle
         self.engine = AvatarEngine(poses=frozenset(bundle.poses),
-                                   motions=frozenset({"idle", *bundle.motions, *({"pose"} if bundle.poses else set())}))
+                                   motions=frozenset({"idle", *bundle.motions, *({"walk"} if bundle.walk_parameters else set()),
+                                                      *({"pose"} if bundle.poses else set())}))
         self.lock = threading.Lock()
         self.speaking = False
         self.prefix = "/" + secrets.token_urlsafe(24) + "/"
@@ -204,7 +242,9 @@ class Live2DSceneServer:
                     elif path == "config":
                         config = {"model": "model/" + quote(owner.bundle.model, safe="/"),
                                   "expressions": owner.bundle.expressions, "motions": owner.bundle.motions,
-                                  "poses": owner.bundle.poses}
+                                  "poses": owner.bundle.poses,
+                                  "parameter_expressions": owner.bundle.parameter_expressions,
+                                  "walk_parameters": owner.bundle.walk_parameters}
                         self.reply(json.dumps(config).encode(), "application/json")
                     elif path == "state":
                         with owner.lock:

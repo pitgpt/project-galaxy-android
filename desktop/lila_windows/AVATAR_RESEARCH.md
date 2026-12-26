@@ -14,7 +14,7 @@ The transparent Windows overlay currently renders an original diagnostic drawing
 
 ## Native host and local bundle
 
-The source now includes a Windows WebView2 host and an offline Cubism 4 scene. The host can load a local test page. Real Cubism rendering remains unverified until a licensed runtime and approved model are provided.
+The source now includes a Windows WebView2 host and an offline Cubism 4 scene. The host can load a local test page. Cubism Core R6 and Hiyori have been tested locally with an owner-approved evaluation bundle. The renderer adapts the changed render-order API and reports readiness only after a successful frame.
 
 Build the host with the Microsoft WebView2 SDK. The download script pins the package and verifies SHA-512. Run these commands from the installed release's `desktop/lila_windows` directory or the source directory.
 
@@ -40,3 +40,23 @@ Example manifest shape, with names replaced by the actual model's names:
 ```
 
 Paths must use ASCII letters, digits, dots, underscores or hyphens. All model references must remain within the bundle and use supported file types. Start Desktop and use the avatar menu. Without a manifest the menu opens the clearly labelled diagnostic shell.
+
+
+## Parameter controls and native verification
+
+A bundle may optionally include `parameter_expressions` mapping emotion names to
+Cubism parameter IDs and target values, and `walk_parameters` mapping IDs to
+oscillation amplitudes. Use only parameters supported by the selected model.
+Hiyori's upper-body oscillation is an evaluation motion, not a full-body walk.
+
+Run the opt-in native test on Windows with locally licensed assets. Set
+`LILA_HIYORI_EVALUATION` to the evaluation bundle directory and
+`LILA_AVATAR_HOST` to the built host executable, then run
+
+```powershell
+python -B -m unittest desktop.lila_windows.tests.test_live2d_native -v
+```
+
+The test copies the bundle to a temporary directory, checks actual Cubism
+parameter values in rendered frames, and closes its own host. It is skipped
+in CI when licensed assets are unavailable. Do not commit SDK files or models.
