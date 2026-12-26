@@ -60,3 +60,16 @@ python -B -m unittest desktop.lila_windows.tests.test_live2d_native -v
 The test copies the bundle to a temporary directory, checks actual Cubism
 parameter values in rendered frames, and closes its own host. It is skipped
 in CI when licensed assets are unavailable. Do not commit SDK files or models.
+
+## Original Lila portrait
+
+Desktop includes an original, offline SVG portrait with silver hair, blue eyes
+and gold accents. Select **Портрет Лилы** in Settings to show or hide it.
+The portrait uses the same native window and Core event reducer as Live2D.
+It supports blinking, breathing, head movement, six emotional states, two
+poses and speech mouth movement. Walking is a gentle upper-body motion.
+The SVG portrait is not a Cubism model. The separate **Аватар Live2D** menu
+continues to use the locally supplied licensed bundle.
+
+The native portrait test requires the built avatar host and
+`LILA_AVATAR_HOST`. Run `python -B -m unittest desktop.lila_windows.tests.test_portrait -v`.

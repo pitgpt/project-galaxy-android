@@ -18,6 +18,7 @@ from .playback import SpeechPlayback
 from .avatar_overlay import AvatarOverlay
 from .avatar import EMOTIONS
 from .live2d_overlay import Live2DOverlay
+from .portrait_overlay import PortraitOverlay
 from .speech_settings import SpeechOptions, load_options, save_options, list_voices
 from .credentials import load_desktop_token
 from .recovery import reconnect_delay, retryable_connection_error
@@ -108,7 +109,8 @@ class LilaDesktopApp:
                        activebackground="#374563", activeforeground="white")
         menu.add_command(label="Открыть настройки", command=self._open_settings)
         menu.add_command(label="Озвучивание", command=self._open_speech_settings)
-        menu.add_command(label="Показать / скрыть аватар", command=self._toggle_avatar)
+        menu.add_command(label="Портрет Лилы", command=self._toggle_avatar)
+        menu.add_command(label="Аватар Live2D", command=self._toggle_live2d)
         menu.add_command(label="Управление аватаром", command=self._avatar_controls)
         menu.add_separator()
         menu.add_command(label="Очистить экран", command=self._clear_screen)
@@ -204,19 +206,23 @@ class LilaDesktopApp:
         self.settings_window.after_idle(self._apply_dark_frame, self.settings_window)
 
     def _toggle_avatar(self) -> None:
-        if self.avatar_overlay is None:
+        self._switch_avatar(PortraitOverlay)
+
+    def _toggle_live2d(self) -> None:
+        self._switch_avatar(Live2DOverlay)
+
+    def _switch_avatar(self, kind) -> None:
+        if type(self.avatar_overlay) is not kind:
             try:
-                if Live2DOverlay.configured():
-                    self.avatar_overlay = Live2DOverlay.create(
-                        lambda message: self.events.put(("avatar_error", message)))
-                    self.avatar_overlay.set_speaking(self.speaking)
-                else:
-                    self.avatar_overlay = AvatarOverlay(self.root)
-                    self.status.set("Диагностическое окно. Модель Live2D не установлена.")
+                new = kind.create(lambda message: self.events.put(("avatar_error", message)))
             except (OSError, ValueError) as error:
-                self.status.set("Не удалось загрузить пакет Live2D")
+                self.status.set("Не удалось загрузить аватар")
                 messagebox.showerror("Аватар", str(error))
                 return
+            if self.avatar_overlay is not None:
+                self.avatar_overlay.close()
+            self.avatar_overlay = new
+            new.set_speaking(self.speaking)
         self.avatar_overlay.toggle()
 
     def _avatar_controls(self) -> None:
