@@ -15,6 +15,8 @@ import uuid
 
 from .voice import dictate
 from .playback import SpeechPlayback
+from .avatar_overlay import AvatarOverlay
+from .speech_settings import SpeechOptions, load_options, save_options, list_voices
 from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
 
@@ -37,6 +39,10 @@ class LilaDesktopApp:
         self.last_answer = ''
         self.speaking = False
         self.playback: SpeechPlayback | None = None
+        self.preview_playback: SpeechPlayback | None = None
+        self.speech_options = load_options()
+        self.speech_window = None
+        self.avatar_overlay = None
         self.dictation_stop: threading.Event | None = None
         self.operation_busy = False
         self.pending: tuple[str, str, str | None] | None = None
@@ -95,6 +101,8 @@ class LilaDesktopApp:
         menu = tk.Menu(settings, tearoff=False, background=panel, foreground=text,
                        activebackground="#374563", activeforeground="white")
         menu.add_command(label="Открыть настройки", command=self._open_settings)
+        menu.add_command(label="Озвучивание", command=self._open_speech_settings)
+        menu.add_command(label="Предпросмотр аватара", command=self._toggle_avatar)
         menu.add_separator()
         menu.add_command(label="Очистить экран", command=self._clear_screen)
         menu.add_command(label="Показать историю", command=self._show_history)
@@ -187,6 +195,101 @@ class LilaDesktopApp:
         self.settings_window.deiconify()
         self.settings_window.lift()
         self.settings_window.after_idle(self._apply_dark_frame, self.settings_window)
+
+    def _toggle_avatar(self) -> None:
+        if self.avatar_overlay is None:
+            self.avatar_overlay = AvatarOverlay(self.root)
+        self.avatar_overlay.toggle()
+
+    def _open_speech_settings(self) -> None:
+        existing = getattr(self, "speech_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        window = self.speech_window = tk.Toplevel(self.root)
+        window.title("Озвучивание")
+        window.transient(self.root)
+        window.resizable(True, False)
+        window.columnconfigure(0, weight=1)
+        window.after(50, self._apply_dark_frame, window)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Голос Windows").pack(anchor="w")
+        voice = tk.StringVar(value=self.speech_options.voice or "Автоматически")
+        picker = ttk.Combobox(frame, textvariable=voice, state="readonly", width=42)
+        picker.pack(fill="x", pady=(4, 10))
+        picker.configure(values=("Автоматически",))
+        info = tk.StringVar(value="Загружаю голоса Windows…")
+        ttk.Label(frame, textvariable=info).pack(anchor="w")
+        rate = tk.IntVar(value=self.speech_options.rate)
+        volume = tk.IntVar(value=self.speech_options.volume)
+        ttk.Label(frame, text="Скорость").pack(anchor="w", pady=(10, 0))
+        ttk.Scale(frame, from_=-10, to=10, variable=rate).pack(fill="x")
+        ttk.Label(frame, text="Громкость").pack(anchor="w", pady=(8, 0))
+        ttk.Scale(frame, from_=0, to=100, variable=volume).pack(fill="x")
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(14, 0))
+
+        def options():
+            return SpeechOptions("" if voice.get() == "Автоматически" else voice.get(),
+                                 round(rate.get()), round(volume.get()))
+
+        def preview():
+            if self.dictation_stop is not None:
+                return
+            if self.playback is not None:
+                if self.playback is self.preview_playback:
+                    self.playback.stop()
+                return
+            self._start_speech("Привет, Денис. Это образец голоса Лилы.", options())
+            self.preview_playback = self.playback
+            preview_button.configure(text="Остановить образец")
+
+        def close():
+            if self.playback is not None and self.playback is self.preview_playback:
+                self.playback.stop()
+            self.speech_window = None
+            window.destroy()
+
+        def save():
+            try:
+                chosen = options()
+                save_options(chosen)
+            except (OSError, ValueError):
+                messagebox.showerror("Озвучивание", "Не удалось сохранить настройки.", parent=window)
+                return
+            self.speech_options = chosen
+            close()
+
+        preview_button = ttk.Button(actions, text="Прослушать образец", command=preview)
+        self.speech_window_preview_button = preview_button
+        preview_button.pack(side="left")
+        ttk.Button(actions, text="Сохранить", command=save).pack(side="right")
+        window.protocol("WM_DELETE_WINDOW", close)
+        results = queue.Queue()
+
+        def load():
+            try:
+                results.put((list_voices(), None))
+            except RuntimeError as error:
+                results.put(([], str(error)))
+
+        def poll():
+            if not window.winfo_exists():
+                return
+            try:
+                voices, error = results.get_nowait()
+            except queue.Empty:
+                window.after(100, poll)
+                return
+            names = tuple(name for name, _ in sorted(voices, key=lambda item: (not item[1].startswith("ru"), item[0])))
+            picker.configure(values=("Автоматически", *names))
+            if voice.get() not in ("Автоматически", *names):
+                voice.set("Автоматически")
+            info.set(error or f"Доступно голосов: {len(names)}")
+
+        threading.Thread(target=load, daemon=True).start()
+        window.after(100, poll)
 
     def _clear_screen(self) -> None:
         if self.operation_busy:
@@ -287,6 +390,8 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _close(self) -> None:
+        if self.avatar_overlay is not None:
+            self.avatar_overlay.close()
         if self.playback is not None:
             self.playback.stop()
         if self.dictation_stop is not None:
@@ -301,8 +406,12 @@ class LilaDesktopApp:
         if not self.last_answer or self.dictation_stop is not None:
             return
 
-        answer = self.last_answer
-        playback = self.playback = SpeechPlayback()
+        self._start_speech(self.last_answer, self.speech_options)
+
+    def _start_speech(self, answer: str, options: SpeechOptions) -> None:
+        if self.playback is not None or self.dictation_stop is not None:
+            return
+        playback = self.playback = SpeechPlayback(options)
         self.speaking = True
         self.speech_button.configure(text="Остановить", state="normal")
 
@@ -554,7 +663,11 @@ class LilaDesktopApp:
                         self.message.set(" ".join(filter(None, (self.message.get().strip(), text))))
                     self.status.set(error or ("Диктовка добавлена в поле ввода" if text else "Речь не распознана"))
                 elif name == "speech_done":
+                    was_preview = self.playback is self.preview_playback
                     self.playback = None
+                    self.preview_playback = None
+                    if was_preview and self.speech_window is not None and self.speech_window.winfo_exists():
+                        self.speech_window_preview_button.configure(text="Прослушать образец")
                     self.speaking = False
                     self.speech_button.configure(
                         text="Озвучить ответ", state="normal" if self.last_answer else "disabled",
@@ -565,6 +678,8 @@ class LilaDesktopApp:
                     self._append_delta(event[1])
                 elif name == "turn_complete":
                     _, result, history = event
+                    if self.avatar_overlay is not None and isinstance(result, dict):
+                        self.avatar_overlay.apply_events(result.get("avatar_events"))
                     if self.history_hidden and result is None and history:
                         self._transcript("Лила", history[-1].get("content", ""))
                     elif self.history_hidden:
