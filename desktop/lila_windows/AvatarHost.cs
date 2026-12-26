@@ -58,9 +58,21 @@ internal sealed class AvatarWindow : Window
                         args.Cancel = true;
                 };
                 core.NewWindowRequested += (sender, args) => { args.Handled = true; };
-                core.NavigationCompleted += (sender, args) => {
-                    Console.WriteLine(args.IsSuccess ? "READY" : "ERROR navigation"); Console.Out.Flush();
-                    if (!args.IsSuccess) Close();
+                core.NavigationCompleted += async (sender, args) => {
+                    if (!args.IsSuccess) {
+                        Console.WriteLine("ERROR navigation"); Console.Out.Flush(); Close(); return;
+                    }
+                    try {
+                        for (int attempt = 0; attempt < 100; attempt++) {
+                            string state = await core.ExecuteScriptAsync("window.lilaSceneStatus || 'loading'");
+                            if (state == "\"ready\"") {
+                                Console.WriteLine("READY"); Console.Out.Flush(); return;
+                            }
+                            if (state == "\"error\"") break;
+                            await System.Threading.Tasks.Task.Delay(200);
+                        }
+                    } catch (Exception) {}
+                    Console.WriteLine("ERROR render"); Console.Out.Flush(); Close();
                 };
                 core.Navigate(scene.AbsoluteUri);
             } catch (Exception error) {

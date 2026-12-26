@@ -118,6 +118,7 @@ canvas{display:block}#status{position:absolute;color:#eee;font:13px sans-serif}<
 _SCENE = r"""
 (async () => {
   const status = document.getElementById("status");
+  window.lilaSceneStatus = "loading";
   try {
     const config = await fetch("config").then(r => {if (!r.ok) throw Error(); return r.json()});
     const app = new PIXI.Application({resizeTo: window, transparent: true, backgroundAlpha: 0,
@@ -164,8 +165,11 @@ _SCENE = r"""
       setTimeout(poll, 120);
     };
     status.textContent = ""; await poll();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.lilaSceneStatus = "ready";
+    }));
     window.addEventListener("unload", () => {model.destroy(); app.destroy(true);});
-  } catch (_) { status.textContent = "Не удалось загрузить локальную модель Live2D."; }
+  } catch (_) { window.lilaSceneStatus = "error"; status.textContent = "Не удалось загрузить локальную модель Live2D."; }
 })();
 """
 
