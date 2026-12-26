@@ -59,6 +59,10 @@ class LilaApiError(Exception):
         self.status = status
         self.detail = detail
 
+class LilaConnectionError(LilaApiError):
+    """The Core could not be reached before a response was received."""
+
+
 
 def _validate_url(value: str, label: str, *, allow_path: bool) -> str:
     candidate = value.strip().rstrip("/")
@@ -258,7 +262,7 @@ class LilaClient:
                 detail = "Вход не выполнен. Проверь адрес Supabase и данные аккаунта." if auth_error else _error_detail(error)
             raise LilaApiError(error.code, detail) from None
         except (urllib.error.URLError, TimeoutError, OSError):
-            raise LilaApiError(None, "Не удалось подключиться к сервису. Проверь соединение и адрес.") from None
+            raise LilaConnectionError(None, "Не удалось подключиться к сервису. Проверь соединение и адрес.") from None
         if len(raw) > MAX_JSON_BYTES:
             raise LilaApiError(None, "Ответ сервиса превысил допустимый размер.")
         try:

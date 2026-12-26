@@ -20,6 +20,7 @@ from .avatar import EMOTIONS
 from .live2d_overlay import Live2DOverlay
 from .speech_settings import SpeechOptions, load_options, save_options, list_voices
 from .credentials import load_desktop_token
+from .recovery import reconnect_delay, retryable_connection_error
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
 
 
@@ -48,6 +49,8 @@ class LilaDesktopApp:
         self.avatar_overlay = None
         self.dictation_stop: threading.Event | None = None
         self.operation_busy = False
+        self.reconnect_after = None
+        self.reconnect_attempt = 0
         self.pending: tuple[str, str, str | None] | None = None
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
@@ -363,12 +366,31 @@ class LilaDesktopApp:
         except (ValueError, OSError) as error:
             self.status.set(_safe_message(error))
             return
-        if token:
-            self._connect(token)
+        if token and self.core_url.get().strip().rstrip("/") == "http://127.0.0.1:18766" and not self.email.get().strip():
+            self._connect(token, automatic=True)
 
-    def _connect(self, saved_token: str | None = None) -> None:
+    def _cancel_reconnect(self, *, reset=False):
+        if self.reconnect_after is not None:
+            self.root.after_cancel(self.reconnect_after)
+            self.reconnect_after = None
+        if reset:
+            self.reconnect_attempt = 0
+
+    def _schedule_reconnect(self):
+        self._cancel_reconnect()
+        delay = reconnect_delay(self.reconnect_attempt)
+        self.reconnect_attempt += 1
+        self._busy(False, f"Core недоступен. Повтор через {delay} с…")
+        def retry():
+            self.reconnect_after = None
+            if not self.operation_busy:
+                self._connect_saved_token()
+        self.reconnect_after = self.root.after(delay * 1000, retry)
+
+    def _connect(self, saved_token: str | None = None, *, automatic=False) -> None:
         if self.operation_busy:
             return
+        self._cancel_reconnect(reset=not automatic)
         self._busy(True, "Входим…")
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
@@ -399,7 +421,10 @@ class LilaDesktopApp:
                     history = client.get_history(conversation_id)
                     self.events.put(("connected", client, conversation_id, providers, selection, history))
             except Exception as error:
-                self.events.put(("failure", "Не удалось подключиться", _safe_message(error)))
+                if automatic and retryable_connection_error(error):
+                    self.events.put(("reconnect_wait",))
+                else:
+                    self.events.put(("failure", "Не удалось подключиться", _safe_message(error)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -445,6 +470,7 @@ class LilaDesktopApp:
         threading.Thread(target=work, daemon=True).start()
 
     def _close(self) -> None:
+        self._cancel_reconnect()
         if self.avatar_overlay is not None:
             self.avatar_overlay.close()
         if self.playback is not None:
@@ -685,7 +711,10 @@ class LilaDesktopApp:
             while True:
                 event = self.events.get_nowait()
                 name = event[0]
-                if name == "connected":
+                if name == "reconnect_wait":
+                    self._schedule_reconnect()
+                elif name == "connected":
+                    self._cancel_reconnect(reset=True)
                     _, client, conversation_id, providers, selection, history = event
                     if (
                         not self.client or client.session != self.client.session
