@@ -35,7 +35,7 @@ class NativeHiyoriTest(unittest.TestCase):
             start = "    let speaking = false, currentState = {};"
             assert js.count(start) == 1
             js = js.replace(start, "    let speaking = false, currentState = {}, probeCount = 0;")
-            needle = "      if (speaking) {"
+            needle = "    });\n    app.stage.addChild(model);"
             assert js.count(needle) == 1
             probe = """      if (currentState.revision > 0 && probeCount++ % 10 === 0) {
         const sample = {revision: currentState.revision, motion: currentState.motion,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 from ctypes import wintypes
 from inspect import signature
@@ -29,9 +30,10 @@ _HAS_STT_CHOICES = 'engine' in signature(dictate).parameters
 
 
 class LilaDesktopApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, test_conversation_id: str | None = None):
         self.root = root
-        self.root.title("Lila — Galaxy")
+        self.test_conversation_id = test_conversation_id
+        self.root.title("Lila — тестовый диалог" if test_conversation_id else "Lila — Galaxy")
         self.root.geometry("860x660")
         self.root.minsize(580, 420)
         self.history: list[dict] = []
@@ -401,6 +403,9 @@ class LilaDesktopApp:
         fields = (self.core_url.get(), self.supabase_url.get(), self.publishable_key.get())
         email, password = self.email.get(), self.password.get()
         token = self.local_token.get()
+        if self.test_conversation_id and email.strip():
+            self._busy(False, "Тестовый режим доступен только для локального Core")
+            return
         if not token and not email.strip() and fields[0].strip().rstrip("/") == "http://127.0.0.1:18766":
             try:
                 token = saved_token or load_desktop_token() or ""
@@ -415,7 +420,7 @@ class LilaDesktopApp:
                 if token.strip() or not email.strip():
                     client = LilaClient(ConnectionSettings(fields[0]))
                     client.connect_local(token)
-                    conversation_id = stable_conversation_id("local-owner")
+                    conversation_id = self.test_conversation_id or stable_conversation_id("local-owner")
                     history = client.get_history(conversation_id)
                     self.events.put(("connected", client, conversation_id, [], {}, history))
                 else:
@@ -962,8 +967,12 @@ def _safe_message(error: Exception) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Lila Desktop")
+    parser.add_argument("--isolated-test", action="store_true",
+                        help="Use a new local conversation for acceptance testing")
+    args = parser.parse_args()
     root = tk.Tk()
-    LilaDesktopApp(root)
+    LilaDesktopApp(root, test_conversation_id=str(uuid.uuid4()) if args.isolated_test else None)
     root.mainloop()
 
 
