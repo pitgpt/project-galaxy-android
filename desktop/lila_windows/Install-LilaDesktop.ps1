@@ -1,4 +1,4 @@
-
+﻿
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -20,7 +20,9 @@ if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
 }
 
 $package = Join-Path $destination 'desktop\lila_windows'
-$sourceFiles = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.py')
+$sourceFiles = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object {
+    $_.Extension -in @('.py', '.cs') -or $_.Name -in @('Build-AvatarHost.ps1', 'Get-WebView2Sdk.ps1')
+})
 if (!$sourceFiles.Count -or $sourceFiles.Name -notcontains 'app.py') {
     throw 'The Desktop application package is missing.'
 }

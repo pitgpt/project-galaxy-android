@@ -125,6 +125,9 @@ class AvatarOverlay:
         for event in events[:128]:
             self.engine.apply_core_event(event)
 
+    def local_event(self, kind, payload):
+        self._local_event(kind, payload)
+
     def _local_event(self, kind, payload):
         self.engine.apply_core_event({"version": 1, "event_id": str(uuid4()),
                                       "type": kind, "payload": payload})

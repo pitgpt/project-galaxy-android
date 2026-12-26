@@ -16,6 +16,8 @@ import uuid
 from .voice import dictate
 from .playback import SpeechPlayback
 from .avatar_overlay import AvatarOverlay
+from .avatar import EMOTIONS
+from .live2d_overlay import Live2DOverlay
 from .speech_settings import SpeechOptions, load_options, save_options, list_voices
 from .credentials import load_desktop_token
 from .client import ConnectionSettings, LilaApiError, LilaClient, stable_conversation_id
@@ -103,7 +105,8 @@ class LilaDesktopApp:
                        activebackground="#374563", activeforeground="white")
         menu.add_command(label="Открыть настройки", command=self._open_settings)
         menu.add_command(label="Озвучивание", command=self._open_speech_settings)
-        menu.add_command(label="Предпросмотр аватара", command=self._toggle_avatar)
+        menu.add_command(label="Показать / скрыть аватар", command=self._toggle_avatar)
+        menu.add_command(label="Управление аватаром", command=self._avatar_controls)
         menu.add_separator()
         menu.add_command(label="Очистить экран", command=self._clear_screen)
         menu.add_command(label="Показать историю", command=self._show_history)
@@ -199,8 +202,54 @@ class LilaDesktopApp:
 
     def _toggle_avatar(self) -> None:
         if self.avatar_overlay is None:
-            self.avatar_overlay = AvatarOverlay(self.root)
+            try:
+                if Live2DOverlay.configured():
+                    self.avatar_overlay = Live2DOverlay.create(
+                        lambda message: self.events.put(("avatar_error", message)))
+                    self.avatar_overlay.set_speaking(self.speaking)
+                else:
+                    self.avatar_overlay = AvatarOverlay(self.root)
+                    self.status.set("Диагностическое окно. Модель Live2D не установлена.")
+            except (OSError, ValueError) as error:
+                self.status.set("Не удалось загрузить пакет Live2D")
+                messagebox.showerror("Аватар", str(error))
+                return
         self.avatar_overlay.toggle()
+
+    def _avatar_controls(self) -> None:
+        if self.avatar_overlay is None:
+            self._toggle_avatar()
+        overlay = self.avatar_overlay
+        if overlay is None:
+            return
+        engine = overlay.scene.engine if isinstance(overlay, Live2DOverlay) else overlay.engine
+        window = tk.Toplevel(self.root)
+        window.title("Управление аватаром")
+        window.transient(self.root)
+        window.after(50, self._apply_dark_frame, window)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill="both", expand=True)
+        def selector(title, values, apply):
+            ttk.Label(frame, text=title).pack(anchor="w", pady=(8, 2))
+            translations = {"neutral": "Нейтральное", "happy": "Радость", "sad": "Грусть",
+                            "curious": "Любопытство", "playful": "Игривость",
+                            "affectionate": "Нежность", "serious": "Серьёзность",
+                            "idle": "Ожидание", "walk": "Ходьба"}
+            labels = [translations.get(item, item) for item in values]
+            value = tk.StringVar(value=labels[0])
+            ttk.Combobox(frame, textvariable=value, values=labels, state="readonly").pack(fill="x")
+            ttk.Button(frame, text="Применить", command=lambda: apply(values[labels.index(value.get())])).pack(anchor="e", pady=(3, 0))
+        selector("Выражение", sorted(EMOTIONS), lambda value: overlay.local_event(
+            "avatar.emotion", {"emotion": value, "intensity": 0.8}))
+        motions = sorted(engine.motions - {"pose"})
+        selector("Движение", motions, lambda value: overlay.local_event(
+            "avatar.action", {"action": "motion.set", "parameters": {"motion": value}}))
+        if engine.poses:
+            def pose(value):
+                overlay.local_event("avatar.action", {"action": "pose.set", "parameters": {"pose_id": value}})
+                overlay.local_event("avatar.action", {"action": "motion.set", "parameters": {"motion": "pose"}})
+            selector("Поза", sorted(engine.poses), pose)
+        ttk.Button(frame, text="Закрыть", command=window.destroy).pack(anchor="e", pady=(12, 0))
 
     def _open_speech_settings(self) -> None:
         existing = getattr(self, "speech_window", None)
@@ -419,6 +468,8 @@ class LilaDesktopApp:
             return
         playback = self.playback = SpeechPlayback(options)
         self.speaking = True
+        if isinstance(self.avatar_overlay, Live2DOverlay):
+            self.avatar_overlay.set_speaking(True)
         self.speech_button.configure(text="Остановить", state="normal")
 
         def work():
@@ -705,6 +756,8 @@ class LilaDesktopApp:
                     if text:
                         self.message.set(" ".join(filter(None, (self.message.get().strip(), text))))
                     self.status.set(error or ("Диктовка добавлена в поле ввода" if text else "Речь не распознана"))
+                elif name == "avatar_error":
+                    self.status.set(event[1])
                 elif name == "speech_done":
                     was_preview = self.playback is self.preview_playback
                     self.playback = None
@@ -712,6 +765,8 @@ class LilaDesktopApp:
                     if was_preview and self.speech_window is not None and self.speech_window.winfo_exists():
                         self.speech_window_preview_button.configure(text="Прослушать образец")
                     self.speaking = False
+                    if isinstance(self.avatar_overlay, Live2DOverlay):
+                        self.avatar_overlay.set_speaking(False)
                     self.speech_button.configure(
                         text="Озвучить ответ", state="normal" if self.last_answer else "disabled",
                     )

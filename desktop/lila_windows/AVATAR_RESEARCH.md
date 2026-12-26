@@ -8,6 +8,35 @@
 
 ## Integration decision
 
-Keep the existing Desktop shell and Core event reducer. Use the AIRI renderer structure as a reference for a future local Cubism renderer. No AIRI code, model, SDK or network service is bundled in this change. If code is copied later, retain the applicable MIT notice and record its upstream revision.
+Keep the existing Desktop shell and Core event reducer. Use the AIRI renderer structure as a reference for the local Cubism renderer. No AIRI code, model, SDK or network service is bundled in this change. If code is copied later, retain the applicable MIT notice and record its upstream revision.
 
 The transparent Windows overlay currently renders an original diagnostic drawing for A0 shell testing. It is not the fixed-appearance Live2D avatar. A licensed runtime and one owner-approved model are still needed for A1, followed by motion, lifecycle and ecosystem acceptance. Core events cannot select files or execute commands.
+
+## Native host and local bundle
+
+The source now includes a Windows WebView2 host and an offline Cubism 4 scene. The host can load a local test page. Real Cubism rendering remains unverified until a licensed runtime and approved model are provided.
+
+Build the host with the Microsoft WebView2 SDK. The download script pins the package and verifies SHA-512. Run these commands from the installed release's `desktop/lila_windows` directory or the source directory.
+
+```powershell
+$sdk = Join-Path $env:TEMP ('lila-webview-' + [guid]::NewGuid().ToString('N'))
+.\Get-WebView2Sdk.ps1 -DestinationDirectory $sdk
+.\Build-AvatarHost.ps1 -WebViewSdkDirectory $sdk -OutputDirectory (Join-Path $env:LOCALAPPDATA 'LilaDesktop\avatar-host')
+```
+
+The owner supplies a licensed Cubism runtime, compatible PixiJS 6 and pixi-live2d-display Cubism 4 browser builds, and one approved model under `%LOCALAPPDATA%\LilaDesktop\avatar`. Keep their notices and license terms with the assets. The runtime files must be named `runtime/pixi.min.js`, `runtime/live2dcubismcore.min.js` and `runtime/cubism4.min.js`. The loader serves only files referenced by the model manifest. It never downloads assets.
+
+Example manifest shape, with names replaced by the actual model's names:
+
+```json
+{
+  "version": 1,
+  "look_id": "lila",
+  "model": "character/lila.model3.json",
+  "expressions": {"happy": "Smile"},
+  "motions": {"idle": {"group": "Idle", "index": 0}},
+  "poses": {}
+}
+```
+
+Paths must use ASCII letters, digits, dots, underscores or hyphens. All model references must remain within the bundle and use supported file types. Start Desktop and use the avatar menu. Without a manifest the menu opens the clearly labelled diagnostic shell.
