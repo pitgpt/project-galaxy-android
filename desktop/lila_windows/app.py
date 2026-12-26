@@ -185,6 +185,7 @@ class LilaDesktopApp:
         self.send_button = ttk.Button(action_row, text="Отправить", command=self._send, state="disabled", style="Send.TButton")
         self.send_button.pack(side="right")
         self.retry_button = ttk.Button(action_row, text="Повторить", command=self._retry, state="disabled")
+        self.cancel_retry_button = ttk.Button(action_row, text="Отменить повтор", command=self._cancel_retry, state="disabled")
         speech_row = ttk.Frame(self.settings_window)
         speech_row.pack(fill="x", padx=12, pady=(6, 14))
         ttk.Label(speech_row, text="Распознавание:").pack(side="left")
@@ -684,6 +685,27 @@ class LilaDesktopApp:
         if self.pending and not self.operation_busy:
             self._submit_pending(reconcile=True)
 
+    def _cancel_retry(self) -> None:
+        if not self.pending or self.operation_busy or not self.client or not self.conversation_id:
+            return
+        message, key, _ = self.pending
+        client, conversation_id = self.client, self.conversation_id
+        self._busy(True, "Проверяю состояние запроса…")
+
+        def work():
+            try:
+                status = client.get_turn_status(conversation_id, key)
+                if status == "completed":
+                    self.events.put(("turn_complete", None, client.get_history(conversation_id)))
+                elif status == "missing":
+                    self.events.put(("turn_discarded", message))
+                else:
+                    self.events.put(("turn_pending",))
+            except Exception as error:
+                self.events.put(("turn_failed", _safe_message(error)))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _submit_pending(self, *, reconcile: bool = False) -> None:
         assert self.client is not None and self.conversation_id is not None and self.pending is not None
         message, key, model_id = self.pending
@@ -829,6 +851,11 @@ class LilaDesktopApp:
                 elif name == "retry_stream":
                     self._transcript("Лила", "")
                     self.status.set("Лила отвечает…")
+                elif name == "turn_discarded":
+                    self.pending = None
+                    if not self.message.get():
+                        self.message.set(event[1])
+                    self._busy(False, "Повтор отменён. Можно изменить сообщение или модель.")
                 elif name == "turn_pending":
                     self._busy(False, "Ответ на сервере ещё не завершён. Можно проверить снова.")
                 elif name == "turn_failed":
@@ -946,10 +973,13 @@ class LilaDesktopApp:
         self.refresh_button.configure(state="disabled" if busy or not self.client else "normal")
         self.profile_button.configure(state="disabled" if busy or not self.client else "normal")
         self.retry_button.configure(state="normal" if not busy and self.pending else "disabled")
+        self.cancel_retry_button.configure(state="normal" if not busy and self.pending and self.client else "disabled")
         if self.pending and not busy:
             self.retry_button.pack(side="left", padx=(8, 0))
+            self.cancel_retry_button.pack(side="left", padx=(8, 0))
         else:
             self.retry_button.pack_forget()
+            self.cancel_retry_button.pack_forget()
         self.send_button.configure(state="disabled" if busy or self.pending or not self.client else "normal")
         self.model_picker.configure(state="disabled" if busy or not self.providers else "normal")
 
