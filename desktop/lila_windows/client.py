@@ -196,6 +196,31 @@ class LilaClient:
             if isinstance(item, dict) and isinstance(item.get("id"), str) and 1 <= len(item["id"]) <= 256
         ]
 
+    def list_desktop_models(self) -> list[dict]:
+        """Discover only owner-managed local providers, with operator fallback."""
+        payload = self._read_json(self._api_request("GET", "/v1/lila/providers"))
+        providers = payload.get("providers")
+        if not isinstance(providers, list) or len(providers) > 20:
+            raise LilaApiError(None, "Core вернул некорректный список провайдеров.")
+        if not providers:
+            return [dict(item, managed=False) for item in self.list_local_models()]
+        result = []
+        for provider in providers:
+            if not isinstance(provider, dict) or not provider.get("enabled") or provider.get("provider_type") != "local":
+                continue
+            provider_id = provider.get("provider_id")
+            if not isinstance(provider_id, str) or not isinstance(provider.get("model_id"), str):
+                continue
+            path = "/v1/lila/providers/" + urllib.parse.quote(provider_id, safe="") + "/probe"
+            probe = self._read_json(self._api_request("POST", path))
+            ids = probe.get("model_ids") if probe.get("model_discovery_supported") else [provider["model_id"]]
+            if not isinstance(ids, list) or len(ids) > 100:
+                raise LilaApiError(None, "Core вернул некорректный каталог моделей.")
+            for model_id in dict.fromkeys(x for x in ids if isinstance(x, str) and 1 <= len(x) <= 256):
+                result.append({"provider_id": provider_id, "provider_type": "local",
+                               "model_id": model_id, "managed": True})
+        return result
+
     def login(self, email: str, password: str) -> AuthSession:
         if not email.strip() or not password:
             raise LilaApiError(None, "Укажи email и пароль.")

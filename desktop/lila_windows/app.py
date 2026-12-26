@@ -36,6 +36,7 @@ class LilaDesktopApp:
         self.client: LilaClient | None = None
         self.conversation_id: str | None = None
         self.providers: list[dict] = []
+        self.catalog_selection = {}
         self.last_answer = ''
         self.speaking = False
         self.playback: SpeechPlayback | None = None
@@ -357,7 +358,12 @@ class LilaDesktopApp:
         if not self.client:
             return
         self._busy(True, "Загружаю провайдеры…")
-        load = self.client.list_local_models if self.client.settings.is_local else self.client.list_providers
+        client, conversation_id = self.client, self.conversation_id
+        if client.settings.is_local:
+            def load():
+                return client.list_desktop_models(), client.get_selected_model(conversation_id)
+        else:
+            load = client.list_providers
         self._run_api("catalog", load)
 
     def _dictate(self) -> None:
@@ -524,20 +530,35 @@ class LilaDesktopApp:
         ttk.Button(window, text="Удалить выбранное", command=delete_selected).pack(anchor="e", padx=10, pady=(0, 10))
         search.bind("<Return>", lambda _event: run_search())
 
+    def _restore_catalog_selection(self) -> None:
+        if self.catalog_selection.get("selected"):
+            for item in self.providers:
+                if (item["provider_id"] == self.catalog_selection.get("provider_id")
+                    and item["model_id"] == self.catalog_selection.get("model_id")):
+                    self.model_choice.set(_provider_label(item))
+                    return
+            self.model_choice.set("Выбранная модель недоступна")
+        elif any(item.get("managed") for item in self.providers):
+            self.model_choice.set("Выбери модель")
+
     def _select_model(self) -> None:
         if not self.client or not self.conversation_id:
             return
         selected = self._selected_provider()
         if selected is None:
             return
-        if self.client.settings.is_local:
+        if self.client.settings.is_local and not selected.get("managed"):
             self.status.set("Модель выбрана для следующего сообщения")
             return
         self._busy(True, "Сохраняю выбор модели…")
-        self._run_api(
-            "model_selected",
-            lambda: self.client.select_model(self.conversation_id, selected["provider_id"], selected["model_id"]),
-        )
+        client, conversation_id = self.client, self.conversation_id
+        def work():
+            try:
+                result = client.select_model(conversation_id, selected["provider_id"], selected["model_id"])
+                self.events.put(("model_selected", result))
+            except Exception as error:
+                self.events.put(("model_selection_failed", _safe_message(error)))
+        threading.Thread(target=work, daemon=True).start()
 
     def _run_api(self, event_name: str, action) -> None:
         def work():
@@ -554,8 +575,19 @@ class LilaDesktopApp:
         message = self.message.get().strip()
         if not message:
             return
+        if self.client.settings.is_local and not self.providers:
+            self.status.set("Нет доступной локальной модели")
+            return
         selected = self._selected_provider() if self.client.settings.is_local else None
-        self.pending = (message, str(uuid.uuid4()), selected["model_id"] if selected else None)
+        if any(item.get("managed") for item in self.providers):
+            if not selected or not self.catalog_selection.get("selected") or (
+                selected["provider_id"] != self.catalog_selection.get("provider_id")
+                or selected["model_id"] != self.catalog_selection.get("model_id")
+            ):
+                self.status.set("Сначала выбери модель провайдера")
+                return
+        override = selected["model_id"] if selected and not selected.get("managed") else None
+        self.pending = (message, str(uuid.uuid4()), override)
         self.message.set("")
         self._transcript("Вы", message)
         self._submit_pending()
@@ -612,6 +644,7 @@ class LilaDesktopApp:
                         self.pending = None
                         self.history_hidden = False
                     self.client, self.conversation_id = client, conversation_id
+                    self.catalog_selection = selection
                     self.providers = providers
                     self._render_history(history)
                     self._set_providers(providers)
@@ -631,8 +664,13 @@ class LilaDesktopApp:
                     if self.client.settings.is_local:
                         self._load_catalog()
                 elif name == "catalog":
-                    self.providers = event[1]
+                    catalog = event[1]
+                    if isinstance(catalog, tuple):
+                        self.providers, self.catalog_selection = catalog
+                    else:
+                        self.providers = catalog
                     self._set_providers(self.providers)
+                    self._restore_catalog_selection()
                     self.model_picker.configure(state="normal" if self.providers else "disabled")
                     self._busy(False, "Список обновлён")
                 elif name == "profile_loaded":
@@ -649,7 +687,12 @@ class LilaDesktopApp:
                     refresh()
                     self.status.set("Воспоминание удалено из общей памяти")
                 elif name == "model_selected":
+                    self.catalog_selection = event[1]
                     self._busy(False, "Выбор модели сохранён для общего диалога")
+                elif name == "model_selection_failed":
+                    self._restore_catalog_selection()
+                    self._busy(False, "Выбор модели не сохранён")
+                    messagebox.showerror("Выбор модели", event[1])
                 elif name == "dictation_recording":
                     engine = event[1]
                     self.status.set("Записываю речь в Whisper…" if engine.startswith("whisper") else "Записываю речь локально…")
@@ -736,7 +779,7 @@ class LilaDesktopApp:
 
         selected = tk.StringVar(value=self.model_choice.get())
         labels = [_provider_label(item) for item in self.providers]
-        if self.client.settings.is_local:
+        if self.client.settings.is_local and not any(item.get("managed") for item in self.providers):
             labels.insert(0, "По умолчанию Core")
         elif selected.get() not in labels:
             selected.set(labels[0])
